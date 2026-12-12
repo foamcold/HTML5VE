@@ -127,8 +127,11 @@ test('adapters: YouTube, Bilibili, TikTok (scoped cards, cinema, React fiber vol
     assert.equal(ad.id, 'youtube');
     assert.equal(ctx.config.flags.takeOverLeftHoldOnVideo, true);
 
+    // 2. YouTube Shorts / embed / watch: real YouTube watch page has #movie_player with zero-height .html5-video-container
     const mp = env.doc.createElement('div');
     mp.id = 'movie_player';
+    mp.className = 'html5-video-player playing-mode';
+    mp._rect = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 };
     let ytVol = 50;
     let ytRate = 1;
     let ytMuted = false;
@@ -141,12 +144,20 @@ test('adapters: YouTube, Bilibili, TikTok (scoped cards, cinema, React fiber vol
     const playBtn = env.doc.createElement('button');
     playBtn.className = 'ytp-play-button';
     playBtn._rect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; // Hidden
+    const vc = env.doc.createElement('div');
+    vc.className = 'html5-video-container';
+    vc._rect = { left: 0, top: 0, right: 800, bottom: 0, width: 800, height: 0 };
     const video = env.doc.createElement('video');
+    video._rect = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 };
+    vc.appendChild(video);
     mp.appendChild(playBtn);
-    mp.appendChild(video);
+    mp.appendChild(vc);
     env.doc.body.appendChild(mp);
 
     const session = new PlayerSession(ctx, video, ad);
+    session.showTip('YT Tip');
+    assert.equal(vc.querySelector('.h5-video-tip-stack'), null);
+    assert.ok(mp.querySelector('.h5-video-tip-stack'));
     assert.equal(ad.controls.play(session), false); // Hidden button skipped
     playBtn._rect.width = 40;
     assert.equal(ad.controls.play(session), true);
@@ -163,6 +174,84 @@ test('adapters: YouTube, Bilibili, TikTok (scoped cards, cinema, React fiber vol
     const pv = env.doc.createElement('video');
     preview.appendChild(pv);
     assert.equal(ad.isIgnoredVideo(pv), true);
+    session.destroy();
+    reg.destroy();
+  }
+
+  // 2b. YouTube Shorts: never hijack left-click, never click leftover hidden #movie_player play button,
+  // ignore inactive reels & leftover #movie_player video, and pause/play via Shorts controls cleanly.
+  {
+    const env = createEnv({ href: 'https://www.youtube.com/shorts/shortId1' });
+    const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+    const actions = new ActionRegistry(ctx);
+    const reg = new AdapterRegistry(ctx, actions);
+    const ad = reg.apply();
+    assert.equal(ad.id, 'youtube');
+
+    // Leftover hidden #movie_player from SPA nav with a .ytp-play-button still in DOM
+    const staleMp = env.doc.createElement('div');
+    staleMp.id = 'movie_player';
+    const staleBtn = env.doc.createElement('button');
+    staleBtn.className = 'ytp-play-button';
+    staleBtn._rect = { left: 0, top: 0, right: 40, bottom: 40, width: 40, height: 40 };
+    const staleVideo = env.doc.createElement('video');
+    staleMp.appendChild(staleBtn);
+    staleMp.appendChild(staleVideo);
+    env.doc.body.appendChild(staleMp);
+
+    // Inactive preloaded reel + active reel
+    const inactiveReel = env.doc.createElement('ytd-reel-video-renderer');
+    const inactiveVideo = env.doc.createElement('video');
+    inactiveReel.appendChild(inactiveVideo);
+    env.doc.body.appendChild(inactiveReel);
+
+    const activeReel = env.doc.createElement('ytd-reel-video-renderer');
+    activeReel.setAttribute('is-active', '');
+    const shortsPlayer = env.doc.createElement('div');
+    shortsPlayer.id = 'shorts-player';
+    shortsPlayer.className = 'html5-video-player playing-mode';
+    shortsPlayer._rect = { left: 400, top: 40, right: 760, bottom: 680, width: 360, height: 640 };
+    const shortsVideo = env.doc.createElement('video');
+    shortsVideo._rect = { left: 400, top: 40, right: 760, bottom: 680, width: 360, height: 640 };
+    shortsVideo.paused = false;
+    shortsPlayer.appendChild(shortsVideo);
+
+    const playWrap = env.doc.createElement('div');
+    playWrap.id = 'play-pause-button-shape';
+    const shortsPlayBtn = env.doc.createElement('button');
+    shortsPlayBtn.setAttribute('aria-label', 'Pause');
+    shortsPlayBtn._rect = { left: 416, top: 56, right: 456, bottom: 96, width: 40, height: 40 };
+    shortsPlayBtn.click = function () { this.clicked = (this.clicked || 0) + 1; shortsVideo.paused = !shortsVideo.paused; };
+    playWrap.appendChild(shortsPlayBtn);
+
+    activeReel.appendChild(shortsPlayer);
+    activeReel.appendChild(playWrap);
+    env.doc.body.appendChild(activeReel);
+
+    // Must ignore stale #movie_player video and inactive preloaded reel video
+    assert.equal(ad.isIgnoredVideo(staleVideo), true);
+    assert.equal(ad.isIgnoredVideo(inactiveVideo), true);
+    assert.equal(ad.isIgnoredVideo(shortsVideo), false);
+
+    const session = new PlayerSession(ctx, shortsVideo, ad);
+    // Must NOT hijack left-click on Shorts (preserves native Shorts pause & scrubber reveal)
+    assert.equal(ad.shouldTakeOverLeftClick({}, session), false);
+
+    // Space/playPause must toggle Shorts play button, NEVER stale #movie_player's .ytp-play-button
+    session.playPause({ silent: true });
+    assert.equal(staleBtn.clicked || 0, 0);
+    assert.equal(shortsPlayBtn.clicked, 1);
+    assert.equal(shortsVideo.paused, true);
+
+    // Without a Shorts button, falls back to #shorts-player.pauseVideo / playVideo (still never touches staleBtn)
+    playWrap.remove();
+    let apiPlays = 0;
+    shortsPlayer.playVideo = () => { apiPlays++; shortsVideo.paused = false; };
+    session.playPause({ silent: true });
+    assert.equal(staleBtn.clicked || 0, 0);
+    assert.equal(apiPlays, 1);
+    assert.equal(shortsVideo.paused, false);
+
     session.destroy();
     reg.destroy();
   }

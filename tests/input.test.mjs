@@ -78,6 +78,34 @@ test('actions: multi-binding, tap/hold slots, virtual digit fallback, conflict r
   actions2.loadUserConfig({ version: 1, enabled: { next: false }, bindings: { screenshot: 85 } });
   assert.equal(actions2.isEnabled('next'), false);
   assert.equal(actions2.getActionIdForKey(85, 'tap'), 'screenshot');
+
+  // Removing the last shortcut leaves the action cleanly unassigned (no snap-back, no false conflict
+  // even when another action has taken over its original default key), and persists across reload!
+  const actions3 = new ActionRegistry(ctx);
+  // Move mute (default M=77) to K=75, then assign M=77 to screenshot (default P=80)
+  assert.equal(actions3.setBinding('mute', 75), true);
+  assert.equal(actions3.addBinding('screenshot', 77), true);
+  // Now remove mute's last shortcut (K=75): must NOT snap back to M=77 and falsely fail with conflict
+  assert.equal(actions3.removeBinding('mute', 75), true);
+  assert.deepEqual(actions3.getConfiguredKeys('mute'), []);
+  assert.equal(actions3.getActionIdForKey(75, 'tap'), null);
+  assert.equal(actions3.getActionIdForKey(77, 'tap'), 'screenshot');
+  // Removing all default shortcuts on a digit action (53 = '5' and 101 = Numpad5) disables its virtual fallback too
+  assert.equal(actions3.removeBinding('seekPercent5', 53), true);
+  assert.equal(actions3.removeBinding('seekPercent5', 101), true);
+  assert.deepEqual(actions3.getConfiguredKeys('seekPercent5'), []);
+  assert.equal(actions3.isDigitFallbackEnabled(5), false);
+  // Persists empty bindings cleanly across save/load
+  assert.equal(actions3.saveToStorage(env.gm), true);
+  const actions4 = new ActionRegistry(ctx);
+  actions4.loadFromStorage(env.gm);
+  assert.deepEqual(actions4.getConfiguredKeys('mute'), []);
+  assert.deepEqual(actions4.getConfiguredKeys('seekPercent5'), []);
+  assert.equal(actions4.isDigitFallbackEnabled(5), false);
+  // Resetting restores default when default is free
+  assert.equal(actions4.resetAction('seekPercent5'), true);
+  assert.deepEqual(actions4.getConfiguredKeys('seekPercent5'), [53, 101]);
+  assert.equal(actions4.isDigitFallbackEnabled(5), true);
 });
 
 test('hotkeys: tap vs hold on shared key, repeat arming, resetSpeed timer cleanup on M, typing guard', async () => {

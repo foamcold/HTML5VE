@@ -1,4 +1,4 @@
-import { doClick, polling } from '../core/dom.js';
+import { closest, doClick, polling } from '../core/dom.js';
 
 const YT_CSS = `
 .gm-fp-body :is(#masthead-container, ytd-masthead, #secondary, #below, ytd-playlist-panel-renderer, #comments, #panels) {
@@ -30,27 +30,65 @@ const YT_CSS = `
 
 export const createYoutubeAdapter = ctx => {
   let webFull = false;
-  const getPlayer = () => ctx.doc?.getElementById?.('movie_player') || ctx.query('#movie_player');
+  const isShortsPage = () => /^\/shorts(?:\/|$)/.test(ctx.path || ctx.loc?.pathname || '');
+  const getActiveShortsReel = () => ctx.query('ytd-reel-video-renderer[is-active]') || ctx.query('ytd-reel-video-renderer');
+  const getPlayer = session => {
+    const v = session?.video;
+    const near = v ? closest(v, '#shorts-player, #movie_player, .html5-video-player') : null;
+    if (near) return near;
+    if (isShortsPage()) {
+      const reel = getActiveShortsReel();
+      const sp = ctx.query('#shorts-player, .html5-video-player', reel) || ctx.doc?.getElementById?.('shorts-player');
+      if (sp) return sp;
+    }
+    return ctx.doc?.getElementById?.('movie_player') || ctx.query('#shorts-player, #movie_player');
+  };
+
+  const isShortsSession = session =>
+    !!(isShortsPage() || closest(session?.video, 'ytd-reel-video-renderer, #shorts-player, ytd-shorts'));
 
   return {
     id: 'youtube',
     match: () => ctx.domain === 'youtube',
     selectors: {
-      shell: '#player',
+      shell: '#shorts-player, #player',
       play: 'button.ytp-play-button',
       next: 'a.ytp-next-button',
       fullscreen: 'button.ytp-fullscreen-button',
-      tipHost: '#movie_player, .html5-video-player, .html5-video-container'
+      tipHost: '#shorts-player, #movie_player, .html5-video-player, ytd-reel-video-renderer[is-active] #player-container, ytd-reel-video-renderer[is-active]'
     },
     flags: { takeOverLeftHoldOnVideo: true },
 
-    isIgnoredVideo(video) {
-      return !!(video.closest?.('ytd-video-preview, .ytd-video-preview, #miniplayer') ||
-        video.classList?.contains('ytp-miniplayer-video'));
+    getShell(video) {
+      return closest(video, 'ytd-reel-video-renderer, #shorts-player, #player') || null;
     },
 
-    syncRate(_session, rate) {
-      const p = getPlayer();
+    // YouTube Shorts relies on native left-click / pointerdown on the reel card to toggle pause,
+    // reveal the Shorts scrubber/controls, and handle Shorts' own interactions. Intercepting left-down
+    // in capture phase breaks Shorts' pause toggle and hides its progress scrubber.
+    shouldTakeOverLeftClick(_ev, session) {
+      return !isShortsSession(session);
+    },
+
+    // On YouTube Shorts, multiple preloaded reels exist in DOM; never bind to inactive reel videos
+    // or hidden background #movie_player videos left over from SPA navigation from /watch -> /shorts.
+    isIgnoredVideo(video) {
+      if (video.closest?.('ytd-video-preview, .ytd-video-preview, #miniplayer') ||
+          video.classList?.contains('ytp-miniplayer-video')) {
+        return true;
+      }
+      const reel = video.closest?.('ytd-reel-video-renderer');
+      if (reel) {
+        const activeReel = ctx.query('ytd-reel-video-renderer[is-active]');
+        if (activeReel && reel !== activeReel) return true;
+        return false;
+      }
+      if (isShortsPage() && video.closest?.('#movie_player')) return true;
+      return false;
+    },
+
+    syncRate(session, rate) {
+      const p = getPlayer(session);
       if (!p || typeof p.setPlaybackRate !== 'function') return;
       const avail = typeof p.getAvailablePlaybackRates === 'function' ? p.getAvailablePlaybackRates() : null;
       const ok = Array.isArray(avail) && avail.length
@@ -59,21 +97,21 @@ export const createYoutubeAdapter = ctx => {
       if (ok) p.setPlaybackRate(rate);
     },
 
-    syncVolume(_session, { volume, unmute } = {}) {
-      const p = getPlayer();
+    syncVolume(session, { volume, unmute } = {}) {
+      const p = getPlayer(session);
       if (!p || typeof p.setVolume !== 'function') return;
       if (unmute && volume > 0 && p.isMuted?.() && typeof p.unMute === 'function') p.unMute();
       p.setVolume(volume * 100);
     },
 
     isMuted(session) {
-      const p = getPlayer();
+      const p = getPlayer(session);
       try { if (typeof p?.isMuted === 'function') return !!p.isMuted(); } catch {}
       return !!session?.video?.muted;
     },
 
-    syncMute(_session, muted) {
-      const p = getPlayer();
+    syncMute(session, muted) {
+      const p = getPlayer(session);
       if (!p) return;
       if (muted && typeof p.mute === 'function') p.mute();
       else if (!muted && typeof p.unMute === 'function') p.unMute();
@@ -81,7 +119,43 @@ export const createYoutubeAdapter = ctx => {
 
     controls: {
       play: session => {
-        const btn = ctx.query('button.ytp-play-button', session?.shell) || ctx.query('button.ytp-play-button');
+        const v = session?.video;
+        if (isShortsSession(session)) {
+          const scope = closest(v, 'ytd-reel-video-renderer') || session?.shell || getActiveShortsReel();
+          // On YouTube Shorts, click the real play/pause button in the active reel first so Shorts' own
+          // Polymer/UI state (scrubber bar, play overlay icon) stays in sync with video playback.
+          const btn = ctx.query(
+            '#play-pause-button-shape button, ytd-shorts-player-controls button[aria-label], desktop-shorts-player-controls button[aria-label]',
+            scope
+          );
+          if (btn && (btn.offsetWidth > 1 || btn.getBoundingClientRect?.().width > 1)) {
+            const lbl = `${btn.getAttribute?.('aria-label') || ''} ${btn.getAttribute?.('title') || ''}`;
+            if (!lbl.trim() || /play|pause|播放|暂停/i.test(lbl)) {
+              doClick(ctx.doc, btn);
+              return true;
+            }
+          }
+          const p = getPlayer(session);
+          if (v?.paused) {
+            if (typeof p?.playVideo === 'function') { p.playVideo(); return true; }
+            try { v.play?.(); } catch {}
+          } else if (v) {
+            if (typeof p?.pauseVideo === 'function') { p.pauseVideo(); return true; }
+            try { v.pause?.(); } catch {}
+          }
+          return true;
+        }
+        const scope = closest(v, '#movie_player, #player') || session?.shell;
+        const btn = ctx.query('button.ytp-play-button', scope) || ctx.query('button.ytp-play-button');
+        if (btn && (btn.offsetWidth > 1 || btn.getBoundingClientRect?.().width > 1)) {
+          doClick(ctx.doc, btn);
+          return true;
+        }
+        return false;
+      },
+      next: session => {
+        if (!isShortsSession(session)) return false;
+        const btn = ctx.query('#navigation-button-down button, button[aria-label*="Next video" i], button[aria-label*="下一个"]');
         if (btn && (btn.offsetWidth > 1 || btn.getBoundingClientRect?.().width > 1)) {
           doClick(ctx.doc, btn);
           return true;
@@ -107,6 +181,35 @@ export const createYoutubeAdapter = ctx => {
         const btn = ctx.query('button.ytp-size-button');
         if (flexy && btn && entering && !flexy.hasAttribute('theater')) btn.click();
       });
+      // On YouTube Shorts, observe active reel switch so activeVideo switches immediately
+      // when scrolling between reels (observe only the Shorts container when present, avoiding whole-document subtree cost).
+      const onReelChange = () => {
+        ctx.checkUrlChange?.();
+        ctx.bus.emit('resolveVideoSession');
+      };
+      if (ctx.win?.addEventListener) {
+        ctx.win.addEventListener('yt-navigate-finish', onReelChange, true);
+        cleanups.push(() => ctx.win.removeEventListener('yt-navigate-finish', onReelChange, true));
+      }
+      let reelObs = null;
+      let reelTimer = 0;
+      const attachReelObserver = () => {
+        const target = ctx.query('ytd-shorts, #shorts-inner-container');
+        if (!target || reelObs) return false;
+        const MO = ctx.win.MutationObserver || MutationObserver;
+        reelObs = new MO(list => {
+          if (list.some(m => m.attributeName === 'is-active' && String(m.target?.tagName || '').toLowerCase() === 'ytd-reel-video-renderer')) {
+            clearTimeout(reelTimer);
+            reelTimer = setTimeout(onReelChange, 30);
+          }
+        });
+        reelObs.observe(target, { attributes: true, attributeFilter: ['is-active'], subtree: true });
+        cleanups.push(() => { clearTimeout(reelTimer); reelObs?.disconnect?.(); reelObs = null; });
+        return true;
+      };
+      const offShortsUrl = ctx.bus.on('urlchange', () => { if (isShortsPage()) attachReelObserver(); });
+      cleanups.push(offShortsUrl);
+      if (isShortsPage()) attachReelObserver();
       const timer = polling(ctx.doc, flexy => {
         const MO = ctx.win.MutationObserver || MutationObserver;
         const obs = new MO(list => {

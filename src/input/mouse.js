@@ -90,14 +90,18 @@ export class MouseHotkeyManager {
     const bind = (type, fn, cap = true) => {
       try { t.addEventListener(type, fn, cap); this._bound.push([type, fn, cap]); } catch {}
     };
+    const bindPassive = (type, fn) => {
+      const opts = { capture: true, passive: true };
+      try { t.addEventListener(type, fn, opts); this._bound.push([type, fn, opts]); } catch {}
+    };
     bind('pointerdown', this.onDown);
     bind('mousedown', this.onDown);
-    bind('pointermove', this.onMove);
+    bindPassive('pointermove', this.onMove);
     bind('pointerup', this.onUp);
     bind('mouseup', this.onUp);
-    bind('pointercancel', this.onCancel);
-    bind('dragstart', this.onCancel);
-    bind('keydown', this.onKeyTrack);
+    bindPassive('pointercancel', this.onCancel);
+    bindPassive('dragstart', this.onCancel);
+    bindPassive('keydown', this.onKeyTrack);
     for (const type of ['click', 'auxclick', 'contextmenu', 'dblclick']) bind(type, this.onFollowup);
     // Non-capture blur so inner element focus changes never cancel gestures/suppression.
     bind('blur', this.onBlur, false);
@@ -439,12 +443,13 @@ export class MouseHotkeyManager {
     const hasHold = this.hotkeys.actions.has(key, 'hold');
     const hasDbl = button === 0 && this.hasLeftDblBinding();
     const session = this.getSession(true);
-    const allowLeftTakeOver = this.ctx.config.flags?.takeOverLeftHoldOnVideo !== false;
-
-    // For left-button hold/double-click takeover, pass through clicks when the site needs them
-    // (active ad / skip-ad state, unloaded media source, or pre-play overlay).
-    if (button === 0 && !hasTap && ((hasHold && allowLeftTakeOver) || hasDbl)) {
-      if (!canTakeOverLeftClick(ev, session, this.ctx.win, this.ctx.doc)) return null;
+    if (button === 0 && !hasTap) {
+      const adapterAllow = this.ctx.activeAdapter?.shouldTakeOverLeftClick?.(ev, session, this.ctx);
+      if (adapterAllow === false) return null;
+      const allowLeftTakeOver = this.ctx.config.flags?.takeOverLeftHoldOnVideo !== false;
+      if (((hasHold && allowLeftTakeOver) || hasDbl) && !canTakeOverLeftClick(ev, session, this.ctx.win, this.ctx.doc)) {
+        return null;
+      }
     }
 
     const x = Number(ev.clientX);

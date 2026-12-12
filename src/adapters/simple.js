@@ -43,7 +43,8 @@ export const createSimpleAdapters = ctx => {
       shell: '#bilibili-player',
       next: '.bpx-player-ctrl-next',
       webFullscreen: '.bpx-player-ctrl-web',
-      fullscreen: '.bpx-player-ctrl-full'
+      fullscreen: '.bpx-player-ctrl-full',
+      tipHost: '.bpx-player-video-area, .bpx-player-primary-area, #bilibili-player'
     },
     setup() {
       if (ctx.host.startsWith('live.')) ctx.mergeConfig({ isLive: true });

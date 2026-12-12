@@ -14,16 +14,22 @@ export class VideoRegistry {
     this._observers = new Map();
     this._timer = null;
     this._scheduled = 0;
+    this._shadowDirty = true;
+    this._lastShadowScanAt = 0;
     this._onChange = null;
     this._offUrl = null;
     this._onReady = () => this.scheduleScan(0);
     this._onPointerDown = ev => {
       this._recordInteraction(ev);
-      this.scan();
+      if (!this.activeVideo || this.activeVideo.isConnected === false || this.lastInteractedVideo !== this.activeVideo) {
+        this.scan();
+      }
     };
     this._onClick = ev => {
       this._recordInteraction(ev);
-      this.scheduleScan(40);
+      if (!this.activeVideo || this.activeVideo.isConnected === false || this.lastInteractedVideo !== this.activeVideo) {
+        this.scheduleScan(40);
+      }
     };
     this._onResume = () => {
       if (this.ctx.doc?.visibilityState !== 'hidden') this.scheduleScan(0);
@@ -38,7 +44,7 @@ export class VideoRegistry {
       const x = Number(ev?.clientX);
       const y = Number(ev?.clientY);
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-      for (const v of this.collectVideos()) {
+      for (const v of this.collectVideos(false)) {
         const r = v.getBoundingClientRect?.();
         if (r && r.width > 8 && r.height > 8 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
           if (isVideoRendered(this.ctx.win, this.ctx.doc, v)) {
@@ -50,10 +56,46 @@ export class VideoRegistry {
     } catch {}
   }
 
+  _hasRelevantMutation(records) {
+    if (!records?.length) return true;
+    for (const m of records) {
+      if (m.type === 'childList') {
+        for (const n of m.addedNodes || []) {
+          if (!n || n.nodeType !== 1) continue;
+          const tag = String(n.tagName || '').toUpperCase();
+          if (tag === 'VIDEO' || n.shadowRoot || tag.includes('-')) {
+            this._shadowDirty = true;
+            return true;
+          }
+          if (n.getElementsByTagName?.('video')?.length) return true;
+          if (n.querySelector?.('*')) this._shadowDirty = true;
+        }
+        for (const n of m.removedNodes || []) {
+          if (!n || n.nodeType !== 1) continue;
+          if (n === this.activeVideo || (this.activeVideo && n.contains?.(this.activeVideo))) return true;
+          if (String(n.tagName || '').toUpperCase() === 'VIDEO') return true;
+        }
+        continue;
+      }
+      if (m.type === 'attributes') {
+        const t = m.target;
+        if (!t || t.nodeType !== 1) continue;
+        const tag = String(t.tagName || '').toUpperCase();
+        if (tag === 'VIDEO') return true;
+        if (m.attributeName === 'src') return true;
+        if (this.activeVideo && (t === this.activeVideo || t.contains?.(this.activeVideo))) return true;
+      }
+    }
+    return false;
+  }
+
   observeRoot(root) {
     if (!root || this._observers.has(root)) return;
     const MO = this.ctx.win.MutationObserver || MutationObserver;
-    const observer = new MO(() => this.scheduleScan());
+    const observer = new MO(records => {
+      if (!this._hasRelevantMutation(records)) return;
+      this.scheduleScan(120);
+    });
     observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'style', 'class', 'hidden'] });
     this._observers.set(root, observer);
     for (const type of MEDIA_READY_EVENTS) root.addEventListener?.(type, this._onReady, true);
@@ -79,15 +121,31 @@ export class VideoRegistry {
     }
   }
 
-  collectVideos() {
+  collectVideos(allowShadowCrawl = true) {
     const out = Array.from(this.ctx.doc.getElementsByTagName('video'));
-    this.collectOpenShadowRoots();
+    // Avoid expensive `document.querySelectorAll('*')` shadow-DOM full tree crawls on every scan:
+    // crawl only when DOM actually added shadow/custom elements OR no light-DOM video exists (throttled).
+    if (allowShadowCrawl) {
+      const now = Date.now();
+      const shouldCrawl = !out.length
+        ? (this._shadowDirty || now - this._lastShadowScanAt >= 2000)
+        : (this._shadowDirty && now - this._lastShadowScanAt >= 1500);
+      if (shouldCrawl) {
+        this._shadowDirty = false;
+        this._lastShadowScanAt = now;
+        this.collectOpenShadowRoots();
+      }
+    }
     for (const root of this.shadowRoots) {
+      if (root?.host && root.host.isConnected === false) {
+        this.shadowRoots.delete(root);
+        continue;
+      }
       try {
         out.push(...root.querySelectorAll('video'));
       } catch {}
     }
-    return Array.from(new Set(out));
+    return out.length > 1 ? Array.from(new Set(out)) : out;
   }
 
   ancestorText(video, limit = 6) {
@@ -209,10 +267,15 @@ export class VideoRegistry {
     this.ctx.win.addEventListener('click', this._onClick, true);
     this.ctx.win.addEventListener('focus', this._onResume);
     this.ctx.doc.addEventListener?.('visibilitychange', this._onResume);
-    this._timer = setInterval(() => this.scan(), 900);
+    this._timer = setInterval(() => {
+      if (this.ctx.doc?.visibilityState === 'hidden') return;
+      this.scan();
+    }, 1800);
+    this._timer?.unref?.();
     this._offUrl = this.ctx.bus.on('urlchange', () => {
       this.activeVideo = null;
       this.lastInteractedVideo = null;
+      this._shadowDirty = true;
       this.scheduleScan(990);
     });
     this.scheduleScan(0);

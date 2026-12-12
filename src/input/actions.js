@@ -206,7 +206,7 @@ export class ActionRegistry {
     } : null;
   }
 
-  hasCustomBinding(id) { return (this.userBindings.get(id)?.length || 0) > 0; }
+  hasCustomBinding(id) { return this.userBindings.has(id); }
   isEnabled(id) { return this.definitions.has(id) && this.userEnabled.get(id) !== false; }
 
   getConfiguredKeys(id) {
@@ -300,8 +300,7 @@ export class ActionRegistry {
       for (const [id, list] of this.userBindings) {
         const next = list.filter(k => k !== n);
         if (next.length === list.length) continue;
-        if (next.length) this.userBindings.set(id, next);
-        else this.userBindings.delete(id);
+        this.userBindings.set(id, next);
         changed = true;
       }
     }
@@ -403,16 +402,17 @@ export class ActionRegistry {
   setBindings(id, input) {
     if (!this.definitions.has(id)) return false;
     this.lastError = null;
-    const empty = input === null || input === undefined || (Array.isArray(input) && !input.length);
-    const next = empty ? [] : this.normalizeBindingList(input, id);
+    const resetToDefault = input === null || input === undefined;
+    const clearAll = Array.isArray(input) && !input.length;
+    const next = (resetToDefault || clearAll) ? [] : this.normalizeBindingList(input, id);
     if (next === null) {
       this.lastError = { type: 'invalid', actionId: id, key: input };
       return false;
     }
     const hadPrev = this.hasCustomBinding(id);
     const prev = this.userBindings.get(id);
-    if (next.length) this.userBindings.set(id, next);
-    else this.userBindings.delete(id);
+    if (resetToDefault) this.userBindings.delete(id);
+    else this.userBindings.set(id, next);
     return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
   }
 
@@ -442,10 +442,13 @@ export class ActionRegistry {
     }
     const hadPrev = this.hasCustomBinding(id);
     const prev = this.userBindings.get(id);
-    const base = (hadPrev ? prev : this.getConfiguredKeys(id)).filter(k => k !== n);
-    if (hadPrev && base.length === prev.length) return false;
-    if (base.length) this.userBindings.set(id, base);
-    else this.userBindings.delete(id);
+    const current = hadPrev ? prev : this.getConfiguredKeys(id);
+    const base = current.filter(k => k !== n);
+    if (base.length === current.length) return false;
+    // Keep an explicit empty array `[]` when the user removes the last shortcut so the action
+    // becomes unassigned instead of snapping back to its default key (which could even conflict
+    // with another action that took over the default key).
+    this.userBindings.set(id, base);
     return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
   }
 
@@ -489,7 +492,12 @@ export class ActionRegistry {
     for (const id of this.definitions.keys()) {
       if (hasOwn(enabled, id) && enabled[id] === false) this.userEnabled.set(id, false);
       if (!hasOwn(bindings, id)) continue;
-      const list = Array.isArray(bindings[id]) ? bindings[id] : [bindings[id]];
+      const rawVal = bindings[id];
+      if (Array.isArray(rawVal) && rawVal.length === 0) {
+        this.userBindings.set(id, []);
+        continue;
+      }
+      const list = Array.isArray(rawVal) ? rawVal : [rawVal];
       const keys = [];
       for (const item of list) {
         const n = normalizeKey(item);
@@ -506,8 +514,10 @@ export class ActionRegistry {
     const bindings = {};
     for (const id of this.definitions.keys()) {
       if (!this.isEnabled(id)) enabled[id] = false;
+      if (!this.userBindings.has(id)) continue;
       const keys = this.userBindings.get(id);
-      if (keys?.length) bindings[id] = keys.length === 1 ? keys[0] : keys.slice();
+      if (!keys?.length) bindings[id] = [];
+      else bindings[id] = keys.length === 1 ? keys[0] : keys.slice();
     }
     return { version: CONFIG_VERSION, enabled, bindings };
   }
