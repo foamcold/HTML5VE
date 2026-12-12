@@ -1,0 +1,668 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { RuntimeContext } from '../src/core/context.js';
+import { CTRL_MASK, SHIFT_MASK, mouseDblKeyId, mouseKeyId } from '../src/core/keys.js';
+import { ActionRegistry } from '../src/input/actions.js';
+import { FrameBridge } from '../src/input/frame-bridge.js';
+import { HotkeyManager } from '../src/input/hotkeys.js';
+import { attachFakeShadow, createEnv } from './helpers/fake-dom.mjs';
+
+const makeKeyEv = (type, init = {}) => ({
+  type,
+  keyCode: init.keyCode || 0,
+  code: init.code || '',
+  key: init.key || '',
+  shiftKey: !!init.shiftKey,
+  ctrlKey: !!init.ctrlKey,
+  altKey: !!init.altKey,
+  metaKey: !!init.metaKey,
+  repeat: !!init.repeat,
+  target: init.target || null,
+  defaultPrevented: false,
+  cancelable: true,
+  preventDefault() { this.defaultPrevented = true; },
+  stopPropagation() { this.stopped = true; },
+  stopImmediatePropagation() { this.stoppedImm = true; }
+});
+
+test('actions: multi-binding, tap/hold slots, virtual digit fallback, conflict rollback, v1/v2 persistence', () => {
+  const env = createEnv();
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+
+  // Tap + hold share ArrowRight (39)
+  assert.equal(actions.getActionIdForKey(39, 'tap'), 'seekForward');
+  assert.equal(actions.getActionIdForKey(39, 'hold'), 'holdSpeed');
+  assert.equal(actions.getActionIdForKey(mouseKeyId(0), 'hold'), 'holdSpeed');
+  assert.equal(actions.getActionIdForKey(mouseKeyId(1), 'tap'), 'webFullscreen');
+  assert.equal(actions.getActionIdForKey(mouseDblKeyId(0), 'tap'), 'fullscreen');
+  // Hold actions reject double-click mouse binding
+  assert.equal(actions.addBinding('holdSpeed', mouseDblKeyId(0)), false);
+  assert.equal(actions.getLastError()?.type, 'invalid');
+
+  // Built-in digit defaults remain virtual fallbacks (do not block ordinary actions)
+  assert.equal(actions.getActionIdForKey(53), null); // '5'
+  assert.equal(actions.isDigitFallbackEnabled(5), true);
+  assert.equal(actions.setBinding('mute', 53), true);
+  assert.equal(actions.getActionIdForKey(53, 'tap'), 'mute');
+  assert.equal(actions.resetAction('mute'), true);
+
+  // Customizing a digit suppresses its virtual fallback & binds custom key
+  assert.equal(actions.setBinding('seekPercent3', 75 + CTRL_MASK), true);
+  assert.equal(actions.isDigitFallbackEnabled(3), false);
+  assert.equal(actions.getActionIdForKey(75 + CTRL_MASK, 'tap'), 'seekPercent3');
+
+  // Disabling suppresses both custom and fallback
+  assert.equal(actions.setEnabled('seekPercent3', false), true);
+  assert.equal(actions.getActionIdForKey(75 + CTRL_MASK, 'tap'), null);
+  assert.equal(actions.setEnabled('seekPercent3', true), true);
+  assert.equal(actions.getActionIdForKey(75 + CTRL_MASK, 'tap'), 'seekPercent3');
+
+  // Conflict rejected atomically
+  assert.equal(actions.setBinding('screenshot', 32), false);
+  assert.equal(actions.getLastError()?.type, 'conflict');
+  assert.equal(actions.getActionIdForKey(80, 'tap'), 'screenshot');
+
+  // Multi-binding add/remove + storage round-trip + v1 migration
+  assert.equal(actions.addBinding('pip', mouseKeyId(3)), true);
+  assert.deepEqual(actions.getConfiguredKeys('pip'), [73, mouseKeyId(3)]);
+  assert.equal(actions.saveToStorage(env.gm), true);
+
+  const actions2 = new ActionRegistry(ctx);
+  actions2.loadFromStorage(env.gm);
+  assert.deepEqual(actions2.getConfiguredKeys('pip'), [73, mouseKeyId(3)]);
+  assert.equal(actions2.removeBinding('pip', mouseKeyId(3)), true);
+  assert.deepEqual(actions2.getConfiguredKeys('pip'), [73]);
+
+  // Legacy v1 single-key config loads cleanly
+  actions2.loadUserConfig({ version: 1, enabled: { next: false }, bindings: { screenshot: 85 } });
+  assert.equal(actions2.isEnabled('next'), false);
+  assert.equal(actions2.getActionIdForKey(85, 'tap'), 'screenshot');
+});
+
+test('hotkeys: tap vs hold on shared key, repeat arming, resetSpeed timer cleanup on M, typing guard', async () => {
+  const env = createEnv();
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  const calls = [];
+  const video = env.doc.createElement('video');
+  env.doc.body.appendChild(video);
+  const session = {
+    video,
+    isConnected: () => true,
+    isVisible: () => true,
+    canSeekToPercent: () => true,
+    seekForward() { calls.push('seekForward'); },
+    beginHoldSpeed() { calls.push('beginHold'); },
+    armHoldSpeed() { calls.push('armHold'); },
+    endHoldSpeed() { calls.push('endHold'); },
+    resetTemporarySpeed() { calls.push('resetTemp'); },
+    toggleMute() { calls.push('mute'); },
+    seekToPercent(p) { calls.push(`pct:${p}`); return true; }
+  };
+  const hotkeys = new HotkeyManager(ctx, actions, () => session);
+  hotkeys.start();
+
+  // 1. Quick tap on ArrowRight -> only seekForward on keyup (no armHold)
+  const d1 = makeKeyEv('keydown', { keyCode: 39, code: 'ArrowRight' });
+  hotkeys.onKeyDown(d1);
+  assert.equal(d1.defaultPrevented, true);
+  assert.deepEqual(calls, ['beginHold']);
+  hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 39, code: 'ArrowRight' }));
+  assert.deepEqual(calls, ['beginHold', 'seekForward', 'endHold']);
+
+  // 2. Hold ArrowRight + repeat -> arms hold immediately, keyup does NOT seekForward
+  calls.length = 0;
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 39, code: 'ArrowRight' }));
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 39, code: 'ArrowRight', repeat: true }));
+  assert.ok(calls.includes('armHold'));
+  hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 39, code: 'ArrowRight' }));
+  assert.ok(!calls.includes('seekForward'));
+  assert.ok(calls.includes('endHold'));
+
+  // 3. Pressing M while ArrowRight timer is pending MUST clear hold timers so speed never re-arms
+  calls.length = 0;
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 39, code: 'ArrowRight' }));
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 77, code: 'KeyM' }));
+  assert.equal(hotkeys._heldKeys.size, 0);
+  assert.ok(calls.includes('mute'));
+  await new Promise(r => setTimeout(r, 290));
+  assert.ok(!calls.includes('armHold'));
+
+  // 4. Plain digit 5 seeks to 50%; typing in input ignores all shortcuts
+  calls.length = 0;
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 53, code: 'Digit5' }));
+  assert.deepEqual(calls, ['resetTemp', 'pct:50']);
+
+  calls.length = 0;
+  const input = env.doc.createElement('input');
+  env.doc.body.appendChild(input);
+  input.focus();
+  const typingEv = makeKeyEv('keydown', { keyCode: 32, code: 'Space', target: input });
+  hotkeys.onKeyDown(typingEv);
+  assert.equal(typingEv.defaultPrevented, false);
+
+  hotkeys.stop();
+});
+
+test('mouse-hotkeys: deferred single-click, zero-flicker double-click fullscreen, ad/skip-ad/overlay passthrough & link safety', async () => {
+  const env = createEnv();
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  const calls = [];
+  const shell = env.doc.createElement('div');
+  const video = env.doc.createElement('video');
+  video.setAttribute('aria-hidden', 'true'); // Exact Vidstack behavior on <media-provider> load()
+  video.paused = false;
+  const btn = env.doc.createElement('button');
+  btn._rect = { left: 10, top: 320, right: 50, bottom: 350, width: 40, height: 30 };
+  const btnIcon = env.doc.createElement('img');
+  btnIcon._rect = { left: 12, top: 322, right: 48, bottom: 348, width: 36, height: 26 };
+  btn.appendChild(btnIcon);
+  const link = env.doc.createElement('a');
+  link.setAttribute('href', 'https://example.com/other');
+  link._rect = { left: 20, top: 20, right: 120, bottom: 50, width: 100, height: 30 };
+  shell.appendChild(video);
+  shell.appendChild(btn);
+  shell.appendChild(link);
+  env.doc.body.appendChild(shell);
+
+  const session = {
+    video,
+    shell,
+    isConnected: () => true,
+    isVisible: () => true,
+    beginHoldSpeed() { calls.push('beginHold'); },
+    armHoldSpeed() { calls.push('armHold'); },
+    endHoldSpeed() { calls.push('endHold'); },
+    resetTemporarySpeed() {},
+    playPause(opts) { calls.push(opts?.silent ? 'playPause:silent' : 'playPause'); },
+    toggleFullscreen() { calls.push('fullscreen'); },
+    fullscreenAction() { calls.push('fullscreen'); return true; },
+    webFullscreenAction() { calls.push('webFullscreen'); return true; },
+    screenshot() { calls.push('screenshot'); }
+  };
+  const hotkeys = new HotkeyManager(ctx, actions, () => session);
+  hotkeys.start();
+
+  // Click on button (or nested <img> inside button) is NOT intercepted
+  const btnDown = { type: 'pointerdown', button: 0, clientX: 25, clientY: 335, target: btnIcon };
+  btnIcon.dispatchEvent(btnDown);
+  assert.equal(btnDown.defaultPrevented, false);
+
+  // Middle click on link is NOT intercepted
+  const linkMid = { type: 'pointerdown', button: 1, clientX: 50, clientY: 30, target: link };
+  link.dispatchEvent(linkMid);
+  assert.equal(linkMid.defaultPrevented, false);
+
+  // 1. Double-click on playing video surface -> ONLY fullscreen (default), ZERO playPause calls (no pause-then-play flicker!)
+  calls.length = 0;
+  const vDown1 = { type: 'pointerdown', button: 0, clientX: 200, clientY: 180, target: video };
+  video.dispatchEvent(vDown1);
+  assert.equal(vDown1.defaultPrevented, true);
+  video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 200, clientY: 180, target: video });
+  assert.equal(calls.includes('playPause'), false); // Deferred while waiting for potential 2nd click
+
+  video.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 202, clientY: 181, target: video });
+  video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 202, clientY: 181, target: video });
+  await new Promise(r => setTimeout(r, 260));
+  assert.deepEqual(calls.filter(c => c.startsWith('playPause') || c === 'webFullscreen' || c === 'fullscreen'), ['fullscreen']);
+
+  // 2. Standalone single click -> triggers playPause once after delay
+  calls.length = 0;
+  video.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 200, clientY: 180, target: video });
+  video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 200, clientY: 180, target: video });
+  assert.equal(calls.includes('playPause'), false);
+  await new Promise(r => setTimeout(r, 260));
+  assert.deepEqual(calls.filter(c => c.startsWith('playPause') || c === 'webFullscreen' || c === 'fullscreen'), ['playPause']);
+
+  // 3. Middle click on video surface triggers webFullscreen immediately
+  calls.length = 0;
+  const midDown = { type: 'pointerdown', button: 1, clientX: 200, clientY: 180, target: video };
+  video.dispatchEvent(midDown);
+  assert.equal(midDown.defaultPrevented, true);
+  assert.ok(calls.includes('webFullscreen'));
+
+  // 3b. Customizing double-click left to another action (even without left-hold speed) triggers custom action cleanly
+  assert.equal(actions.removeBinding('fullscreen', mouseDblKeyId(0)), true);
+  assert.equal(actions.removeBinding('holdSpeed', mouseKeyId(0)), true);
+  assert.equal(actions.addBinding('screenshot', mouseDblKeyId(0)), true);
+  calls.length = 0;
+  video.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 210, clientY: 180, target: video });
+  video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 210, clientY: 180, target: video });
+  video.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 210, clientY: 180, target: video });
+  video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 210, clientY: 180, target: video });
+  await new Promise(r => setTimeout(r, 260));
+  assert.deepEqual(calls, ['screenshot']);
+  actions.resetAll();
+
+  // 4. Full-size ad blocker overlay (e.g. VAST / xmorex pre-roll) passes through to site
+  const adBlocker = env.doc.createElement('div');
+  adBlocker.className = 'vast-blocker';
+  adBlocker._rect = { left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 };
+  shell.appendChild(adBlocker);
+  const adDown = { type: 'pointerdown', button: 0, clientX: 300, clientY: 180, target: adBlocker };
+  adBlocker.dispatchEvent(adDown);
+  assert.equal(adDown.defaultPrevented, false);
+  adBlocker.remove();
+
+  // 5. Obfuscated-class "Skip Ad" <div> button passes through to site (text + computed cursor)
+  const skipDiv = env.doc.createElement('div');
+  skipDiv.className = 'x9k2m';
+  skipDiv._rect = { left: 500, top: 280, right: 620, bottom: 320, width: 120, height: 40 };
+  skipDiv._computed.cursor = 'pointer';
+  skipDiv.textContent = '跳过广告';
+  shell.appendChild(skipDiv);
+  const skipDown = { type: 'pointerdown', button: 0, clientX: 550, clientY: 300, target: skipDiv };
+  skipDiv.dispatchEvent(skipDown);
+  assert.equal(skipDown.defaultPrevented, false);
+  skipDiv.remove();
+
+  // 6. When player is in ad-showing state (or visible .skip_button exists), even clicks on video pass through
+  const skipBadge = env.doc.createElement('div');
+  skipBadge.className = 'skip_button';
+  skipBadge._rect = { left: 520, top: 280, right: 620, bottom: 320, width: 100, height: 40 };
+  shell.appendChild(skipBadge);
+  const duringAd = { type: 'pointerdown', button: 0, clientX: 200, clientY: 180, target: video };
+  video.dispatchEvent(duringAd);
+  assert.equal(duringAd.defaultPrevented, false);
+  skipBadge.remove();
+
+  // 7. Unplayed video covered by an opaque/obfuscated start overlay passes first click through;
+  //    once playing, takeover resumes automatically.
+  video.paused = true;
+  video.currentTime = 0;
+  video.played = { length: 0 };
+  const cover = env.doc.createElement('div');
+  cover.className = 'c1a2b3';
+  cover._rect = { left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 };
+  shell.appendChild(cover);
+  const prePlayEv = { type: 'pointerdown', button: 0, clientX: 200, clientY: 180, target: cover };
+  cover.dispatchEvent(prePlayEv);
+  assert.equal(prePlayEv.defaultPrevented, false);
+
+  video.paused = false;
+  const playingEv = { type: 'pointerdown', button: 0, clientX: 200, clientY: 180, target: cover };
+  cover.dispatchEvent(playingEv);
+  assert.equal(playingEv.defaultPrevented, true);
+  cover.dispatchEvent({ type: 'pointerup', button: 0, clientX: 200, clientY: 180, target: cover });
+  hotkeys.mouse.cancelPendingClick();
+  cover.remove();
+
+  // 8. Video with no source yet (readyState=0, empty src) passes click through for lazy player init
+  video.readyState = 0;
+  video.src = '';
+  video.currentSrc = '';
+  const noSrcEv = { type: 'pointerdown', button: 0, clientX: 200, clientY: 180, target: video };
+  video.dispatchEvent(noSrcEv);
+  assert.equal(noSrcEv.defaultPrevented, false);
+
+  hotkeys.stop();
+});
+
+test('mouse-hotkeys: Vidstack gesture/blocker layers, data-playing attrs, disabled ad overlay & native video[controls] zone', async () => {
+  const env = createEnv({ href: 'https://xmorex.com/video/abc' });
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  const calls = [];
+
+  const outerShell = env.doc.createElement('div');
+  outerShell.id = 'vidstack-shell';
+  outerShell._computed.cursor = 'pointer';
+  const player = env.doc.createElement('media-player');
+  player.dataset = { canPlay: '', playing: '', controls: '' };
+  const provider = env.doc.createElement('media-provider');
+  const video = env.doc.createElement('video');
+  video.setAttribute('aria-hidden', 'true'); // Exact Vidstack behavior on <media-provider> load()
+  video.paused = false;
+  provider.appendChild(video);
+
+  const layout = env.doc.createElement('media-video-layout');
+  const gestures = env.doc.createElement('div');
+  gestures.className = 'vds-gestures';
+  const leftSeekGesture = env.doc.createElement('media-gesture');
+  leftSeekGesture.className = 'vds-gesture';
+  leftSeekGesture.setAttribute('action', 'seek:-10');
+  leftSeekGesture._rect = { left: 0, top: 0, right: 128, bottom: 360, width: 128, height: 360 }; // 20% width
+  leftSeekGesture._computed.cursor = 'pointer';
+  const blocker = env.doc.createElement('div');
+  blocker.className = 'vds-blocker';
+  blocker._computed.cursor = 'pointer';
+  gestures.appendChild(leftSeekGesture);
+  gestures.appendChild(blocker);
+
+  // Controls wrapper contains a button with "Skip" text -> must NOT poison layout wrapper
+  const controls = env.doc.createElement('div');
+  controls.className = 'vds-controls';
+  const skipCtrlBtn = env.doc.createElement('button');
+  skipCtrlBtn.textContent = 'Skip +10s';
+  skipCtrlBtn._rect = { left: 20, top: 320, right: 90, bottom: 350, width: 70, height: 30 };
+  controls.appendChild(skipCtrlBtn);
+
+  // Disabled leftover ad layer (pointer-events: none) must NOT keep ad-showing stuck
+  const deadAd = env.doc.createElement('div');
+  deadAd.className = 'vast-blocker';
+  deadAd._computed.pointerEvents = 'none';
+
+  layout.appendChild(gestures);
+  layout.appendChild(controls);
+  player.appendChild(provider);
+  player.appendChild(layout);
+  player.appendChild(deadAd);
+  outerShell.appendChild(player);
+  env.doc.body.appendChild(outerShell);
+
+  const session = {
+    video,
+    shell: player,
+    isConnected: () => true,
+    isVisible: () => true,
+    beginHoldSpeed() {},
+    armHoldSpeed() {},
+    endHoldSpeed() {},
+    resetTemporarySpeed() {},
+    playPause() { calls.push('playPause'); },
+    toggleFullscreen() { calls.push('fullscreen'); },
+    webFullscreenAction() { calls.push('webFullscreen'); return true; }
+  };
+  const hotkeys = new HotkeyManager(ctx, actions, () => session);
+  hotkeys.start();
+
+  // Double-click on left 20% <media-gesture> -> taken over, zero playPause, triggers fullscreen (default)
+  const gDown1 = { type: 'pointerdown', button: 0, clientX: 60, clientY: 180, target: leftSeekGesture };
+  leftSeekGesture.dispatchEvent(gDown1);
+  assert.equal(gDown1.defaultPrevented, true);
+  leftSeekGesture.dispatchEvent({ type: 'pointerup', button: 0, clientX: 60, clientY: 180, target: leftSeekGesture });
+  leftSeekGesture.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 60, clientY: 180, target: leftSeekGesture });
+  leftSeekGesture.dispatchEvent({ type: 'pointerup', button: 0, clientX: 60, clientY: 180, target: leftSeekGesture });
+  await new Promise(r => setTimeout(r, 250));
+  assert.deepEqual(calls, ['fullscreen']);
+
+  // Click on .vds-blocker -> taken over
+  calls.length = 0;
+  const bDown = { type: 'pointerdown', button: 0, clientX: 300, clientY: 180, target: blocker };
+  blocker.dispatchEvent(bDown);
+  assert.equal(bDown.defaultPrevented, true);
+  blocker.dispatchEvent({ type: 'pointerup', button: 0, clientX: 300, clientY: 180, target: blocker });
+  hotkeys.mouse.cancelPendingClick();
+
+  // Click on real control button inside .vds-controls -> passes through
+  const btnEv = { type: 'pointerdown', button: 0, clientX: 50, clientY: 335, target: skipCtrlBtn };
+  skipCtrlBtn.dispatchEvent(btnEv);
+  assert.equal(btnEv.defaultPrevented, false);
+
+  // Native <video controls>: top/middle surface taken over, bottom control bar passes through
+  video.controls = true;
+  const upperEv = { type: 'pointerdown', button: 0, clientX: 300, clientY: 150, target: video };
+  video.dispatchEvent(upperEv);
+  assert.equal(upperEv.defaultPrevented, true);
+  video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 300, clientY: 150, target: video });
+  hotkeys.mouse.cancelPendingClick();
+
+  const bottomBarEv = { type: 'pointerdown', button: 0, clientX: 300, clientY: 340, target: video };
+  video.dispatchEvent(bottomBarEv);
+  assert.equal(bottomBarEv.defaultPrevented, false);
+
+  hotkeys.stop();
+});
+
+test('compatibility: avoids play/pause oscillation with isolated extensions, ignores synthetic/prevented events & foreign overlays', async () => {
+  const env = createEnv();
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  const calls = [];
+  const shell = env.doc.createElement('div');
+  const video = env.doc.createElement('video');
+  video.paused = false;
+  shell.appendChild(video);
+  env.doc.body.appendChild(shell);
+
+  const session = {
+    video,
+    shell,
+    isConnected: () => true,
+    isVisible: () => true,
+    beginHoldSpeed() {},
+    armHoldSpeed() {},
+    endHoldSpeed() {},
+    resetTemporarySpeed() {},
+    playPause() { calls.push('playPause'); video.paused = !video.paused; },
+    toggleFullscreen() { calls.push('fullscreen'); }
+  };
+  const hotkeys = new HotkeyManager(ctx, actions, () => session);
+  hotkeys.start();
+
+  // 1. Isolated Chrome extension toggles video.pause() during 220ms deferred click window -> script MUST NOT toggle back to play!
+  video.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 200, clientY: 180, target: video });
+  video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 200, clientY: 180, target: video });
+  // Simulate another extension pausing the video 30ms later
+  await new Promise(r => setTimeout(r, 30));
+  video.paused = true;
+  video.dispatchEvent({ type: 'pause' });
+  await new Promise(r => setTimeout(r, 250));
+  assert.deepEqual(calls, []);
+  assert.equal(video.paused, true);
+
+  // 2. Synthetic mouse/keyboard events (isTrusted: false) and already-defaultPrevented events are ignored
+  video.paused = false;
+  const synMouse = { type: 'pointerdown', button: 0, clientX: 200, clientY: 180, target: video, isTrusted: false };
+  video.dispatchEvent(synMouse);
+  assert.equal(synMouse.defaultPrevented, false);
+
+  const prePrevented = { type: 'pointerdown', button: 0, clientX: 200, clientY: 180, target: video, defaultPrevented: true };
+  video.dispatchEvent(prePrevented);
+  assert.equal(hotkeys.mouse.gesture, null);
+
+  const synKey = makeKeyEv('keydown', { keyCode: 32, code: 'Space' });
+  synKey.isTrusted = false;
+  hotkeys.onKeyDown(synKey);
+  assert.equal(synKey.defaultPrevented, false);
+  assert.deepEqual(calls, []);
+
+  // 3. Third-party extension Shadow DOM widget (e.g. Video Speed Controller) mounted over video is NOT intercepted
+  const vscHost = env.doc.createElement('div');
+  vscHost.className = 'vsc-controller';
+  vscHost._rect = { left: 10, top: 10, right: 120, bottom: 40, width: 110, height: 30 };
+  const vscShadow = attachFakeShadow(vscHost);
+  const vscBtn = env.doc.createElement('span');
+  vscBtn._rect = { left: 12, top: 12, right: 40, bottom: 38, width: 28, height: 26 };
+  vscShadow.appendChild(vscBtn);
+  shell.appendChild(vscHost);
+  const vscDown = { type: 'pointerdown', button: 0, clientX: 20, clientY: 20, target: vscBtn };
+  vscBtn.dispatchEvent(vscDown);
+  assert.equal(vscDown.defaultPrevented, false);
+
+  // 4. Detached extension popup mounted on document.body floating over video coordinates is NOT intercepted
+  const extFloat = env.doc.createElement('div');
+  extFloat._rect = { left: 100, top: 100, right: 300, bottom: 200, width: 200, height: 100 };
+  env.doc.body.appendChild(extFloat);
+  const floatDown = { type: 'pointerdown', button: 0, clientX: 150, clientY: 150, target: extFloat };
+  extFloat.dispatchEvent(floatDown);
+  assert.equal(floatDown.defaultPrevented, false);
+
+  hotkeys.stop();
+});
+
+test('focus-release: blurs progress slider, volume slider, and player buttons after click while preserving danmaku inputs & open menus', async () => {
+  const env = createEnv();
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  const calls = [];
+  const shell = env.doc.createElement('div');
+  const video = env.doc.createElement('video');
+  video.paused = false;
+
+  const progressSlider = env.doc.createElement('input');
+  progressSlider.type = 'range';
+  progressSlider._rect = { left: 10, top: 320, right: 500, bottom: 336, width: 490, height: 16 };
+
+  const volumeBtn = env.doc.createElement('button');
+  volumeBtn._rect = { left: 510, top: 320, right: 550, bottom: 350, width: 40, height: 30 };
+
+  const menuBtn = env.doc.createElement('button');
+  menuBtn.setAttribute('aria-haspopup', 'menu');
+  menuBtn.setAttribute('aria-expanded', 'true');
+  menuBtn._rect = { left: 560, top: 320, right: 600, bottom: 350, width: 40, height: 30 };
+
+  const dmInput = env.doc.createElement('input');
+  dmInput.type = 'text';
+  dmInput._rect = { left: 100, top: 320, right: 300, bottom: 350, width: 200, height: 30 };
+
+  shell.appendChild(video);
+  shell.appendChild(progressSlider);
+  shell.appendChild(volumeBtn);
+  shell.appendChild(menuBtn);
+  shell.appendChild(dmInput);
+  env.doc.body.appendChild(shell);
+
+  const session = {
+    video,
+    shell,
+    isConnected: () => true,
+    isVisible: () => true,
+    resetTemporarySpeed() {},
+    adjustVolume(d) { calls.push(`vol:${d}`); }
+  };
+  const hotkeys = new HotkeyManager(ctx, actions, () => session);
+  hotkeys.start();
+
+  // 1. Clicking progress slider focuses it during drag, then blurs cleanly after pointerup/click
+  progressSlider.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 200, clientY: 328, target: progressSlider });
+  progressSlider.focus();
+  assert.equal(env.doc.activeElement, progressSlider);
+  progressSlider.dispatchEvent({ type: 'pointerup', button: 0, clientX: 250, clientY: 328, target: progressSlider });
+  progressSlider.dispatchEvent({ type: 'click', button: 0, clientX: 250, clientY: 328, target: progressSlider });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(env.doc.activeElement, env.doc.body);
+
+  // Pressing ArrowUp now adjusts volume cleanly
+  const up = makeKeyEv('keydown', { keyCode: 38, code: 'ArrowUp' });
+  hotkeys.onKeyDown(up);
+  assert.equal(up.defaultPrevented, true);
+  assert.deepEqual(calls, ['vol:0.1']);
+
+  // 2. Clicking a normal player button releases sticky focus after click
+  volumeBtn.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 520, clientY: 335, target: volumeBtn });
+  volumeBtn.focus();
+  volumeBtn.dispatchEvent({ type: 'pointerup', button: 0, clientX: 520, clientY: 335, target: volumeBtn });
+  volumeBtn.dispatchEvent({ type: 'click', button: 0, clientX: 520, clientY: 335, target: volumeBtn });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(env.doc.activeElement, env.doc.body);
+
+  // 3. Expanded menu trigger (aria-expanded="true") keeps focus so menu doesn't collapse prematurely
+  menuBtn.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 580, clientY: 335, target: menuBtn });
+  menuBtn.focus();
+  menuBtn.dispatchEvent({ type: 'pointerup', button: 0, clientX: 580, clientY: 335, target: menuBtn });
+  menuBtn.dispatchEvent({ type: 'click', button: 0, clientX: 580, clientY: 335, target: menuBtn });
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(env.doc.activeElement, menuBtn);
+
+  // 4. Danmaku text input inside player keeps focus for typing
+  dmInput.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 150, clientY: 335, target: dmInput });
+  dmInput.focus();
+  dmInput.dispatchEvent({ type: 'pointerup', button: 0, clientX: 150, clientY: 335, target: dmInput });
+  dmInput.dispatchEvent({ type: 'click', button: 0, clientX: 150, clientY: 335, target: dmInput });
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(env.doc.activeElement, dmInput);
+
+  // 5. Fallback defense: even if site re-focuses slider asynchronously, pressing ArrowUp immediately blurs slider
+  progressSlider.focus();
+  assert.equal(env.doc.activeElement, progressSlider);
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 38, code: 'ArrowUp' }));
+  assert.equal(env.doc.activeElement, env.doc.body);
+
+  // 6. Native <video controls> UA Shadow DOM focusin (no pointerup/click bubbled) auto-blurs so Chromium won't swallow keys
+  video.controls = true;
+  video.focus();
+  env.doc.dispatchEvent({ type: 'focusin', target: video });
+  await new Promise(r => setTimeout(r, 90));
+  assert.equal(env.doc.activeElement, env.doc.body);
+
+  // 7. Keyboard Tab navigation preserves focus for accessibility
+  env.win.dispatchEvent({ type: 'keydown', key: 'Tab', keyCode: 9 });
+  volumeBtn.focus();
+  env.doc.dispatchEvent({ type: 'focusin', target: volumeBtn });
+  await new Promise(r => setTimeout(r, 90));
+  assert.equal(env.doc.activeElement, volumeBtn);
+
+  hotkeys.stop();
+});
+
+test('frame-bridge: announces only after session exists and forwards allowed hotkeys to visible iframe', () => {
+  const parentEnv = createEnv({ href: 'https://parent.test/', isTop: true });
+  const childEnv = createEnv({ href: 'https://embed.test/player', isTop: false });
+
+  // Wire child -> parent and parent -> child postMessage
+  const iframe = parentEnv.doc.createElement('iframe');
+  iframe.contentWindow = childEnv.win;
+  parentEnv.doc.body.appendChild(iframe);
+  childEnv.win.top = {
+    postMessage(data) {
+      parentEnv.win.dispatchEvent({ type: 'message', source: childEnv.win, origin: 'https://embed.test', data });
+    }
+  };
+  childEnv.win.postMessage = data => {
+    childEnv.win.dispatchEvent({ type: 'message', source: childEnv.win.top, origin: 'https://parent.test', data });
+  };
+
+  const pCtx = new RuntimeContext({ win: parentEnv.win, doc: parentEnv.doc, loc: parentEnv.loc, GM: parentEnv.gm });
+  const pActions = new ActionRegistry(pCtx);
+  const pBridge = new FrameBridge(pCtx);
+  pCtx.frameBridge = pBridge;
+  const pHotkeys = new HotkeyManager(pCtx, pActions, () => pCtx.currentSession);
+  pCtx.hotkeys = pHotkeys;
+  pBridge.start();
+  pHotkeys.start();
+
+  const cCtx = new RuntimeContext({ win: childEnv.win, doc: childEnv.doc, loc: childEnv.loc, GM: childEnv.gm });
+  const cActions = new ActionRegistry(cCtx);
+  const cBridge = new FrameBridge(cCtx);
+  cCtx.frameBridge = cBridge;
+  const cHotkeys = new HotkeyManager(cCtx, cActions, () => cCtx.currentSession);
+  cCtx.hotkeys = cHotkeys;
+  cBridge.start();
+  cHotkeys.start();
+
+  // Before child has a video, parent knows no video frame
+  assert.equal(pBridge.videoFrameSources.size, 0);
+
+  const video = childEnv.doc.createElement('video');
+  childEnv.doc.body.appendChild(video);
+  const calls = [];
+  cCtx.currentSession = {
+    video,
+    isConnected: () => true,
+    isVisible: () => true,
+    canSeek: () => true,
+    canSeekToPercent: () => true,
+    isForcedLive: () => false,
+    adjustVolume(d) { calls.push(`vol:${d}`); },
+    togglePip() { calls.push('pip'); },
+    resetTemporarySpeed() {}
+  };
+  cCtx.bus.emit('videochange', cCtx.currentSession);
+  assert.equal(pBridge.videoFrameSources.size, 1);
+
+  // Parent ArrowUp forwards to child (and keyup releases forwarded key ownership)
+  const up = makeKeyEv('keydown', { keyCode: 38, code: 'ArrowUp' });
+  pHotkeys.onKeyDown(up);
+  pHotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 38, code: 'ArrowUp' }));
+  assert.equal(up.defaultPrevented, true);
+  assert.deepEqual(calls, ['vol:0.1']);
+
+  // Privileged PiP ('I' = 73) is NOT forwarded
+  calls.length = 0;
+  const pip = makeKeyEv('keydown', { keyCode: 73, code: 'KeyI' });
+  pHotkeys.onKeyDown(pip);
+  assert.equal(pip.defaultPrevented, false);
+  assert.deepEqual(calls, []);
+
+  // CSS-hidden iframe is skipped
+  iframe._computed.visibility = 'hidden';
+  const up2 = makeKeyEv('keydown', { keyCode: 38, code: 'ArrowUp' });
+  pHotkeys.onKeyDown(up2);
+  assert.equal(up2.defaultPrevented, false);
+
+  pBridge.stop(); pHotkeys.stop();
+  cBridge.stop(); cHotkeys.stop();
+});

@@ -1,0 +1,16 @@
+{
+  "name": "html5ve",
+  "version": "4.1.2",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:min": "node scripts/build.mjs --minify",
+    "build:pretty": "node scripts/build.mjs --pretty",
+    "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/build.mjs --check && node --check dist/HTML5VE.user.js && node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

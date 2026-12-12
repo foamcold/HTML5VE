@@ -1,0 +1,7651 @@
+// ==UserScript==
+// @name             HTML5视频增强
+// @name:en          HTML5 Video Enhancement
+// @namespace        https://greasyfork.org/users/1015451
+// @version          4.1.2
+// @description      面向全站点的 HTML5 视频增强：截图、画中画、缓存、网页全屏、静音切换、默认播放速度与按站点倍速/音量记忆、每个功能可绑定多个键盘按键或鼠标左右中侧键（含长按/短按两套独立设置）、可自定义快进与音量跨度、可突破 100% 的音量上限（最高 300%）、0-9 数字键跳转、自定义进度比例、快捷键搜索翻页、跨框架扩展，并保留主流视频网站专项适配（含 YouTube / TikTok）。
+// @description:en   Global HTML5 video enhancer: screenshots, picture-in-picture, caching, web fullscreen, mute toggle, default playback speed with per-site speed & volume memory, multiple keyboard or mouse shortcuts per action (separate tap and hold bindings), customizable seek/volume intervals and a volume ceiling above 100% (up to 300%), configurable 0-9 digit seeking targets, searchable paginated shortcut settings, cross-iframe support, and site-specific adapters including YouTube and TikTok.
+// @author           foamcold
+// @license          MIT
+// @run-at           document-start
+// @grant            GM_addStyle
+// @grant            GM_setValue
+// @grant            GM_getValue
+// @grant            GM_registerMenuCommand
+// @grant            GM_xmlhttpRequest
+// @grant            unsafeWindow
+// @connect          vdn.apps.cntv.cn
+// @match            *://*/*
+// @exclude          *://challenges.cloudflare.com/*
+// @exclude          *://*.challenges.cloudflare.com/*
+// @exclude          *://*/cdn-cgi/challenge-platform/*
+// ==/UserScript==
+
+// Built from 29 ES modules (mode=readable).
+// Module index:
+//   01. core/dom.js
+//   02. adapters/cctv.js
+//   03. adapters/simple.js
+//   04. core/keys.js
+//   05. core/player-detect.js
+//   06. player/fullscreen.js
+//   07. player/tip.js
+//   08. adapters/tencent.js
+//   09. adapters/tiktok.js
+//   10. adapters/x-twitter.js
+//   11. adapters/youtube.js
+//   12. adapters/index.js
+//   13. core/i18n.js
+//   14. core/context.js
+//   15. core/popup-guard.js
+//   16. core/video-registry.js
+//   17. core/config.js
+//   18. input/actions.js
+//   19. input/frame-bridge.js
+//   20. input/mouse.js
+//   21. input/hotkeys.js
+//   22. player/audio-boost.js
+//   23. player/memory.js
+//   24. player/rotation.js
+//   25. player/seek.js
+//   26. player/session.js
+//   27. ui/panel.css.js
+//   28. ui/settings-panel.js
+//   29. main.js
+
+(function () {
+'use strict';
+
+// === core/dom.js ===
+const mod_core_dom = (() => {
+  const MIN_VISIBLE_AREA = 100;
+  const EDITABLE_SELECTOR =
+    'textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="searchbox"], [role="combobox"]';
+  const INTERACTIVE_SELECTOR =
+    'button, summary, a[href], area[href], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"], [aria-haspopup]';
+  const LINK_SELECTOR = 'a[href], area[href], [role="link"]';
+  const NON_TYPING_INPUTS = new Set(['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file', 'hidden']);
+  const q = (doc, sel, parent) => (parent || doc)?.querySelector?.(sel) || null;
+  const qa = (doc, sel, parent) => Array.from((parent || doc)?.querySelectorAll?.(sel) || []);
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const r1 = (re, s) => re.exec(s)?.[1] || false;
+  const getMainDomain = host => {
+    const parts = String(host || '').split('.').filter(Boolean);
+    if (parts.length < 2) return parts[0] || '';
+    let i = parts.length - 2;
+    if (/^(com?|cc|tv|net|org|gov|edu)$/.test(parts[i])) i--;
+    return parts[Math.max(i, 0)];
+  };
+  const getStyle = (win, el, prop) => {
+    if (!el) return '';
+    if (el.style?.[prop]) return el.style[prop];
+    const view = win || (typeof window !== 'undefined' ? window : null);
+    if (!view?.getComputedStyle) return '';
+    const cs = view.getComputedStyle(el, '');
+    return cs?.getPropertyValue(prop.replace(/([A-Z])/g, '-$1').toLowerCase()) || '';
+  };
+  const clearChildren = node => {
+    while (node?.firstChild) node.removeChild(node.firstChild);
+  };
+  const appendNodes = (parent, children = []) => {
+    for (const child of (Array.isArray(children) ? children : [children]).flat()) {
+      if (child === null || child === undefined || child === false) continue;
+      parent.appendChild(child.nodeType ? child : parent.ownerDocument.createTextNode(String(child)));
+    }
+    return parent;
+  };
+  const h = (doc, tag, attrs = {}, children = []) => {
+    const el = doc.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === 'className') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k === 'style') el.style.cssText = v;
+      else if (k in el) el[k] = v;
+      else el.setAttribute(k, v);
+    }
+    return appendNodes(el, children);
+  };
+  const doClick = (doc, target) => {
+    const el = typeof target === 'string' ? q(doc, target) : target;
+    if (!el) return;
+    if (typeof el.click === 'function') el.click();
+    else el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  };
+  const clickDualButton = (doc, win, btn) => {
+    if (!btn) return;
+    const self = !btn.nextElementSibling || getStyle(win, btn, 'display') !== 'none';
+    doClick(doc, self ? btn : btn.nextElementSibling);
+  };
+  const polling = (doc, cb, cond, stop = true, interval = 300) => {
+    const fn = typeof cond === 'string' ? () => q(doc, cond) : cond;
+    const timer = setInterval(() => {
+      const res = fn();
+      if (!res) return;
+      if (stop) clearInterval(timer);
+      cb(res);
+    }, interval);
+    return timer;
+  };
+  const climbUp = el => {
+    const p = el?.parentNode;
+    return p && p.nodeType === 11 && p.host ? p.host : p;
+  };
+  const containsDeep = (container, child) => {
+    if (!container || !child) return false;
+    try {
+      if (container.contains?.(child)) return true;
+    } catch {}
+    for (let node = child; node; node = climbUp(node)) {
+      if (node === container) return true;
+    }
+    return false;
+  };
+  const closest = (node, selector, stopNode) => {
+    for (let el = node; el && el !== stopNode; el = climbUp(el)) {
+      if (el.nodeType === 1 && el.matches?.(selector)) return el;
+    }
+    return null;
+  };
+  const eventPath = event => {
+    if (typeof event?.composedPath === 'function') {
+      const p = event.composedPath();
+      if (p?.length) return p;
+    }
+    const path = [];
+    for (let node = event?.target; node; node = climbUp(node)) path.push(node);
+    return path;
+  };
+  const eventPathHas = (event, selector) =>
+    eventPath(event).some(n => n?.nodeType === 1 && n.matches?.(selector));
+  const isLinkActivationTarget = event =>
+    eventPathHas(event, LINK_SELECTOR) || !!closest(event?.target, LINK_SELECTOR);
+  const getDeepActiveElement = doc => {
+    let el = doc?.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    return el;
+  };
+  const isEditableTarget = el => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.matches?.('input')) {
+      const type = String(el.type || el.getAttribute?.('type') || 'text').toLowerCase();
+      return !NON_TYPING_INPUTS.has(type);
+    }
+    return !!(el.isContentEditable || el.matches?.(EDITABLE_SELECTOR) || el.closest?.(EDITABLE_SELECTOR));
+  };
+  const isTypingContext = (doc, event) =>
+    doc?.designMode === 'on' ||
+    isEditableTarget(getDeepActiveElement(doc)) ||
+    isEditableTarget(event?.target) ||
+    eventPath(event).some(isEditableTarget);
+  const isInteractiveTarget = el =>
+    !!(el && el.nodeType === 1 && (el.matches?.(INTERACTIVE_SELECTOR) || el.closest?.(INTERACTIVE_SELECTOR)));
+  const isInteractiveContext = (doc, event) =>
+    isInteractiveTarget(getDeepActiveElement(doc)) ||
+    isInteractiveTarget(event?.target) ||
+    eventPath(event).some(isInteractiveTarget);
+  const isNativeMediaControlContext = (doc, event, video) => {
+    if (!video?.controls) return false;
+    const active = getDeepActiveElement(doc);
+    return active === video || (event?.target === video && doc?.activeElement === video);
+  };
+
+  const KEEP_FOCUS_SEL = 'dialog[open], [role="dialog"], [role="alertdialog"], .h5-enhanced-sidebar';
+  const shouldReleaseControlFocus = (doc, el, session) => {
+    if (!el || el.nodeType !== 1 || !session?.video) return false;
+    const body = doc?.body;
+    const docEl = doc?.documentElement;
+    if (el === body || el === docEl) return false;
+    if (isEditableTarget(el)) return false;
+    if (el.getAttribute?.('aria-expanded') === 'true') return false;
+    if (closest(el, KEEP_FOCUS_SEL)) return false;
+    if (el === session.video) return true;
+    const shell = session.shell;
+    if (shell && shell !== body && shell !== docEl) {
+      return el === shell || containsDeep(shell, el);
+    }
+    return containsDeep(session.video.parentElement, el);
+  };
+  const releasePlayerControlFocus = (doc, session) => {
+    try {
+      const active = getDeepActiveElement(doc);
+      if (!shouldReleaseControlFocus(doc, active, session)) return false;
+      active.blur?.();
+      const topActive = doc?.activeElement;
+      if (topActive && topActive !== active && shouldReleaseControlFocus(doc, topActive, session)) {
+        topActive.blur?.();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const isCloudflareChallengeUrl = loc => {
+    const host = String(loc?.hostname || '').toLowerCase();
+    const path = String(loc?.pathname || '').toLowerCase();
+    const search = String(loc?.search || '');
+    return host === 'challenges.cloudflare.com' ||
+      host.endsWith('.challenges.cloudflare.com') ||
+      path.includes('/cdn-cgi/challenge-platform/') ||
+      /(?:^|[?&])__cf_chl_(?:tk|rt_tk)=/i.test(search);
+  };
+  const isCloudflareChallengeDocument = (doc, loc = doc?.location) => {
+    if (isCloudflareChallengeUrl(loc)) return true;
+    if (!doc?.querySelector) return false;
+    if (doc.querySelector('#challenge-running, #challenge-stage, form#challenge-form, .cf-challenge, [data-testid="challenge-stage"]')) {
+      return true;
+    }
+    return /^(just a moment|attention required!?)/i.test(String(doc.title || '').trim()) &&
+      !!doc.querySelector('[class*="cf-"], [id*="cf-"]');
+  };
+  const viewArea = (win, doc, el) => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return 0;
+    const r = el.getBoundingClientRect();
+    const vw = win.innerWidth || doc?.documentElement?.clientWidth || 0;
+    const vh = win.innerHeight || doc?.documentElement?.clientHeight || 0;
+    return Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)) *
+      Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+  };
+  const isVisibleEnough = (win, doc, el) => viewArea(win, doc, el) >= MIN_VISIBLE_AREA;
+  const stopEvent = event => {
+    if (!event) return;
+    try { event.stopImmediatePropagation?.(); } catch {}
+    try { event.stopPropagation?.(); } catch {}
+    try { if (event.cancelable !== false) event.preventDefault?.(); } catch {}
+  };
+  const goNextByNumberedUrl = loc => {
+    const s = loc.pathname;
+    const m = s.match(/(\d+)(\D*)$/);
+    if (!m) return false;
+    loc.assign(s.slice(0, m.index) + (+m[1] + 1) + m[2]);
+    return true;
+  };
+  const nodeMetaText = el => {
+    if (!el || el.nodeType !== 1) return '';
+    const cls = typeof el.className === 'string' ? el.className : el.getAttribute?.('class') || '';
+    return `${el.tagName || ''} ${el.id || ''} ${cls} ${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('title') || ''}`;
+  };
+
+  return { MIN_VISIBLE_AREA, INTERACTIVE_SELECTOR, LINK_SELECTOR, q, qa, sleep, r1, getMainDomain, getStyle, clearChildren, appendNodes, h, doClick, clickDualButton, polling, climbUp, containsDeep, closest, eventPath, isLinkActivationTarget, getDeepActiveElement, isEditableTarget, isTypingContext, releasePlayerControlFocus, isCloudflareChallengeDocument, viewArea, isVisibleEnough, stopEvent, goNextByNumberedUrl, nodeMetaText };
+})();
+
+// === adapters/cctv.js ===
+const mod_adapters_cctv = (() => {
+  const { clearChildren, r1, sleep } = mod_core_dom;
+
+  const SHELL_SEL = '.flash,#myFlash,#myPlayer';
+  const NATIVE_SEL = '.video-js, video[data-tm5-video]';
+  const createCctvAdapter = ctx => ({
+    id: 'cctv',
+    match: () => /cntv\.cn|cctv\.com/.test(ctx.host) && !/^\/live\//.test(ctx.path),
+    setup() {
+      if (ctx.win.vodh5player) return;
+      const is1P = /\.c[nc]tv\.c/.test(ctx.host);
+      const hasNative = (root = ctx.query(SHELL_SEL)) => {
+        try { return !!root && (root.matches?.(NATIVE_SEL) || !!ctx.query(NATIVE_SEL, root)); } catch { return false; }
+      };
+      const waitNative = (ms = 2500) => new Promise(resolve => {
+        if (hasNative()) return resolve(true);
+        let done = false;
+        const MO = ctx.win.MutationObserver || MutationObserver;
+        const finish = ok => { if (!done) { done = true; obs.disconnect(); clearTimeout(t); resolve(ok); } };
+        const obs = new MO(() => { if (hasNative()) finish(true); });
+        obs.observe(ctx.doc.documentElement || ctx.doc, { childList: true, subtree: true });
+        const t = setTimeout(() => finish(hasNative()), ms);
+      });
+
+      (async () => {
+        if (is1P) ctx.addStyle('.video_left,.jscroll-e,#sc0{height:500px!important}.gm-fp-body .flash,#myFlash,div[data-player],.vo_nr{height:100%!important}.gm-fp-body :is(.flash,#myFlash){width:100%!important}');
+        await sleep(600);
+        if (is1P && (ctx.win.vodh5player || await waitNative())) return;
+        try {
+          let vid = '';
+          if (is1P) {
+            vid = ctx.win.guid ||
+              r1(/^https?:\/\/tv\.cntv\.cn\/video\/\w+\/(\w+)/, ctx.loc.href) ||
+              r1(/^https?:\/\/xiyou\.cctv\.com\/\w-([\w-]+)\.html/, ctx.loc.href);
+            if (!vid) {
+              const adv = ctx.queryAll('script').find(el => el.src?.endsWith('Advertise.js'));
+              if (adv?.parentNode) vid = r1(/"videoCenterId","(\w+)"/, ctx.queryAll('script', adv.parentNode).map(e => e.textContent).join(''));
+            }
+          } else {
+            vid = r1(/videoCenterId=([^&]+)/, ctx.query('embed[src*="//player.cntv.cn/"]')?.getAttribute('flashvars') || '');
+          }
+          if (!vid) return;
+          const resp = await new Promise((onload, onerror) => ctx.GM.xhr({
+            method: 'GET', url: `https://vdn.apps.cntv.cn/api/getHttpVideoInfo.do?pid=${vid}`,
+            responseType: 'json', onload, onerror, ontimeout: onerror
+          }));
+          const src = resp.response?.hls_url;
+          const el = src && ctx.query(is1P ? SHELL_SEL : 'embed,object');
+          if (!el || (is1P && (ctx.win.vodh5player || hasNative(el)))) return;
+          const parent = is1P ? el : el.parentNode;
+          if (!parent) return;
+          const hi = is1P ? `${parent.clientHeight || 500}px` : '97%';
+          clearChildren(parent);
+          if (is1P) {
+            if (parent.parentNode) parent.parentNode.style.height = hi;
+            parent.style.height = hi;
+          }
+          if (!ctx.win.Clappr) {
+            await ctx.loadScript('https://cdn.jsdelivr.net/npm/clappr@latest/dist/clappr.min.js');
+            await ctx.loadScript('https://cdn.jsdelivr.net/gh/clappr/clappr-level-selector-plugin@latest/dist/level-selector.min.js');
+          }
+          if ((is1P && (ctx.win.vodh5player || hasNative(parent))) || !ctx.win.Clappr) return;
+          const player = new ctx.win.Clappr.Player({
+            source: src, autoPlay: true, width: '100%', height: hi, parent,
+            plugins: ctx.win.LevelSelector ? [ctx.win.LevelSelector] : []
+          });
+          if (is1P) {
+            const MO = ctx.win.MutationObserver || MutationObserver;
+            const guard = new MO(() => {
+              if (!hasNative(parent)) return;
+              try { player.destroy(); } catch {}
+              guard.disconnect();
+            });
+            guard.observe(parent, { childList: true, subtree: true });
+            setTimeout(() => guard.disconnect(), 10000);
+          }
+        } catch (err) {
+          console.error('CCTV H5 inject failed:', err);
+        }
+      })();
+    }
+  });
+
+  return { createCctvAdapter };
+})();
+
+// === adapters/simple.js ===
+const mod_adapters_simple = (() => {
+  const { doClick } = mod_core_dom;
+
+  const createSimpleAdapters = ctx => {
+    const clickOrHover = (primary, fallback) => {
+      const btn = ctx.query(primary);
+      if (btn) return doClick(ctx.doc, btn);
+      const more = ctx.query('.kui-more-0, more-control');
+      if (more) {
+        more.dispatchEvent(new MouseEvent('mouseenter'));
+        setTimeout(() => doClick(ctx.doc, ctx.query(fallback)), 50);
+      }
+    };
+
+    const youku = {
+      id: 'youku',
+      match: () => ctx.domain === 'youku',
+      selectors: { shell: '.youku-film-player, #ykPlayer, #youku-player, .yk-player' },
+      controls: {
+        webFullscreen: () => clickOrHover('.kui-webfullscreen-icon-0, #webfullscreen-icon, .kui-webfullscreen2-icon-0', '.kui-webfullscreen2-icon-0'),
+        fullscreen: () => clickOrHover('.kui-fullscreen-icon-0, #fullscreen-icon, .kui-fullscreen2-icon-0', '.kui-fullscreen2-icon-0')
+      },
+      onVideoChange(session) {
+        const sync = () => {
+          if (!session.video) return;
+          const pct = `${Math.round(session.video.volume * 100)}%`;
+          const cur = ctx.query('.kui-volumecontrol-volume-current');
+          const thumb = ctx.query('.kui-volumecontrol-input-range-thumb');
+          const tip = ctx.query('.kui-volumecontrol-volume-tip, #volume-tip');
+          if (cur) cur.style.height = cur.style.width = pct;
+          if (thumb) thumb.style.bottom = thumb.style.left = pct;
+          if (tip) tip.textContent = pct;
+        };
+        session.video.addEventListener('volumechange', sync);
+        sync();
+        return () => session.video.removeEventListener('volumechange', sync);
+      }
+    };
+
+    const bilibili = {
+      id: 'bilibili',
+      match: () => ctx.domain === 'bilibili',
+      selectors: {
+        shell: '#bilibili-player',
+        next: '.bpx-player-ctrl-next',
+        webFullscreen: '.bpx-player-ctrl-web',
+        fullscreen: '.bpx-player-ctrl-full'
+      },
+      setup() {
+        if (ctx.host.startsWith('live.')) ctx.mergeConfig({ isLive: true });
+      }
+    };
+
+    const douyin = {
+      id: 'douyin',
+      match: () => ctx.domain === 'douyin',
+      setup() { ctx.mergeConfig({ smartVideo: true }); }
+    };
+
+    const vod115 = {
+      id: '115vod',
+      match: () => ctx.domain === '115' || ctx.host.includes('115vod'),
+      selectors: ctx.host.includes('115.com')
+        ? { shell: '#my-app, .dplayer' }
+        : { shell: '#js-video_box', webFullscreen: 'a[rel="web_fullscreen"]' },
+      onVideoChange(session) {
+        const isLixian = ctx.host.includes('115.com');
+        const sync = () => {
+          if (!session.video) return;
+          const val = Math.round(session.video.volume * 100);
+          const pct = `${val}%`;
+          if (isLixian) {
+            const range = ctx.query('input[type="range"].range');
+            if (range) {
+              range.value = val;
+              range.dispatchEvent(new Event('input', { bubbles: true }));
+              range.dispatchEvent(new Event('change', { bubbles: true }));
+            } else {
+              const dp = session.video.closest?.('.dplayer');
+              if (dp) {
+                ctx.query('.dplayer-volume-bar-wrap', dp)?.setAttribute('data-balloon', pct);
+                const bar = ctx.query('.dplayer-volume-bar-inner', dp);
+                if (bar) bar.style.width = pct;
+              }
+            }
+          } else {
+            const bar = ctx.query('span[rel="volume_in"]');
+            const txt = ctx.query('em[rel="volume_value"]');
+            if (bar) bar.style.height = pct;
+            if (txt) txt.textContent = pct;
+          }
+        };
+        session.video.addEventListener('volumechange', sync);
+        sync();
+        return () => session.video.removeEventListener('volumechange', sync);
+      }
+    };
+
+    const iqiyi = {
+      id: 'iqiyi',
+      match: () => ctx.domain === 'iqiyi',
+      selectors: {
+        shell: '.XPlayer_root__eWzab',
+        webFullscreen: 'div[class*="playerButtons_videofullBtn"]',
+        fullscreen: 'div[class*="playerButtons_fullScreenBtn"], div[data-ai-entity="全屏按钮"]'
+      },
+      hotkeys: { delete: [38, 40] },
+      onVideoChange(session) {
+        const sync = () => {
+          const el = ctx.query('.playerButtons_txtBtn__3p85H #text, div[class*="playerButtons_txtBtn"] #text');
+          if (el) el.textContent = session.video.playbackRate === 1 ? '倍速' : `${session.video.playbackRate.toFixed(1)}X`;
+        };
+        session.video.addEventListener('ratechange', sync);
+        sync();
+        return () => session.video.removeEventListener('ratechange', sync);
+      }
+    };
+
+    return [youku, bilibili, douyin, vod115, iqiyi];
+  };
+
+  return { createSimpleAdapters };
+})();
+
+// === core/keys.js ===
+const mod_core_keys = (() => {
+  const SHIFT_MASK = 1024;
+  const CTRL_MASK = 2048;
+  const ALT_MASK = 4096;
+  const META_MASK = 8192;
+  const HOLD_DELAY = 250;
+  const MOUSE_OFFSET = 65536;
+  const MOUSE_BUTTON_MAX = 4;
+  const MOUSE_DBL_OFFSET = 65568;
+  const MOUSE_DBL_BUTTON_MAX = 0;
+  const MAX_KEY_ID = MOUSE_DBL_OFFSET + MOUSE_DBL_BUTTON_MAX + 1;
+  const MAX_KB_KEY_ID = SHIFT_MASK + CTRL_MASK + ALT_MASK + META_MASK + SHIFT_MASK;
+  const MODIFIER_CODES = new Set([16, 17, 18, 91, 92, 224]);
+
+  const KEY_SPECS = [
+    [6, 'Help', ['Help'], ['Help']],
+    [8, 'Backspace', ['Backspace'], ['Backspace']],
+    [9, 'Tab', ['Tab'], ['Tab']],
+    [12, 'Clear', ['Clear'], ['Clear']],
+    [13, 'Enter', ['Enter'], ['Enter', 'NumpadEnter']],
+    [16, '', ['Shift'], ['ShiftLeft', 'ShiftRight']],
+    [17, '', ['Control', 'Ctrl'], ['ControlLeft', 'ControlRight']],
+    [18, '', ['Alt'], ['AltLeft', 'AltRight']],
+    [19, 'Pause', ['Pause'], ['Pause']],
+    [20, 'CapsLock', ['CapsLock'], ['CapsLock']],
+    [27, 'Esc', ['Escape', 'Esc'], ['Escape']],
+    [32, 'Space', ['Space', ' ', 'Spacebar'], ['Space']],
+    [33, 'PageUp', ['PageUp'], ['PageUp']],
+    [34, 'PageDown', ['PageDown'], ['PageDown']],
+    [35, 'End', ['End'], ['End']],
+    [36, 'Home', ['Home'], ['Home']],
+    [37, '←', ['ArrowLeft', 'Left'], ['ArrowLeft']],
+    [38, '↑', ['ArrowUp', 'Up'], ['ArrowUp']],
+    [39, '→', ['ArrowRight', 'Right'], ['ArrowRight']],
+    [40, '↓', ['ArrowDown', 'Down'], ['ArrowDown']],
+    [44, 'PrintScreen', ['PrintScreen'], ['PrintScreen']],
+    [45, 'Insert', ['Insert'], ['Insert']],
+    [46, 'Delete', ['Delete'], ['Delete']],
+    [91, '', ['Meta'], ['MetaLeft', 'OSLeft']],
+    [92, '', [], ['MetaRight', 'OSRight']],
+    [93, 'ContextMenu', ['ContextMenu'], ['ContextMenu', 'Menu']],
+    [106, '*', ['*'], ['NumpadMultiply']],
+    [107, '+', [], ['NumpadAdd']],
+    [109, '-', [], ['NumpadSubtract']],
+    [110, '.', [], ['NumpadDecimal']],
+    [111, '/', [], ['NumpadDivide']],
+    [144, 'NumLock', ['NumLock'], ['NumLock']],
+    [145, 'ScrollLock', ['ScrollLock'], ['ScrollLock']],
+    [186, ';', [';', ':'], ['Semicolon']],
+    [187, '=', ['=', '+'], ['Equal', 'NumpadEqual']],
+    [188, ',', [',', '<'], ['Comma']],
+    [189, '-', ['-', '_'], ['Minus']],
+    [190, '.', ['.', '>'], ['Period']],
+    [191, '/', ['/', '?'], ['Slash']],
+    [192, '`', ['`', '~'], ['Backquote']],
+    [219, '[', ['[', '{'], ['BracketLeft']],
+    [220, '\\', ['\\', '|'], ['Backslash']],
+    [221, ']', [']', '}'], ['BracketRight']],
+    [222, "'", ["'", '"'], ['Quote']]
+  ];
+
+  const keyCodeMap = Object.create(null);
+  const codeKeyMap = Object.create(null);
+  const keyLabelMap = Object.create(null);
+
+  for (const [code, label, keys, codes] of KEY_SPECS) {
+    if (label) keyLabelMap[code] = label;
+    for (const k of keys) keyCodeMap[k] = code;
+    for (const c of codes) codeKeyMap[c] = code;
+  }
+  for (let i = 1; i <= 24; i++) {
+    const f = `F${i}`;
+    keyCodeMap[f] = codeKeyMap[f] = 111 + i;
+    keyLabelMap[111 + i] = f;
+  }
+  for (let i = 0; i <= 9; i++) {
+    codeKeyMap[`Digit${i}`] = 48 + i;
+    codeKeyMap[`Numpad${i}`] = 96 + i;
+  }
+  for (let i = 0; i < 26; i++) {
+    codeKeyMap[`Key${String.fromCharCode(65 + i)}`] = 65 + i;
+  }
+
+  const MOUSE_LABELS = {
+    zh: ['鼠标左键', '鼠标中键', '鼠标右键', '鼠标侧键 1', '鼠标侧键 2'],
+    en: ['Mouse Left', 'Mouse Middle', 'Mouse Right', 'Mouse Side 1', 'Mouse Side 2']
+  };
+  const MOUSE_DBL_LABELS = {
+    zh: ['双击鼠标左键'],
+    en: ['Double-Click Left']
+  };
+  const normalizeMouseButton = value => {
+    const n = Number(value);
+    return Number.isInteger(n) && n >= 0 && n <= MOUSE_BUTTON_MAX ? n : null;
+  };
+  const mouseKeyId = button => {
+    const n = normalizeMouseButton(button);
+    return n === null ? null : MOUSE_OFFSET + n;
+  };
+  const mouseDblKeyId = (button = 0) => {
+    const n = Number(button);
+    return Number.isInteger(n) && n >= 0 && n <= MOUSE_DBL_BUTTON_MAX ? MOUSE_DBL_OFFSET + n : null;
+  };
+  const isMouseKey = key => {
+    const n = Number(key);
+    return Number.isInteger(n) && n >= MOUSE_OFFSET && n <= MOUSE_OFFSET + MOUSE_BUTTON_MAX;
+  };
+  const isMouseDblKey = key => {
+    const n = Number(key);
+    return Number.isInteger(n) && n >= MOUSE_DBL_OFFSET && n <= MOUSE_DBL_OFFSET + MOUSE_DBL_BUTTON_MAX;
+  };
+  const getMouseButton = key => (isMouseKey(key) ? Number(key) - MOUSE_OFFSET : null);
+  const normalizeKey = key => {
+    if (typeof key !== 'number' && typeof key !== 'string') return null;
+    const n = Number(key);
+    if (!Number.isInteger(n) || n <= 0 || n >= MAX_KEY_ID) return null;
+    if (isMouseKey(n) || isMouseDblKey(n)) return n;
+    if (n >= MAX_KB_KEY_ID) return null;
+    const base = n % SHIFT_MASK;
+    if (base <= 0 || base === 229 || MODIFIER_CODES.has(base)) return null;
+    return n;
+  };
+
+  const posNum = v => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const getKeyCode = event => {
+    if (!event) return 0;
+    const legacy = posNum(event.keyCode) || posNum(event.which) || posNum(event.charCode);
+    if (legacy) return legacy;
+    if (event.code && (codeKeyMap[event.code] || keyCodeMap[event.code])) {
+      return codeKeyMap[event.code] || keyCodeMap[event.code];
+    }
+    if (event.key && keyCodeMap[event.key]) return keyCodeMap[event.key];
+    if (event.key && event.key.length === 1) return event.key.toUpperCase().charCodeAt(0);
+    return 0;
+  };
+  const keyId = event => {
+    if (!event) return 0;
+    if (event.h5veMouse === true) return mouseKeyId(event.button) || 0;
+    if (Number.isInteger(event.h5veKeyId)) return normalizeKey(event.h5veKeyId) || 0;
+    const code = getKeyCode(event);
+    if (!code) return 0;
+    return code +
+      (event.shiftKey ? SHIFT_MASK : 0) +
+      (event.ctrlKey ? CTRL_MASK : 0) +
+      (event.altKey ? ALT_MASK : 0) +
+      (event.metaKey ? META_MASK : 0);
+  };
+  const getKeyLabel = (code, lang = 'zh') => {
+    const n = Number(code);
+    if (!Number.isInteger(n) || n <= 0) return '';
+    if (isMouseDblKey(n)) {
+      const btn = n - MOUSE_DBL_OFFSET;
+      const table = MOUSE_DBL_LABELS[lang] || MOUSE_DBL_LABELS.zh;
+      return table[btn] || (lang === 'en' ? `Double-Click Mouse ${btn}` : `双击鼠标按键 ${btn}`);
+    }
+    if (isMouseKey(n)) {
+      const btn = n - MOUSE_OFFSET;
+      const table = MOUSE_LABELS[lang] || MOUSE_LABELS.zh;
+      return table[btn] || (lang === 'en' ? `Mouse ${btn}` : `鼠标按键 ${btn}`);
+    }
+    if (keyLabelMap[n]) return keyLabelMap[n];
+    if ((n >= 65 && n <= 90) || (n >= 48 && n <= 57)) return String.fromCharCode(n);
+    if (n >= 96 && n <= 105) return `Num${n - 96}`;
+    return `Key ${n}`;
+  };
+  const formatKey = (key, lang = 'zh') => {
+    const n = normalizeKey(key);
+    if (n === null) return '';
+    if (isMouseKey(n) || isMouseDblKey(n)) return getKeyLabel(n, lang);
+    const mods = [];
+    if (n & CTRL_MASK) mods.push('Ctrl');
+    if (n & ALT_MASK) mods.push('Alt');
+    if (n & SHIFT_MASK) mods.push('Shift');
+    if (n & META_MASK) mods.push('Meta');
+    const label = getKeyLabel(n % SHIFT_MASK, lang);
+    return mods.length ? `${mods.join(' + ')} + ${label}` : label;
+  };
+  const getDigitKeyIndex = event => {
+    const code = getKeyCode(event);
+    if (code >= 48 && code <= 57) return code - 48;
+    if (code >= 96 && code <= 105) return code - 96;
+    return null;
+  };
+  const isModifierOnly = (event, code = getKeyCode(event)) =>
+    MODIFIER_CODES.has(code) || /^(Shift|Control|Alt|Meta)$/i.test(String(event?.key || ''));
+
+  return { SHIFT_MASK, CTRL_MASK, ALT_MASK, META_MASK, HOLD_DELAY, mouseKeyId, mouseDblKeyId, isMouseDblKey, normalizeKey, getKeyCode, keyId, formatKey, getDigitKeyIndex, isModifierOnly };
+})();
+
+// === core/player-detect.js ===
+const mod_core_player_detect = (() => {
+  const { climbUp, closest, nodeMetaText } = mod_core_dom;
+
+  const BUILTIN_SHELL_SELECTOR = [
+    '.dplayer',
+    '.art-video-player',
+    '.video-js',
+    '.fluid_video_wrapper',
+    '.jwplayer',
+    '.plyr',
+    '.xgplayer',
+    '.xgplayer-container',
+    '.flowplayer',
+    '.shaka-video-container',
+    '.bitmovinplayer-container',
+    '.mejs__container',
+    '.prism-player',
+    '.tcp-skin',
+    '.fp-player',
+    '.kt-player',
+    'media-player',
+    '[data-player]'
+  ].join(', ');
+
+  const GENERIC_PLAY_SELECTOR = [
+    '.vjs-big-play-button',
+    '.plyr__control--overlaid',
+    '.fluid_initial_play',
+    '.fluid_initial_play_button',
+    '.jw-display-icon-display',
+    '.dplayer-play-icon',
+    '.art-state',
+    '.xgplayer-start',
+    '.fp-play',
+    '.fp-ui'
+  ].join(', ');
+
+  const AD_STATE_SEL = [
+    '.ad-showing',
+    '.ad-interrupting',
+    '.vjs-ad-playing',
+    '.vjs-ad-loading',
+    '.jw-flag-ads',
+    '.fluid_ad_playing',
+    '.ima-ad-container',
+    '.vast-blocker',
+    '.vast-player',
+    '[data-ad-playing="true"]'
+  ].join(', ');
+
+  const SKIP_AD_SEL = [
+    '.ytp-skip-ad-button',
+    '.ytp-ad-skip-button',
+    '.ytp-ad-skip-button-modern',
+    '.skip_button',
+    '.vast_skip_button',
+    '.vjs-skip-ad',
+    '.jw-skip',
+    '[class*="skip-ad"]',
+    '[class*="skip_ad"]',
+    '[class*="ad-skip"]',
+    '[class*="ad_skip"]',
+    '[id*="skip-ad"]',
+    '[id*="skip_ad"]'
+  ].join(', ');
+
+  const GESTURE_SURFACE_SELECTOR = [
+    '[data-h5ve-surface]',
+    'media-gesture',
+    '.vds-gesture',
+    '.vds-gestures',
+    '.vds-blocker',
+    '.vds-controls-spacer'
+  ].join(', ');
+
+  const AD_TOKEN_RE = /(?:^|[\s_:/-])(ads?|adv|advert(?:ising|isement)?|preroll|midroll|postroll|vast|vpaid|ima|exoclick|juicyads|trafficjunky|popunder|promo|sponsor(?:ed)?|commercial|dismiss|consent|agegate|paywall|captcha|verify|unmute|popup|modal|dialog)(?:$|[\s_:/-])/i;
+  const AD_COMPOUND_RE = /(?:skip[-_]?ad|ad[-_]?skip|vast[-_]?skip|vast[-_]?blocker|ad[-_]?overlay|ad[-_]?container|ad[-_]?blocker|ad[-_]?click|ad[-_]?wrap|ad[-_]?layer|ad[-_]?banner|banner[-_]?ad|big[-_]?play|start[-_]?play|click[-_]?to[-_]?play|play[-_]?overlay|age[-_]?gate|close[-_]?ad)/i;
+
+  const AD_VIDEO_RE = /(?:^|[\s_:/-])(preroll|midroll|postroll|vast|vpaid|ima|ad[-_]?video|video[-_]?ad|ad[-_]?player|ad[-_]?container|ad[-_]?slot|commercial)(?:$|[\s_:/-])/i;
+  const OVERLAY_ACTION_TEXT_RE = /skip|跳过|关闭广告|close\s*ad|continue|继续播放|点击播放|click\s*to\s*play|unmute|取消静音|进入播放|watch\s*now|广告|\bads?\b/i;
+  const SHELL_NAME_RE = /(?:^|[\s_-])(player|video[-_]?box|video[-_]?wrap|video[-_]?wrapper|video[-_]?container|media[-_]?player|movie[-_]?player|embed[-_]?player|vjs|jwplayer|plyr|fluid|dplayer|xgplayer|artplayer|flowplayer|clappr)(?:$|[\s_-])/i;
+  const PAGE_CONTAINER_SEL = 'body, html, main, article, section, header, footer, nav, aside';
+
+  const splitCamel = s => String(s || '').replace(/([a-z])([A-Z])/g, '$1 $2');
+
+  const matchesSafe = (el, sel) => {
+    try { return !!(el && el.nodeType === 1 && el.matches?.(sel)); } catch { return false; }
+  };
+  const isElementRendered = (win, el) => {
+    if (!el || el.nodeType !== 1 || el.isConnected === false || el.hidden) return false;
+    try {
+      const st = win?.getComputedStyle?.(el);
+      if (st) {
+        if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return false;
+        const op = parseFloat(st.opacity);
+        if (Number.isFinite(op) && op <= 0.01) return false;
+      }
+    } catch {}
+    try {
+      const r = el.getBoundingClientRect?.();
+      if (r && Number.isFinite(r.width) && Number.isFinite(r.height)) return r.width > 1 && r.height > 1;
+    } catch {}
+    return (Number(el.offsetWidth) || 0) > 1 && (Number(el.offsetHeight) || 0) > 1;
+  };
+  const isClickableRendered = (win, el) => {
+    if (!isElementRendered(win, el)) return false;
+    try {
+      if (win?.getComputedStyle?.(el)?.pointerEvents === 'none') return false;
+    } catch {}
+    return true;
+  };
+  const isVideoRendered = (win, doc, video) => {
+    if (!video || video.isConnected === false) return false;
+    if (doc?.pictureInPictureElement === video) return true;
+    if (!isElementRendered(win, video)) return false;
+
+    const stop = doc?.body || doc?.documentElement;
+    for (let p = climbUp(video), d = 0; p && p !== stop && d < 5; p = climbUp(p), d++) {
+      if (p.nodeType !== 1) continue;
+      try {
+        const st = win?.getComputedStyle?.(p);
+        if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+      } catch {}
+    }
+    return true;
+  };
+  const hasVideoSource = video => {
+    if (!video) return false;
+    if (video.srcObject) return true;
+    if (String(video.currentSrc || video.src || '').trim()) return true;
+    try {
+      if (video.querySelector?.('source[src]')) return true;
+    } catch {}
+    return Number(video.readyState) > 0;
+  };
+  const isAdNode = node => {
+    if (!node || node.nodeType !== 1) return false;
+    if (matchesSafe(node, AD_STATE_SEL) || matchesSafe(node, SKIP_AD_SEL)) return true;
+    const meta = splitCamel(nodeMetaText(node));
+    if (AD_COMPOUND_RE.test(meta) || AD_TOKEN_RE.test(meta)) return true;
+    const ds = node.dataset;
+    if (ds && typeof ds === 'object') {
+      for (const [k, v] of Object.entries(ds)) {
+        const pair = splitCamel(`${k} ${String(v).slice(0, 32)}`);
+        if (AD_COMPOUND_RE.test(pair) || AD_TOKEN_RE.test(pair)) return true;
+      }
+    }
+    return false;
+  };
+  const isAdVideo = (video, doc) => {
+    if (!video) return false;
+    const stop = doc?.body || doc?.documentElement;
+    for (let n = video, d = 0; n && n !== stop && d < 5; n = climbUp(n), d++) {
+      if (n.nodeType !== 1) continue;
+      if (matchesSafe(n, AD_STATE_SEL)) return true;
+      const meta = splitCamel(nodeMetaText(n));
+      if (AD_VIDEO_RE.test(meta)) return true;
+    }
+    return false;
+  };
+  const isAdShowing = (win, doc, video, shell) => {
+    if (!video) return false;
+    const stop = doc?.body || doc?.documentElement;
+    for (let n = video, d = 0; n && n !== stop && d < 6; n = climbUp(n), d++) {
+      if (matchesSafe(n, AD_STATE_SEL)) return true;
+    }
+    const root = shell && shell !== stop ? shell : video.parentElement;
+    if (!root || root === stop || !root.querySelectorAll) return false;
+    if (matchesSafe(root, AD_STATE_SEL)) return true;
+    try {
+      for (const el of root.querySelectorAll(`${AD_STATE_SEL}, ${SKIP_AD_SEL}`)) {
+        if (el !== video && isClickableRendered(win, el)) return true;
+      }
+    } catch {}
+    return false;
+  };
+
+  const INLINE_TEXT_TAGS = /^(?:SPAN|B|STRONG|EM|I|SMALL|FONT|LABEL|P)$/;
+  const getDirectActionText = node => {
+    if (!node || node.nodeType !== 1) return '';
+
+    let text = '';
+    for (const child of node.childNodes || []) {
+      if (child.nodeType === 3) {
+        text += child.data || '';
+      } else if (child.nodeType === 1) {
+        if (!INLINE_TEXT_TAGS.test(String(child.tagName || '').toUpperCase())) return '';
+        if (child.querySelector?.('div, button, input, video, iframe')) return '';
+        text += child.textContent || '';
+      }
+    }
+    if (!text && !node.childNodes?.length && typeof node.textContent === 'string') text = node.textContent;
+    const trimmed = text.trim();
+    return trimmed.length > 0 && trimmed.length <= 48 ? trimmed : '';
+  };
+  const isOverlayInteractiveNode = (node, { win, video, shell } = {}) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node === video || node === shell) return false;
+    if (matchesSafe(node, GESTURE_SURFACE_SELECTOR)) return false;
+    const tag = String(node.tagName || '').toUpperCase();
+    if (tag === 'IFRAME' || tag === 'OBJECT' || tag === 'EMBED') return true;
+    if (isAdNode(node)) return true;
+    const txt = getDirectActionText(node);
+    if (txt && OVERLAY_ACTION_TEXT_RE.test(txt)) return true;
+    return false;
+  };
+  const findBuiltInShell = video => {
+    if (!video) return null;
+    if (matchesSafe(video, '.dplayer-video')) {
+      const dp = closest(video, '.dplayer');
+      dp?.closest?.('body > *')?.classList?.add('gm-dp-zTop');
+      return dp;
+    }
+    if (matchesSafe(video, '.art-video') && matchesSafe(video.parentNode, '.art-video-player')) {
+      const art = video.parentNode;
+      art.closest?.('body > *')?.classList?.add('gm-dp-zTop');
+      return art;
+    }
+    return closest(video, BUILTIN_SHELL_SELECTOR);
+  };
+  const findSmartPlayerContainer = (ctx, video) => {
+    const body = ctx.doc.body || ctx.doc.documentElement;
+    if (!video) return body;
+    const builtIn = findBuiltInShell(video);
+    if (builtIn) return builtIn;
+
+    let el = video;
+    let p = climbUp(el);
+    const w = Number(video.clientWidth) || Number(video.offsetWidth) || 0;
+    const h = Number(video.clientHeight) || Number(video.offsetHeight) || 0;
+    const baseArea = Math.max(1, w * h);
+
+    while (p && p !== body && p !== ctx.doc.documentElement) {
+      if (p.nodeType !== 1) { p = climbUp(p); continue; }
+      const pw = Number(p.clientWidth) || Number(p.offsetWidth) || 0;
+      const ph = Number(p.clientHeight) || Number(p.offsetHeight) || 0;
+      const tightFit = pw - w < 8 && ph - h < 8;
+
+      const namedWrapper = !matchesSafe(p, PAGE_CONTAINER_SEL) &&
+        SHELL_NAME_RE.test(nodeMetaText(p)) &&
+        pw <= w * 1.25 + 24 && ph <= h + 96 &&
+        pw * ph <= baseArea * 2.2 &&
+        (p.getElementsByTagName?.('video')?.length || 1) === 1;
+      if (!tightFit && !namedWrapper) break;
+      el = p;
+      p = climbUp(el);
+    }
+    return el || video;
+  };
+  const findVisiblePlayTrigger = (win, shell, video) => {
+    if (!shell || !shell.querySelectorAll) return null;
+    try {
+      for (const el of shell.querySelectorAll(GENERIC_PLAY_SELECTOR)) {
+        if (el !== video && !isAdNode(el) && isElementRendered(win, el)) return el;
+      }
+    } catch {}
+    return null;
+  };
+  const canTakeOverLeftClick = (ev, session, win, doc) => {
+    const video = session?.video;
+    if (!video) return false;
+
+    if (isAdShowing(win, doc, video, session.shell)) return false;
+
+    if (!hasVideoSource(video)) return false;
+
+    const neverPlayed = video.paused && Number(video.currentTime || 0) === 0 && !(video.played && video.played.length > 0);
+    if (neverPlayed && ev?.target && ev.target !== video) return false;
+    return true;
+  };
+
+  return { BUILTIN_SHELL_SELECTOR, GESTURE_SURFACE_SELECTOR, isVideoRendered, hasVideoSource, isAdVideo, isOverlayInteractiveNode, findBuiltInShell, findSmartPlayerContainer, findVisiblePlayTrigger, canTakeOverLeftClick };
+})();
+
+// === player/fullscreen.js ===
+const mod_player_fullscreen = (() => {
+  const { MIN_VISIBLE_AREA, climbUp, containsDeep, getStyle, nodeMetaText } = mod_core_dom;
+  const { findSmartPlayerContainer } = mod_core_player_detect;
+
+  const FULLPAGE_CSS = `
+    .gm-fp-root,.gm-fp-body { overflow:hidden!important }
+    .gm-fp-body .gm-fp-zTop,.h5ve-fixed-ancestor { position:relative!important; z-index:2147483646!important; transform:none!important; contain:none!important; perspective:none!important; filter:none!important; backdrop-filter:none!important }
+    .h5ve-fixed-ancestor,.h5ve-fixed-root { overflow:visible!important; clip-path:none!important; mask:none!important; isolation:auto!important; transform:none!important; contain:none!important; perspective:none!important; filter:none!important; backdrop-filter:none!important }
+    .h5ve-fixed-ancestor { opacity:1!important }
+    .gm-fp-wrapper { display:block!important; position:fixed!important; top:var(--h5-fp-top,0px)!important; left:var(--h5-fp-left,0px)!important; right:auto!important; bottom:auto!important; width:var(--h5-fp-vw,100vw)!important; height:var(--h5-fp-vh,100vh)!important; min-width:var(--h5-fp-vw,100vw)!important; min-height:var(--h5-fp-vh,100vh)!important; max-width:var(--h5-fp-vw,100vw)!important; max-height:var(--h5-fp-vh,100vh)!important; padding:0!important; margin:0!important; background:#000!important; z-index:2147483646!important; overflow:hidden!important; transform:none!important; contain:none!important; aspect-ratio:auto!important; box-sizing:border-box!important; opacity:1!important; visibility:visible!important; pointer-events:auto!important }
+    .gm-fp-wrapper .gm-fp-innerBox,.gm-fp-wrapper .gm-fp-fillBox { width:100%!important; height:100%!important; min-width:0!important; min-height:0!important; max-width:100%!important; max-height:100%!important; margin:0!important; padding:0!important; aspect-ratio:auto!important; box-sizing:border-box!important; flex:1 1 auto!important }
+    .gm-fp-wrapper .gm-fp-absCover { position:absolute!important; inset:0!important }
+    .gm-fp-wrapper :is(video.gm-fp-innerBox,video.gm-fp-fillBox,canvas.gm-fp-fillBox,iframe.gm-fp-fillBox,embed.gm-fp-fillBox,object.gm-fp-fillBox) { object-fit:contain!important; background:#000!important }
+  `;
+
+  const FILL_TAGS = /^(VIDEO|CANVAS|IFRAME|EMBED|OBJECT)$/;
+  const FILL_NAMES = /video|player|movie|media|screen|stage|poster|canvas|wrapper|container|viewport|render|play|area|box/i;
+  const styledDocs = new WeakSet();
+  class FullScreen {
+    constructor(ctx, target, getVideo = null) {
+      this.ctx = ctx;
+      this.target = target;
+      this.getVideo = getVideo;
+    }
+
+    isFull() {
+      const d = this.ctx.doc;
+      return !!(d.fullscreen || d.webkitIsFullScreen || d.mozFullScreen || d.fullscreenElement || d.webkitFullscreenElement || d.mozFullScreenElement);
+    }
+
+    _requestOn(el) {
+      const fn = el && (el.requestFullscreen || el.webkitRequestFullScreen || el.mozRequestFullScreen || el.msRequestFullScreen);
+      return fn ? fn.call(el) : undefined;
+    }
+
+    enter() {
+      const video = this.getVideo?.();
+      const fallback = () => {
+        if (!video || video === this.target) return;
+        try {
+          const res = this._requestOn(video);
+          if (res?.catch) res.catch(() => { try { video.webkitEnterFullscreen?.(); } catch {} });
+          else if (res === undefined) video.webkitEnterFullscreen?.();
+        } catch {
+          try { video.webkitEnterFullscreen?.(); } catch {}
+        }
+      };
+      try {
+        const res = this._requestOn(this.target);
+        if (res?.catch) return res.catch(() => fallback());
+        if (res === undefined) fallback();
+        return res;
+      } catch {
+        fallback();
+      }
+    }
+
+    exit() {
+      const d = this.ctx.doc;
+      const fn = d.exitFullscreen || d.webkitExitFullscreen || d.mozCancelFullScreen || d.msExitFullscreen;
+      return fn ? fn.call(d) : undefined;
+    }
+
+    toggle() {
+      return this.isFull() ? this.exit() : this.enter();
+    }
+  }
+  class FullPage {
+    constructor(ctx, container, getVideo, options = {}) {
+      this.ctx = ctx;
+      this.container = container;
+      this.getVideo = getVideo;
+      this.fixedMode = !!options.fixedMode;
+      this.extraRoots = options.extraRoots || [];
+      this._isFull = false;
+      this._marked = [];
+      this._hasEvents = false;
+      this._scroll = null;
+      this._onResize = () => {
+        this.syncViewport();
+        if (!this.fixedMode) this.notifyResize(60);
+      };
+      this.injectStyle();
+    }
+
+    injectStyle() {
+      const doc = this.ctx.doc;
+      if (doc && styledDocs.has(doc)) return;
+      this.ctx.addStyle(FULLPAGE_CSS);
+      if (doc) styledDocs.add(doc);
+    }
+
+    static contains(container, child) {
+      return containsDeep(container, child);
+    }
+
+    static getPlayerContainer(ctx, video) {
+      return findSmartPlayerContainer(ctx, video);
+    }
+
+    static isFull(ctx, el) {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return Math.abs(ctx.win.innerWidth - r.width) < 5 && Math.abs(ctx.win.innerHeight - r.height) < 5;
+    }
+
+    mark(el, cls) {
+      if (!el?.classList) return;
+      el.classList.add(cls);
+      this._marked.push([el, cls]);
+    }
+
+    clearMarks() {
+      for (const [el, cls] of this._marked.splice(0)) el?.classList?.remove(cls);
+    }
+
+    ensureContainer() {
+      const video = this.getVideo?.();
+      if (!this.container || (video && !containsDeep(this.container, video))) {
+        this.container = FullPage.getPlayerContainer(this.ctx, video);
+      }
+      return this.container;
+    }
+
+    shouldFillNode(el, baseRect, baseArea) {
+      if (!el || el.nodeType !== 1) return false;
+      if (FILL_TAGS.test(el.tagName)) return true;
+      const st = this.ctx.win.getComputedStyle?.(el);
+      if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+      const r = el.getBoundingClientRect();
+      const minArea = Math.max(MIN_VISIBLE_AREA, baseArea * 0.35);
+      if (r.width * r.height < minArea || r.width < Math.max(80, baseRect.width * 0.35) || r.height < Math.max(60, baseRect.height * 0.35)) {
+        return false;
+      }
+      return FILL_NAMES.test(nodeMetaText(el));
+    }
+
+    applyNodeMarks() {
+      const video = this.getVideo?.();
+      const body = this.ctx.doc.body || this.ctx.doc.documentElement;
+      for (let el = video; el && el !== this.container; el = climbUp(el)) {
+        if (el.nodeType === 1) this.mark(el, 'gm-fp-innerBox');
+      }
+      if (!this.fixedMode && video && this.container?.querySelectorAll) {
+        const baseRect = video.getBoundingClientRect();
+        const baseArea = Math.max(MIN_VISIBLE_AREA, baseRect.width * baseRect.height);
+        let count = 0;
+        for (const el of this.container.querySelectorAll('video, canvas, iframe, embed, object, [class], [id]')) {
+          if (count > 120) break;
+          if (el === this.container || !this.shouldFillNode(el, baseRect, baseArea)) continue;
+          this.mark(el, 'gm-fp-fillBox');
+          const pos = getStyle(this.ctx.win, el, 'position');
+          if (pos === 'absolute' || pos === 'fixed') this.mark(el, 'gm-fp-absCover');
+          count++;
+        }
+      }
+      const ancestorCls = this.fixedMode ? 'h5ve-fixed-ancestor' : 'gm-fp-zTop';
+      for (let el = climbUp(this.container); el && el !== body; el = climbUp(el)) {
+        if (el.nodeType === 1) this.mark(el, ancestorCls);
+      }
+      if (this.fixedMode) {
+        this.mark(this.container, 'h5ve-fixed-root');
+        for (const root of this.extraRoots) this.mark(root, 'h5ve-fixed-root');
+      }
+    }
+
+    syncViewport() {
+      if (!this._isFull || !this.container) return;
+      const vv = this.ctx.win.visualViewport;
+      const vw = Math.round(vv?.width || this.ctx.win.innerWidth || this.ctx.doc.documentElement.clientWidth || 0);
+      const vh = Math.round(vv?.height || this.ctx.win.innerHeight || this.ctx.doc.documentElement.clientHeight || 0);
+      if (vw) this.container.style.setProperty('--h5-fp-vw', `${vw}px`);
+      if (vh) this.container.style.setProperty('--h5-fp-vh', `${vh}px`);
+      if (this.fixedMode && this.container.isConnected) {
+        this.container.style.setProperty('--h5-fp-left', '0px');
+        this.container.style.setProperty('--h5-fp-top', '0px');
+        this.ctx.win.requestAnimationFrame?.(() => {
+          if (!this._isFull || !this.container?.isConnected) return;
+          const r = this.container.getBoundingClientRect?.();
+          if (!r) return;
+          this.container.style.setProperty('--h5-fp-left', Math.abs(r.left) > 1 ? `${Math.round(-r.left)}px` : '0px');
+          this.container.style.setProperty('--h5-fp-top', Math.abs(r.top) > 1 ? `${Math.round(-r.top)}px` : '0px');
+        });
+      }
+    }
+
+    notifyResize(delay = 0) {
+      setTimeout(() => this.ctx.win.dispatchEvent(new Event('resize')), delay);
+    }
+
+    restoreScroll(delay = 0) {
+      const pos = this._scroll;
+      if (!pos) return;
+      setTimeout(() => { try { this.ctx.win.scrollTo(pos.x, pos.y); } catch {} }, delay);
+    }
+
+    setViewportListeners(add) {
+      if (this._hasEvents === add) return;
+      this._hasEvents = add;
+      const op = add ? 'addEventListener' : 'removeEventListener';
+      this.ctx.win[op]('resize', this._onResize, true);
+      this.ctx.win.visualViewport?.[op]('resize', this._onResize);
+    }
+
+    enter() {
+      if (!this.ensureContainer()) return;
+      const body = this.ctx.doc.body || this.ctx.doc.documentElement;
+      if (this.fixedMode && (!body || !this.container?.isConnected)) return;
+      this._scroll = {
+        x: this.ctx.win.scrollX || this.ctx.win.pageXOffset || this.ctx.doc.documentElement.scrollLeft || 0,
+        y: this.ctx.win.scrollY || this.ctx.win.pageYOffset || this.ctx.doc.documentElement.scrollTop || 0
+      };
+      this.ctx.bus.emit('switchWebFullscreen', true);
+      this.clearMarks();
+      this.applyNodeMarks();
+      this.container.classList.add('gm-fp-wrapper');
+      if (!this.fixedMode) {
+        body.classList.add('gm-fp-body');
+        this.ctx.doc.documentElement.classList.add('gm-fp-root');
+      }
+      this._isFull = true;
+      this.setViewportListeners(true);
+      this.syncViewport();
+      for (const d of [0, 80, 240]) this.notifyResize(d);
+    }
+
+    exit() {
+      const body = this.ctx.doc.body || this.ctx.doc.documentElement;
+      this.ctx.bus.emit('switchWebFullscreen', false);
+      this.setViewportListeners(false);
+      this.container?.classList?.remove('gm-fp-wrapper');
+      for (const p of ['--h5-fp-vw', '--h5-fp-vh', '--h5-fp-left', '--h5-fp-top']) {
+        this.container?.style?.removeProperty(p);
+      }
+      if (!this.fixedMode) {
+        body.classList.remove('gm-fp-body');
+        this.ctx.doc.documentElement.classList.remove('gm-fp-root');
+      }
+      this.clearMarks();
+      this._isFull = false;
+      for (const d of [0, 80]) this.notifyResize(d);
+      for (const d of [0, 80, 240, 600]) this.restoreScroll(d);
+    }
+
+    toggle() {
+      this._isFull ? this.exit() : this.enter();
+    }
+
+    destroy() {
+      if (this._isFull) this.exit();
+      this.setViewportListeners(false);
+    }
+  }
+
+  return { FullScreen, FullPage };
+})();
+
+// === player/tip.js ===
+const mod_player_tip = (() => {
+  const { climbUp, closest, containsDeep, getStyle } = mod_core_dom;
+
+  const MAX_TIP_ITEMS = 5;
+  const TIP_DURATION = 1500;
+  const TIP_LEAVE_MS = 240;
+  const BASE_BOTTOM = 16;
+  const BAR_GAP = 10;
+  const NATIVE_CONTROLS_BOTTOM = 64;
+  const NATIVE_CONTROLS_IDLE_MS = 2600;
+  const TRACK_POLL_MS = 120;
+  const MAX_WRAPPER_SCAN = 160;
+  const VISUAL_LEAF_TAGS = new Set(['SVG', 'PATH', 'CANVAS', 'IMG', 'INPUT', 'BUTTON', 'PROGRESS', 'METER']);
+  const CLIP_HIDDEN_RE = /inset\(\s*100%|circle\(\s*0(?:px|%|rem|em)?(?:\s|\))|polygon\(\s*0(?:px|%)?\s+0(?:px|%)?\s*,\s*0(?:px|%)?\s+0(?:px|%)?|rect\(\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*\)/i;
+  const DIRECT_SLIDER_SEL = 'input[type="range"], [role="slider"], media-time-slider';
+  const TRACK_ATTRS = ['class', 'style', 'hidden', 'data-ctrl-hidden', 'data-visible', 'data-controls', 'data-state'];
+
+  const TIP_CSS = `
+  .h5-video-tip-stack {
+    position: absolute !important;
+    left: 16px !important;
+    bottom: ${BASE_BOTTOM}px !important;
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: flex-start !important;
+    gap: 6px !important;
+    max-width: calc(100% - 32px) !important;
+    z-index: 2147483647 !important;
+    pointer-events: none !important;
+    transition: bottom 0.16s ease-out !important;
+  }
+  .h5-video-tip-item {
+    display: inline-block !important;
+    max-width: 100% !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    white-space: nowrap !important;
+    background: rgba(20, 22, 26, 0.84) !important;
+    backdrop-filter: blur(8px) !important;
+    -webkit-backdrop-filter: blur(8px) !important;
+    color: #fff !important;
+    border: 1px solid rgba(255, 255, 255, 0.14) !important;
+    border-radius: 6px !important;
+    padding: 5px 11px !important;
+    font-size: 12.5px !important;
+    font-weight: 500 !important;
+    line-height: 1.35 !important;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32) !important;
+    opacity: 0 !important;
+    transform: translateY(8px) !important;
+    transition: opacity 0.22s ease, transform 0.22s ease !important;
+  }
+  .h5-video-tip-item.show {
+    opacity: 1 !important;
+    transform: translateY(0) !important;
+  }
+  .h5-video-tip-item.is-leaving {
+    opacity: 0 !important;
+    transform: translateY(-10px) !important;
+  }
+  `;
+
+  const PLAYER_LAYER_SELECTOR = '#movie_player, .html5-video-player, .html5-video-container, .dplayer, .art-video-player, .video-js';
+  const PROGRESS_BAR_SELECTOR = [
+    '.ytp-chrome-bottom',
+    '.ytp-progress-bar-container',
+    '.bpx-player-control-wrap',
+    '.bpx-player-control-top',
+    '.bpx-player-control-bottom',
+    '.bpx-player-progress-wrap',
+    '.vjs-control-bar',
+    '.dplayer-controller',
+    '.art-bottom',
+    '.xgplayer-controls',
+    '.plyr__controls',
+    '.jw-controlbar',
+    '.fp-controls',
+    '.fluid_controls_container',
+    '.vds-controls-group',
+    'media-time-slider',
+    '.txp_bottom',
+    '.txp_progress',
+    '[role="slider"]',
+    'input[type="range"]',
+    '[class*="control-bar" i]',
+    '[class*="controlbar" i]',
+    '[class*="controls-bar" i]',
+    '[class*="progress-bar" i]',
+    '[class*="progress_bar" i]',
+    '[class*="seekbar" i]',
+    '[class*="seek-bar" i]',
+    '[class*="bottom-bar" i]',
+    '[class*="player-bar" i]',
+    '[class*="player-controls" i]'
+  ].join(', ');
+
+  const styledDocs = new WeakSet();
+
+  const readRect = el => {
+    try {
+      const r = el?.getBoundingClientRect?.();
+      if (r && Number.isFinite(r.width) && Number.isFinite(r.height)) return r;
+    } catch {}
+    return null;
+  };
+
+  const readStyle = (win, el, camel, kebab) => {
+    if (!el) return '';
+    try {
+      const cs = win?.getComputedStyle?.(el);
+      if (cs) {
+        const val = cs.getPropertyValue?.(kebab);
+        if (val !== undefined && val !== null && val !== '') return String(val);
+        const direct = cs[camel];
+        if (direct !== undefined && direct !== null && direct !== '') return String(direct);
+      }
+    } catch {}
+    const inline = el.style?.[camel];
+    return inline !== undefined && inline !== null && inline !== '' ? String(inline) : '';
+  };
+
+  const parseOpacity = raw => {
+    if (raw === '' || raw === null || raw === undefined) return 1;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : 1;
+  };
+
+  const isTransparentColor = raw => {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s || s === 'transparent' || s === 'initial' || s === 'inherit' || s === 'unset') return true;
+    const m = s.match(/^(?:rgba?|hsla?)\(([^)]+)\)$/);
+    if (m) {
+      const parts = m[1].split(/[\s,/]+/).filter(Boolean);
+      if (parts.length >= 4) {
+        const a = parts[3].endsWith('%') ? parseFloat(parts[3]) / 100 : parseFloat(parts[3]);
+        if (Number.isFinite(a) && a <= 0.02) return true;
+      }
+    }
+    return false;
+  };
+
+  const isClippedHidden = (win, el) => {
+    const cp = readStyle(win, el, 'clipPath', 'clip-path');
+    if (cp && cp !== 'none' && CLIP_HIDDEN_RE.test(cp)) return true;
+    const clip = readStyle(win, el, 'clip', 'clip');
+    return !!(clip && clip !== 'auto' && CLIP_HIDDEN_RE.test(clip));
+  };
+
+  const getElementChildren = el => {
+    if (!el) return [];
+    if (el.children?.length) return Array.from(el.children);
+    const out = [];
+    for (const ch of el.childNodes || []) if (ch?.nodeType === 1) out.push(ch);
+    return out;
+  };
+
+  const hasDirectText = el => {
+    for (const ch of el?.childNodes || []) {
+      if (ch?.nodeType === 3 && String(ch.data || '').trim()) return true;
+    }
+    return false;
+  };
+
+  const hasVisibleBorder = (win, el) => {
+    for (const [sC, sK, wC, wK, cC, cK] of [
+      ['borderTopStyle', 'border-top-style', 'borderTopWidth', 'border-top-width', 'borderTopColor', 'border-top-color'],
+      ['borderBottomStyle', 'border-bottom-style', 'borderBottomWidth', 'border-bottom-width', 'borderBottomColor', 'border-bottom-color']
+    ]) {
+      const st = readStyle(win, el, sC, sK);
+      if (!st || st === 'none' || st === 'hidden') continue;
+      const w = parseFloat(readStyle(win, el, wC, wK));
+      if (Number.isFinite(w) && w > 0 && !isTransparentColor(readStyle(win, el, cC, cK))) return true;
+    }
+    return false;
+  };
+
+  const hasOwnVisualPaint = (win, el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (VISUAL_LEAF_TAGS.has(String(el.tagName || '').toUpperCase())) return true;
+    if (hasDirectText(el)) return true;
+    const bgImg = readStyle(win, el, 'backgroundImage', 'background-image');
+    if (bgImg && bgImg !== 'none') return true;
+    const bgColor = readStyle(win, el, 'backgroundColor', 'background-color');
+    if (!isTransparentColor(bgColor)) return true;
+    return hasVisibleBorder(win, el);
+  };
+
+  const clipByOverflow = (win, el, box) => {
+    const ov = readStyle(win, el, 'overflow', 'overflow');
+    const ovX = readStyle(win, el, 'overflowX', 'overflow-x');
+    const ovY = readStyle(win, el, 'overflowY', 'overflow-y');
+    const clipX = ov === 'hidden' || ov === 'clip' || ovX === 'hidden' || ovX === 'clip';
+    const clipY = ov === 'hidden' || ov === 'clip' || ovY === 'hidden' || ovY === 'clip';
+    if (!clipX && !clipY) return box;
+    const cr = readRect(el);
+    if (!cr) return box;
+    const left = clipX ? Math.max(box.left, cr.left) : box.left;
+    const right = clipX ? Math.min(box.right, cr.right) : box.right;
+    const top = clipY ? Math.max(box.top, cr.top) : box.top;
+    const bottom = clipY ? Math.min(box.bottom, cr.bottom) : box.bottom;
+    if (right - left <= 1 || bottom - top <= 1) return null;
+    return { left, top, right, bottom, width: right - left, height: bottom - top };
+  };
+
+  const getEffectiveVisibleRect = (win, el, scope, doc) => {
+    if (!el || el.nodeType !== 1 || el.isConnected === false || el.hidden) return null;
+    const r = readRect(el);
+    if (!r || r.width <= 1 || r.height <= 1) return null;
+
+    let box = { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    let effectiveOpacity = 1;
+    const body = doc?.body;
+    const docEl = doc?.documentElement;
+
+    for (let cur = el, depth = 0; cur && cur !== body && cur !== docEl && depth < 16; cur = climbUp(cur), depth++) {
+      if (cur === scope) break;
+      if (cur.nodeType !== 1) continue;
+      if (cur.hidden) return null;
+      const disp = readStyle(win, cur, 'display', 'display');
+      const vis = readStyle(win, cur, 'visibility', 'visibility');
+      if (disp === 'none' || vis === 'hidden' || vis === 'collapse') return null;
+      effectiveOpacity *= parseOpacity(readStyle(win, cur, 'opacity', 'opacity'));
+      if (effectiveOpacity <= 0.05) return null;
+      if (isClippedHidden(win, cur)) return null;
+      if (cur !== el) {
+        box = clipByOverflow(win, cur, box);
+        if (!box) return null;
+      }
+    }
+    return { box, opacity: effectiveOpacity };
+  };
+
+  const resolveVisibleBarBounds = (win, el, scope, hostRect, doc) => {
+    const selfInfo = getEffectiveVisibleRect(win, el, scope, doc);
+    if (!selfInfo) return null;
+    const selfBox = selfInfo.box;
+    if (selfBox.top >= hostRect.bottom - 2 || selfBox.bottom <= hostRect.top) return null;
+
+    const children = getElementChildren(el);
+    const bgRaw = readStyle(win, el, 'backgroundColor', 'background-color');
+    const hasComputedBg = bgRaw !== '';
+
+    if (children.length === 0) {
+      if (hasComputedBg && !hasOwnVisualPaint(win, el)) {
+        let isSlider = false;
+        try { isSlider = !!el.matches?.(DIRECT_SLIDER_SEL); } catch {}
+        if (!isSlider) return null;
+      }
+      return selfBox;
+    }
+
+    if (hasOwnVisualPaint(win, el)) return selfBox;
+
+    const bandTop = hostRect.top + hostRect.height * 0.55;
+    const rootClip = clipByOverflow(win, el, selfBox) || selfBox;
+    const queue = children.map(node => ({ node, opacity: selfInfo.opacity, clip: rootClip }));
+    let scanned = 0;
+    let minLeft = Infinity;
+    let minTop = Infinity;
+    let maxRight = -Infinity;
+    let maxBottom = -Infinity;
+    let found = false;
+
+    while (queue.length && scanned < MAX_WRAPPER_SCAN) {
+      const { node, opacity, clip } = queue.shift();
+      if (!node || node.nodeType !== 1 || node.isConnected === false || node.hidden) continue;
+      scanned++;
+      try { if (node.closest?.('.h5-video-tip-stack')) continue; } catch {}
+
+      const disp = readStyle(win, node, 'display', 'display');
+      const vis = readStyle(win, node, 'visibility', 'visibility');
+      if (disp === 'none' || vis === 'hidden' || vis === 'collapse') continue;
+      const nextOpacity = opacity * parseOpacity(readStyle(win, node, 'opacity', 'opacity'));
+      if (nextOpacity <= 0.05 || isClippedHidden(win, node)) continue;
+
+      const nr = readRect(node);
+      if (!nr || nr.width <= 1 || nr.height <= 1) continue;
+      const left = Math.max(nr.left, clip.left);
+      const right = Math.min(nr.right, clip.right);
+      const top = Math.max(nr.top, clip.top);
+      const bottom = Math.min(nr.bottom, clip.bottom);
+      if (right - left <= 1 || bottom - top <= 1) continue;
+
+      const nodeChildren = getElementChildren(node);
+      const nodeBgRaw = readStyle(win, node, 'backgroundColor', 'background-color');
+      const painted = hasOwnVisualPaint(win, node) || (nodeChildren.length === 0 && nodeBgRaw === '');
+
+      if (painted && top >= bandTop && top < hostRect.bottom - 2 && bottom <= hostRect.bottom + 12) {
+        minLeft = Math.min(minLeft, left);
+        minTop = Math.min(minTop, top);
+        maxRight = Math.max(maxRight, right);
+        maxBottom = Math.max(maxBottom, bottom);
+        found = true;
+      }
+
+      if (nodeChildren.length && String(node.tagName || '').toUpperCase() !== 'SVG') {
+        const nextClip = clipByOverflow(win, node, { left, top, right, bottom, width: right - left, height: bottom - top });
+        if (!nextClip) continue;
+        for (const ch of nodeChildren) queue.push({ node: ch, opacity: nextOpacity, clip: nextClip });
+      }
+    }
+
+    if (!found) return null;
+    return { left: minLeft, top: minTop, right: maxRight, bottom: maxBottom, width: maxRight - minLeft, height: maxBottom - minTop };
+  };
+  class TipManager {
+    constructor(ctx) {
+      this.ctx = ctx;
+      this.entries = [];
+      this.activeHost = null;
+      this.activeVideo = null;
+      this.activeShell = null;
+      this.activeStack = null;
+      this.lastBottom = null;
+      this.trackObserver = null;
+      this.trackTimer = null;
+      this.trackCleanups = [];
+      this.nativeActivity = new WeakMap();
+    }
+
+    injectStyle() {
+      const doc = this.ctx.doc;
+      if (doc && styledDocs.has(doc)) return;
+      this.ctx.addStyle(TIP_CSS);
+      if (doc) styledDocs.add(doc);
+    }
+
+    trackNativeControls(video) {
+      if (!video?.addEventListener) return () => {};
+      const onActive = () => {
+        if (!video.controls) return;
+        this.nativeActivity.set(video, { inside: true, activeUntil: Date.now() + NATIVE_CONTROLS_IDLE_MS });
+        if (this.entries.length && this.activeVideo === video) this.syncBottomOffset();
+      };
+      const onLeave = () => {
+        if (!video.controls) return;
+        this.nativeActivity.set(video, { inside: false, activeUntil: 0 });
+        if (this.entries.length && this.activeVideo === video) this.syncBottomOffset();
+      };
+      const onState = () => {
+        if (this.entries.length && this.activeVideo === video) this.syncBottomOffset();
+      };
+      const activeEvents = ['pointermove', 'mousemove', 'pointerdown'];
+      const leaveEvents = ['pointerleave', 'mouseleave'];
+      const stateEvents = ['play', 'pause', 'ended'];
+      for (const t of activeEvents) video.addEventListener(t, onActive, { passive: true });
+      for (const t of leaveEvents) video.addEventListener(t, onLeave, { passive: true });
+      for (const t of stateEvents) video.addEventListener(t, onState);
+      return () => {
+        for (const t of activeEvents) video.removeEventListener(t, onActive, { passive: true });
+        for (const t of leaveEvents) video.removeEventListener(t, onLeave, { passive: true });
+        for (const t of stateEvents) video.removeEventListener(t, onState);
+      };
+    }
+
+    isNativeControlsVisible(video) {
+      if (!video?.controls) return false;
+      if (video.paused || video.ended) return true;
+      if (this.ctx.doc?.activeElement === video) return true;
+      const st = this.nativeActivity.get(video);
+      return !!(st && st.inside && Date.now() < st.activeUntil);
+    }
+
+    resolveHost(video, shell) {
+      const sel = this.ctx.config.selectors.tipHost;
+      if (sel) {
+        try { if (shell?.matches?.(sel)) return shell; } catch {}
+        const near = closest(video, sel);
+        if (near) return near;
+        const scoped = shell?.querySelector?.(sel);
+        if (scoped) return scoped;
+        const global = this.ctx.query(sel);
+        if (global) return global;
+      }
+      return video?.closest?.(PLAYER_LAYER_SELECTOR) || video?.parentNode || shell;
+    }
+
+    computeBottomOffset(host, video, shell) {
+      let offset = BASE_BOTTOM;
+      if (this.isNativeControlsVisible(video)) offset = Math.max(offset, NATIVE_CONTROLS_BOTTOM);
+
+      const hostRect = readRect(host);
+      if (!hostRect || hostRect.height <= 0 || hostRect.width <= 0) return offset;
+
+      const scopes = [host];
+      if (shell && shell !== host && shell !== this.ctx.doc?.body && shell !== this.ctx.doc?.documentElement) {
+        scopes.push(shell);
+      }
+
+      const seen = new Set();
+      const minBarWidth = Math.min(120, hostRect.width * 0.25);
+      const maxBarHeight = Math.min(150, hostRect.height * 0.4);
+
+      for (const scope of scopes) {
+        let nodes = [];
+        try { nodes = Array.from(scope?.querySelectorAll?.(PROGRESS_BAR_SELECTOR) || []); } catch {}
+        for (const el of nodes) {
+          if (!el || seen.has(el)) continue;
+          seen.add(el);
+          try { if (el.closest?.('.h5-video-tip-stack')) continue; } catch {}
+          const r = resolveVisibleBarBounds(this.ctx.win, el, scope, hostRect, this.ctx.doc);
+          if (!r || r.width < minBarWidth || r.height <= 0 || r.width < r.height * 1.5) continue;
+          if (r.top < hostRect.top + hostRect.height * 0.55 || r.top >= hostRect.bottom - 2 || r.bottom > hostRect.bottom + 12) continue;
+          const barHeight = hostRect.bottom - r.top;
+          if (barHeight > 0 && barHeight <= maxBarHeight) {
+            offset = Math.max(offset, Math.round(barHeight + BAR_GAP));
+          }
+        }
+      }
+
+      return Math.min(offset, Math.max(BASE_BOTTOM, Math.round(hostRect.height - 44)));
+    }
+
+    applyBottomOffset(stack, bottom) {
+      if (!stack || (stack === this.activeStack && this.lastBottom === bottom)) return;
+      if (stack.style?.setProperty) stack.style.setProperty('bottom', `${bottom}px`, 'important');
+      else if (stack.style) stack.style.bottom = `${bottom}px`;
+      this.lastBottom = bottom;
+    }
+
+    syncBottomOffset() {
+      if (!this.entries.length || !this.activeHost || !this.activeStack) {
+        this.stopTracking();
+        return;
+      }
+      const bottom = this.computeBottomOffset(this.activeHost, this.activeVideo, this.activeShell);
+      this.applyBottomOffset(this.activeStack, bottom);
+    }
+
+    startTracking(host, video, shell, stack) {
+      if (this.activeHost === host && this.activeVideo === video && this.activeShell === shell && this.activeStack === stack && this.trackTimer) {
+        return;
+      }
+      this.stopTracking();
+      this.activeHost = host;
+      this.activeVideo = video;
+      this.activeShell = shell;
+      this.activeStack = stack;
+
+      const body = this.ctx.doc?.body;
+      const docEl = this.ctx.doc?.documentElement;
+      const observeRoot = (shell && shell !== body && shell !== docEl && containsDeep(shell, host)) ? shell : host;
+      const MO = this.ctx.win?.MutationObserver || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+      if (MO && observeRoot) {
+        try {
+          const obs = new MO(records => {
+            if (records?.length && records.every(m => m.target === stack || containsDeep(stack, m.target))) return;
+            this.syncBottomOffset();
+          });
+          obs.observe(observeRoot, { attributes: true, attributeFilter: TRACK_ATTRS, childList: true, subtree: true });
+          this.trackObserver = obs;
+        } catch {}
+      }
+
+      const onResize = () => this.syncBottomOffset();
+      if (this.ctx.win?.addEventListener) {
+        this.ctx.win.addEventListener('resize', onResize, { passive: true });
+        this.trackCleanups.push(() => this.ctx.win.removeEventListener('resize', onResize, { passive: true }));
+      }
+
+      this.trackTimer = setInterval(() => this.syncBottomOffset(), TRACK_POLL_MS);
+      this.trackTimer?.unref?.();
+    }
+
+    stopTracking() {
+      try { this.trackObserver?.disconnect?.(); } catch {}
+      this.trackObserver = null;
+      clearInterval(this.trackTimer);
+      this.trackTimer = null;
+      for (const fn of this.trackCleanups.splice(0)) { try { fn(); } catch {} }
+      this.activeVideo = this.activeShell = this.activeStack = null;
+      this.lastBottom = null;
+    }
+
+    ensureStack(host) {
+      let stack = host.querySelector?.('.h5-video-tip-stack');
+      if (!stack) {
+        stack = this.ctx.doc.createElement('div');
+        stack.className = 'h5-video-tip-stack';
+        host.appendChild(stack);
+        const pos = getStyle(this.ctx.win, host, 'position');
+        if (!this.ctx.config.flags?.preserveTipHostPosition && (!pos || pos === 'static')) {
+          host.style.position = 'relative';
+        }
+      }
+      return stack;
+    }
+
+    removeEntry(entry) {
+      if (!entry) return;
+      clearTimeout(entry.hideTimer);
+      clearTimeout(entry.removeTimer);
+      entry.hideTimer = entry.removeTimer = null;
+      try { entry.el?.remove?.(); } catch {}
+      const idx = this.entries.indexOf(entry);
+      if (idx !== -1) this.entries.splice(idx, 1);
+      if (!this.entries.length) {
+        this.stopTracking();
+        this.activeHost = null;
+      }
+    }
+
+    dismiss(entry) {
+      if (!entry || entry.leaving) return;
+      entry.leaving = true;
+      clearTimeout(entry.hideTimer);
+      entry.hideTimer = null;
+      entry.el?.classList?.remove('show');
+      entry.el?.classList?.add('is-leaving');
+      entry.removeTimer = setTimeout(() => this.removeEntry(entry), TIP_LEAVE_MS);
+      entry.removeTimer?.unref?.();
+    }
+
+    show(video, shell, msg) {
+      if (!msg || (!video && !shell)) return;
+      const host = video ? this.resolveHost(video, shell) : shell;
+      if (!host) return;
+      this.injectStyle();
+
+      if (this.activeHost && this.activeHost !== host) this.clear();
+      const stack = this.ensureStack(host);
+
+      const item = this.ctx.doc.createElement('div');
+      item.className = 'h5-video-tip-item';
+      item.textContent = msg;
+      stack.appendChild(item);
+
+      void item.offsetHeight;
+      item.classList.add('show');
+
+      const entry = { el: item, host, leaving: false, hideTimer: null, removeTimer: null };
+      entry.hideTimer = setTimeout(() => this.dismiss(entry), TIP_DURATION);
+      entry.hideTimer?.unref?.();
+      this.entries.push(entry);
+
+      this.startTracking(host, video, shell, stack);
+      const bottom = this.computeBottomOffset(host, video, shell);
+      this.applyBottomOffset(stack, bottom);
+
+      const active = this.entries.filter(e => !e.leaving);
+      while (active.length > MAX_TIP_ITEMS) {
+        const oldest = active.shift();
+        this.dismiss(oldest);
+      }
+      while (this.entries.length > MAX_TIP_ITEMS + 2) {
+        this.removeEntry(this.entries[0]);
+      }
+    }
+
+    clear() {
+      for (const entry of this.entries.slice()) this.removeEntry(entry);
+      this.stopTracking();
+      this.activeHost = null;
+    }
+  }
+
+  TipManager.MAX_ITEMS = MAX_TIP_ITEMS;
+
+  return { TipManager };
+})();
+
+// === adapters/tencent.js ===
+const mod_adapters_tencent = (() => {
+  const { getStyle, isVisibleEnough } = mod_core_dom;
+  const { SHIFT_MASK } = mod_core_keys;
+  const { FullPage, FullScreen } = mod_player_fullscreen;
+  const { TipManager } = mod_player_tip;
+
+  const SHELL_SELS = ['#main-player', '#main_player', '.main-player-wrapper', '.main_player_wrapper', '#player-component', '#fake-video-container', '.mod_player_section', '.txp_player', 'fake-iframe-video', 'fake-frame-video'];
+  const TARGET_SELS = ['fake-iframe-video', 'fake-frame-video', '#player-component', '#main-player', '#main_player', '#fake-video-container', '.mod_player_section', '.main-player-wrapper', '.main_player_wrapper'];
+  const WEB_FS_SELS = '.txp_btn_webfullscreen, .txp_btn_web_fullscreen, .txp_btn_pagefullscreen, .txp_btn_theater, .txp_btn_fake, [aria-label*="网页全屏"].txp_btn, [aria-label*="页面全屏"].txp_btn, [aria-label*="影院模式"].txp_btn';
+  const PLAY_SELS = '.txp_btn_play, [aria-label*="播放"].txp_btn, [aria-label*="暂停"].txp_btn';
+  const FS_SELS = '.txp_btn_fullscreen, [aria-label*="全屏"].txp_btn';
+  const NEXT_SELS = '.txp_btn_next:not(.txp_disabled):not(.txp_none), .txp_btn_next_u:not(.txp_disabled):not(.txp_none), [aria-label*="下一个"].txp_btn:not(.txp_disabled):not(.txp_none)';
+  const RATE_BTN_SELS = ['.txp_btn_playrate', '[aria-label*="倍速"].txp_btn'];
+  const RATE_OPT_SELS = ['.txp_btn_playrate .txp_menuitem[data-value]', '.txp_btn_playrate .txp_menuitem[data-payload]', '.txp_popup_playrate .txp_menuitem[data-value]', '.txp_popup_playrate .txp_menuitem[data-payload]'];
+  const FWD_ACTIONS = new Set(['playPause', 'toggleFullscreen', 'toggleWebFullscreen', 'exitFullscreenOrWebFullscreen', 'togglePip', 'playNext', 'adjustRate', 'resetOrRestoreRate']);
+
+  class TencentFakeSession {
+    constructor(ctx) {
+      this.ctx = ctx;
+      this._h5veTencentFake = true;
+      this.tip = ctx._tip || (ctx._tip = new TipManager(ctx));
+      this.video = this.shell = this.fullPage = this.fullScreen = null;
+      this.updateShell();
+    }
+
+    roots() {
+      const list = [];
+      const add = r => { if (r && !list.includes(r)) list.push(r); };
+      add(this.ctx.doc); add(this.shell); add(this.video);
+      for (const r of this.ctx.shadowRoots || []) add(r);
+      for (const el of this.ctx.queryAll('fake-frame-video, fake-iframe-video')) add(el.shadowRoot);
+      return list;
+    }
+
+    findOne(sels) {
+      for (const sel of sels) {
+        for (const r of this.roots()) {
+          try {
+            const el = r.matches?.(sel) ? r : r.querySelector?.(sel);
+            if (el) return el;
+          } catch {}
+        }
+      }
+      return null;
+    }
+
+    findAll(sels) {
+      const out = new Set();
+      for (const sel of sels) {
+        for (const r of this.roots()) {
+          try {
+            if (r.matches?.(sel)) out.add(r);
+            for (const el of r.querySelectorAll?.(sel) || []) out.add(el);
+          } catch {}
+        }
+      }
+      return Array.from(out);
+    }
+
+    updateShell() {
+      this.shell = this.findOne(SHELL_SELS);
+      this.video = this.findOne(TARGET_SELS) || this.shell;
+      if (!this.shell) this.shell = this.video;
+      if (!this.shell) return null;
+      if (!this.fullPage || this.fullPage.container !== this.shell) {
+        this.fullPage?.destroy();
+        this.fullPage = new FullPage(this.ctx, this.shell, () => this.video || this.shell);
+        this.fullScreen = new FullScreen(this.ctx, this.shell);
+      }
+      return this.shell;
+    }
+
+    showTip(msg) {
+      const host = this.updateShell();
+      if (host) this.tip.show(null, host, msg);
+    }
+
+    isUsable(el) {
+      if (!el?.isConnected || el.classList?.contains('txp_none') || el.classList?.contains('txp_disabled') ||
+          el.hasAttribute?.('disabled') || el.getAttribute?.('aria-disabled') === 'true') return false;
+      if (getStyle(this.ctx.win, el, 'display') === 'none' || getStyle(this.ctx.win, el, 'visibility') === 'hidden') return false;
+      const r = el.getBoundingClientRect?.();
+      return !r || r.width > 1 || el.offsetWidth > 1;
+    }
+
+    queryControl(sels) {
+      this.updateShell();
+      for (const raw of (Array.isArray(sels) ? sels : String(sels).split(','))) {
+        const sel = raw.trim();
+        if (!sel) continue;
+        for (const r of this.roots()) {
+          try {
+            const el = r.matches?.(sel) ? r : r.querySelector?.(sel);
+            if (this.isUsable(el)) return el;
+          } catch {}
+        }
+      }
+      return null;
+    }
+
+    wakeControls() {
+      const root = this.updateShell();
+      if (!root) return;
+      for (const t of ['mouseenter', 'mousemove']) {
+        root.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: this.ctx.win }));
+      }
+    }
+
+    pressControl(btn) {
+      const r = btn.getBoundingClientRect?.();
+      const init = { bubbles: true, cancelable: true, view: this.ctx.win, button: 0, buttons: 1, clientX: r ? r.left + r.width / 2 : 0, clientY: r ? r.top + r.height / 2 : 0 };
+      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+        const Ctor = t.startsWith('pointer') && this.ctx.win.PointerEvent ? this.ctx.win.PointerEvent : MouseEvent;
+        btn.dispatchEvent(new Ctor(t, init));
+      }
+    }
+
+    clickControl(sels) {
+      this.wakeControls();
+      const btn = this.queryControl(sels);
+      if (!btn) return false;
+      this.pressControl(btn);
+      return true;
+    }
+
+    fwd(action, payload = {}) {
+      if (this.ctx.isTop) return false;
+      try { this.ctx.win.top.postMessage({ id: 'h5ve:tencent-action', action, ...payload }, '*'); return true; } catch { return false; }
+    }
+
+    playPause() {
+      if (this.fwd('playPause') || !this.clickControl(PLAY_SELS)) return;
+      setTimeout(() => {
+        const btn = this.queryControl(PLAY_SELS);
+        const lbl = btn ? `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.textContent || ''}` : '';
+        this.showTip(/暂停/.test(lbl) ? this.ctx.MSG.play : this.ctx.MSG.pause);
+      }, 80);
+    }
+
+    toggleFullscreen() {
+      if (this.fwd('toggleFullscreen')) return;
+      if (!this.clickControl(FS_SELS)) this.fullScreen?.toggle();
+      setTimeout(() => this.showTip(this.fullScreen?.isFull() ? this.ctx.MSG.fullscreen : this.ctx.MSG.exitFullscreen), 150);
+    }
+
+    isWebFullscreen() {
+      const body = this.ctx.doc.body || this.ctx.doc.documentElement;
+      const shell = this.updateShell();
+      return !!(body.classList.contains('gm-fp-body') || (shell && !this.fullScreen?.isFull() && FullPage.isFull(this.ctx, shell)));
+    }
+
+    toggleWebFullscreen() {
+      if (this.fwd('toggleWebFullscreen')) return;
+      if (!this.clickControl(WEB_FS_SELS)) this.fullPage?.toggle();
+      setTimeout(() => this.showTip(this.isWebFullscreen() ? this.ctx.MSG.webFullscreen : this.ctx.MSG.exitWebFullscreen), 150);
+    }
+
+    exitFullscreenOrWebFullscreen() {
+      if (this.fwd('exitFullscreenOrWebFullscreen')) return;
+      if (this.fullScreen?.isFull()) {
+        if (!this.clickControl(FS_SELS)) this.fullScreen.exit();
+        this.showTip(this.ctx.MSG.exitFullscreen);
+      } else if (this.isWebFullscreen()) {
+        if (!this.clickControl(WEB_FS_SELS)) this.fullPage?.exit();
+        this.showTip(this.ctx.MSG.exitWebFullscreen);
+      }
+    }
+
+    togglePip() {
+      if (!this.fwd('togglePip') && this.clickControl('.txp_btn_pip, [aria-label*="画中画"].txp_btn')) this.showTip(this.ctx.MSG.pipEnter);
+    }
+
+    playNext() {
+      if (this.fwd('playNext')) return;
+      this.showTip(this.ctx.MSG.nextMV);
+      this.clickControl(NEXT_SELS);
+    }
+
+    getRateOptions() {
+      const parse = s => { const m = String(s || '').match(/(\d+(?:\.\d+)?)/); return m ? Number(m[1]) : null; };
+      const seen = new Set();
+      const opts = [];
+      for (const el of this.findAll(RATE_OPT_SELS)) {
+        if (!el?.isConnected) continue;
+        const rate = parse(el.getAttribute('data-value') || el.getAttribute('data-payload') || el.getAttribute('data-label') || el.textContent);
+        if (!rate || seen.has(rate)) continue;
+        seen.add(rate);
+        opts.push({ el, rate, label: el.getAttribute('data-label') || `${rate}X`, current: el.classList?.contains('txp_current') });
+      }
+      return opts.sort((a, b) => a.rate - b.rate);
+    }
+
+    applyRateOption(opt) {
+      if (!opt?.el) return;
+      this.wakeControls();
+      const btn = this.queryControl(RATE_BTN_SELS) || this.findOne(RATE_BTN_SELS);
+      if (btn) for (const t of ['mouseenter', 'mouseover', 'mousemove']) btn.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: this.ctx.win }));
+      this.pressControl(opt.el);
+      this.showTip(this.ctx.MSG.speedRate + opt.label);
+    }
+
+    adjustRate(delta) {
+      if (this.fwd('adjustRate', { delta })) return;
+      const opts = this.getRateOptions();
+      if (!opts.length) return;
+      const curOpt = opts.find(o => o.current);
+      const cur = curOpt ? curOpt.rate : (Number(String(this.findOne(RATE_BTN_SELS)?.textContent || '').match(/(\d+(?:\.\d+)?)/)?.[1]) || 1);
+      const next = delta > 0
+        ? opts.find(o => o.rate > cur + 0.001) || opts[opts.length - 1]
+        : [...opts].reverse().find(o => o.rate < cur - 0.001) || opts[0];
+      this.applyRateOption(next);
+    }
+
+    resetOrRestoreRate() {
+      if (this.fwd('resetOrRestoreRate')) return;
+      const opts = this.getRateOptions();
+      const target = opts.find(o => Math.abs(o.rate - 1) < 0.001) || opts.reduce((a, b) => (!a || Math.abs(b.rate - 1) < Math.abs(a.rate - 1) ? b : a), null);
+      this.applyRateOption(target);
+    }
+
+    isConnected() {
+      const t = this.updateShell();
+      return !!(t?.isConnected && isVisibleEnough(this.ctx.win, this.ctx.doc, t));
+    }
+
+    destroy() {
+      this.tip.clear();
+      this.fullPage?.destroy();
+    }
+  }
+  const createTencentAdapter = ctx => ({
+    id: 'tencent',
+    match: () => ctx.host === 'v.qq.com' || ctx.host.endsWith('.v.qq.com') || (ctx.host.endsWith('.gtimg.cn') && /\/thumbplayer\//.test(ctx.path)),
+    selectors: {
+      shell: '#main-player, #main_player, .main-player-wrapper, .main_player_wrapper, #player-component, fake-iframe-video, fake-frame-video',
+      tipHost: '#main-player, #main_player, .main-player-wrapper, .main_player_wrapper, #player-component'
+    },
+    hotkeys: { delete: [37, 38, 39, 40, 37 + SHIFT_MASK, 39 + SHIFT_MASK, 77 + SHIFT_MASK, 68, 70, 77, 80] },
+    setup() {
+      let scanTimer = 0;
+      const onMessage = ev => {
+        if (ev.data?.id === 'h5ve:tencent-action' && FWD_ACTIONS.has(ev.data.action) && ctx.currentSession?._h5veTencentFake) {
+          ctx.currentSession[ev.data.action]?.(ev.data.delta);
+        }
+      };
+      const ensure = () => {
+        if (ctx.currentSession && !ctx.currentSession._h5veTencentFake) return;
+        if (ctx.currentSession?._h5veTencentFake && ctx.currentSession.isConnected()) return;
+        const target = TARGET_SELS.map(s => ctx.query(s)).find(Boolean);
+        if (!target || !isVisibleEnough(ctx.win, ctx.doc, target)) return;
+        if (ctx.currentSession?._h5veTencentFake && ctx.currentSession.video === target) return;
+        ctx.currentSession?.destroy?.();
+        ctx.currentSession = new TencentFakeSession(ctx);
+        ctx.bus.emit('videochange', ctx.currentSession);
+      };
+      const MO = ctx.win.MutationObserver || MutationObserver;
+      const obs = new MO(() => { clearTimeout(scanTimer); scanTimer = setTimeout(ensure, 80); });
+      obs.observe(ctx.doc.documentElement || ctx.doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
+      const timer = setInterval(ensure, 900);
+      ctx.win.addEventListener('message', onMessage, false);
+      const offUrl = ctx.bus.on('urlchange', ensure);
+      ensure();
+      return () => {
+        obs.disconnect();
+        clearInterval(timer);
+        clearTimeout(scanTimer);
+        ctx.win.removeEventListener('message', onMessage, false);
+        offUrl();
+        if (ctx.currentSession?._h5veTencentFake) {
+          ctx.currentSession.destroy();
+          ctx.currentSession = null;
+        }
+      };
+    }
+  });
+
+  return { createTencentAdapter };
+})();
+
+// === adapters/tiktok.js ===
+const mod_adapters_tiktok = (() => {
+  const { climbUp, closest, containsDeep, doClick, eventPath, isVisibleEnough } = mod_core_dom;
+  const { getKeyCode } = mod_core_keys;
+  const { FullPage } = mod_player_fullscreen;
+
+  const CARD_SEL = '[data-e2e="feed-video"], [id^="media-card-"], [data-scroll-index], [data-cinema-mode-open="true"], [data-cinema-mode-player-root], [data-cinema-mode-overlay-root]';
+  const PLAYER_SEL = '.tiktok-web-player, .xgplayer-container, [data-cinema-mode-player-root], [data-cinema-mode-overlay-root], [data-cinema-mode-player-interaction-layer], [data-cinema-mode-player-scroller], [data-cinema-mode-slot-stage]';
+  const ITEM_SEL = '[data-scroll-index], [id^="media-card-"], [data-cinema-mode-open="true"]';
+  const CINEMA_STATE_SEL = '[data-cinema-mode-open="true"], [data-cinema-mode="true"], [data-cinema-open="true"]';
+  const CINEMA_ENTRY_SEL = '[data-e2e="cinema-mode-entry"]';
+  const PLAY_SEL = '.xgplayer-start, .xgplayer-play, .xgplayer-icon-play, .xgplayer-icon-pause, [data-e2e="video-play"], [data-e2e="cinema-playback-control-play"], [data-cinema-playback-control="play"]';
+  const FS_SEL = '.xgplayer-fullscreen, .xgplayer-fullscreen-btn, .xgplayer-icon-fullscreen, .xgplayer-fullscreen-enter, .xgplayer-fullscreen-exit, [data-e2e="fullscreen-button"], [data-e2e="full-screen"], [data-e2e="video-fullscreen"], [data-e2e="video-fullscreen-icon"], [data-cinema-playback-control="fullscreen"]';
+  const NEXT_SEL = '[data-e2e="feed-navigation-next"]';
+  const BTN_ARIA_SEL = 'button[aria-label], [role="button"][aria-label]';
+
+  const EXIT_ARIA_RE = /exit|close|退出|关闭/i;
+  const NEXT_ARIA_RE = /^(?:next video|下一个视频|下一个)$/i;
+  const FS_ARIA_RE = /full\s*screen|全屏/i;
+  const PLAY_ARIA_RE = /^(?:play|pause|播放|暂停)$/i;
+
+  const queryRoot = (root, sel) => {
+    if (!root || !sel) return null;
+    try { return root.matches?.(sel) ? root : (root.querySelector?.(sel) || null); } catch { return null; }
+  };
+
+  const queryAllRoot = (root, sel) => {
+    const out = [];
+    if (!root || !sel) return out;
+    try {
+      if (root.matches?.(sel)) out.push(root);
+      if (root.querySelectorAll) out.push(...root.querySelectorAll(sel));
+    } catch {}
+    return out;
+  };
+
+  const findCinemaRoot = node => {
+    let slot = null;
+    for (let cur = node; cur; cur = climbUp(cur)) {
+      try {
+        if (cur.matches?.('[data-cinema-mode-open="true"]')) return cur;
+        if (!slot && cur.matches?.('[data-cinema-mode-open-path-shell]')) slot = cur;
+      } catch {}
+    }
+    return slot;
+  };
+
+  const isCinemaControl = el =>
+    !!el && (
+      el.getAttribute?.('data-e2e') === 'cinema-mode-entry' ||
+      el.dataset?.e2e === 'cinema-mode-entry' ||
+      !!closest(el, CINEMA_ENTRY_SEL) ||
+      (!!closest(el, '[data-cinema-mode-top-chrome]') && EXIT_ARIA_RE.test(el.getAttribute?.('aria-label') || ''))
+    );
+  const createTiktokAdapter = ctx => {
+    const cinemaState = new WeakMap();
+    const markerSeen = new WeakSet();
+
+    const findCard = v =>
+      findCinemaRoot(v) || closest(v, CARD_SEL) || closest(v, 'section[aria-label="Watch in full screen"]') ||
+      closest(v, '[data-scroll-index]') || closest(v, '[role="button"][tabindex="0"]');
+
+    const findShell = v => {
+      const p = closest(v, PLAYER_SEL);
+      if (p) return p;
+      const card = findCard(v);
+      return queryRoot(card, PLAYER_SEL) || card || FullPage.getPlayerContainer(ctx, v);
+    };
+
+    const markerMatchesCard = (marker, card) =>
+      !!(marker && card && (marker === card || containsDeep(card, marker) || containsDeep(marker, card)));
+
+    const getRoots = session => {
+      const roots = [];
+      const add = r => { if (r && !roots.includes(r)) roots.push(r); };
+      const v = session?.video;
+      add(closest(v, PLAYER_SEL));
+      add(findCard(v));
+      add(session?.shell);
+      add(v?.parentNode);
+      const cinema = findCinemaRoot(v) || closest(v, '[data-cinema-mode-player-root], [data-cinema-mode-overlay-root]');
+      if (cinema) {
+        add(cinema);
+        for (const r of ctx.queryAll('[data-cinema-mode-overlay-root], [data-cinema-mode-top-chrome]')) add(r);
+      }
+      for (let anc = findCard(v), d = 0; anc && d < 3; anc = climbUp(anc), d++) add(anc);
+      return roots;
+    };
+
+    const isUsable = el => {
+      if (!el || el.isConnected === false || el.hidden || el.disabled) return false;
+      if (el.getAttribute?.('aria-hidden') === 'true' || el.getAttribute?.('aria-disabled') === 'true') return false;
+      try {
+        const st = ctx.win?.getComputedStyle?.(el);
+        if (st?.display === 'none' || st?.visibility === 'hidden') return false;
+      } catch {}
+      return true;
+    };
+
+    const matchInRoot = (root, spec) => {
+      const found = [];
+      if (spec.sel) found.push(...queryAllRoot(root, spec.sel));
+      if (spec.ariaRe) {
+        const scopes = spec.ariaScope ? queryAllRoot(root, spec.ariaScope) : [root];
+        for (const sc of scopes) {
+          for (const el of queryAllRoot(sc, BTN_ARIA_SEL)) {
+            if (spec.ariaRe.test(el.getAttribute?.('aria-label') || '') && !found.includes(el)) found.push(el);
+          }
+        }
+      }
+      return found;
+    };
+
+    const findControl = (session, spec, { excludeCinema = false, allowSingleGlobal = false } = {}) => {
+      const v = session?.video;
+      const card = findCard(v);
+      const activeItem = closest(v, ITEM_SEL) || card;
+      const usable = el => {
+        if (!isUsable(el)) return false;
+        if (activeItem) {
+          const item = closest(el, ITEM_SEL);
+          if (item && item !== activeItem) return false;
+        }
+        return !excludeCinema || !isCinemaControl(el);
+      };
+
+      for (const root of getRoots(session)) {
+        const hit = matchInRoot(root, spec).find(usable);
+        if (hit) return hit;
+      }
+
+      const globals = matchInRoot(ctx.doc, spec);
+      const usableGlobals = globals.filter(usable);
+      for (const g of usableGlobals) {
+        if (!card || containsDeep(card, g)) return g;
+      }
+      if (allowSingleGlobal && globals.length === 1 && usableGlobals.length === 1) {
+        const cand = usableGlobals[0];
+        const candCard = findCard(cand);
+        if (!candCard || !card || candCard === card || markerMatchesCard(candCard, card)) return cand;
+      }
+      return null;
+    };
+
+    const clickControl = (session, spec, opts) => {
+      const EventCtor = ctx.win?.MouseEvent || (typeof MouseEvent !== 'undefined' ? MouseEvent : null);
+      if (EventCtor) {
+        for (const r of getRoots(session)) {
+          for (const t of ['mouseenter', 'mousemove']) {
+            try { r.dispatchEvent(new EventCtor(t, { bubbles: true, cancelable: true, view: ctx.win })); } catch {}
+          }
+        }
+      }
+      const ctrl = findControl(session, spec, opts);
+      if (!ctrl) return false;
+      try {
+        if (typeof ctrl.click === 'function') ctrl.click();
+        else doClick(ctx.doc, ctrl);
+        return true;
+      } catch { return false; }
+    };
+
+    const getMarkers = () => ctx.queryAll(CINEMA_STATE_SEL);
+
+    const isCinemaOpen = session => {
+      if (!session || (typeof session !== 'object' && typeof session !== 'function')) return false;
+      const card = findCard(session.video);
+      if (card?.getAttribute?.('data-cinema-mode-open') === 'true' || queryRoot(card, CINEMA_STATE_SEL)) {
+        cinemaState.set(session, true);
+        markerSeen.add(session);
+        return true;
+      }
+      if (['data-cinema-mode-open', 'data-cinema-mode', 'data-cinema-open'].some(a => /^(?:false|0)$/i.test(String(card?.getAttribute?.(a) || '')))) {
+        cinemaState.delete(session);
+        markerSeen.delete(session);
+        return false;
+      }
+      const markers = getMarkers();
+      if (markers.length) {
+        for (const m of markers) {
+          const mc = findCard(m);
+          if (!card || !mc || mc === card || markerMatchesCard(m, card)) {
+            cinemaState.set(session, true);
+            markerSeen.add(session);
+            return true;
+          }
+        }
+        cinemaState.delete(session);
+        markerSeen.delete(session);
+        return false;
+      }
+      if (markerSeen.has(session)) {
+        cinemaState.delete(session);
+        markerSeen.delete(session);
+        return false;
+      }
+      return cinemaState.get(session) === true;
+    };
+
+    const findVolumeApi = video => {
+      let el = video;
+      try {
+        const pageVideos = Array.from(ctx.win?.document?.querySelectorAll?.('video') || []);
+        el = pageVideos.find(c => c === video || c.isSameNode?.(video)) || video;
+      } catch {}
+      const seen = new Set();
+      for (let depth = 0; el && depth < 10; depth++, el = climbUp(el)) {
+        const node = el.wrappedJSObject || el;
+        const key = Object.keys(node).find(k => k.startsWith('__reactFiber$'));
+        for (let fiber = key ? node[key] : null, lv = 0; fiber && lv < 16; lv++, fiber = fiber.return) {
+          if (seen.has(fiber)) break;
+          seen.add(fiber);
+          for (let hook = fiber.memoizedState, idx = 0; hook && idx < 96; idx++, hook = hook.next) {
+            const st = hook.memoizedState;
+            const cand = Array.isArray(st) ? st[0] : st;
+            if (typeof cand?.setVolume === 'function' && typeof cand?.setMute === 'function' &&
+                typeof cand?.getStaticBasicPlayerState === 'function') return cand;
+          }
+        }
+      }
+      return null;
+    };
+
+    const SPECS = {
+      play: { sel: PLAY_SEL, ariaRe: PLAY_ARIA_RE },
+      next: { sel: NEXT_SEL, ariaScope: '[data-cinema-mode-fixed-scroll-buttons]', ariaRe: NEXT_ARIA_RE },
+      fs: { sel: FS_SEL, ariaRe: FS_ARIA_RE },
+      cinemaEntry: { sel: CINEMA_ENTRY_SEL },
+      cinemaExit: { ariaScope: '[data-cinema-mode-top-chrome]', ariaRe: EXIT_ARIA_RE }
+    };
+
+    return {
+      id: 'tiktok',
+      match: () => {
+        const h = String(ctx.host || '').toLowerCase().replace(/:\d+$/, '').replace(/\.$/, '');
+        return h === 'tiktok.com' || h.endsWith('.tiktok.com') || h === 'tiktok' || (!h && String(ctx.domain || '').toLowerCase() === 'tiktok');
+      },
+      selectors: {
+        shell: `${CARD_SEL}, ${PLAYER_SEL}`,
+        play: PLAY_SEL,
+        next: NEXT_SEL,
+        webFullscreen: CINEMA_ENTRY_SEL,
+        fullscreen: FS_SEL,
+        tipHost: `${PLAYER_SEL}, [data-e2e="feed-video"]`
+      },
+      flags: { middleClickVideoOverridesLink: true, scopedNextControl: true, preserveTipHostPosition: true },
+      getShell: findShell,
+      isWebFullscreen: isCinemaOpen,
+
+      syncVolume(session) {
+        const v = session?.video;
+        if (!v || v.isConnected === false || !Number.isFinite(v.volume)) return false;
+        const api = findVolumeApi(v);
+        const st = api?.getStaticBasicPlayerState?.();
+        if (!st || !Number.isFinite(st.volume) || typeof st.mute !== 'boolean') return false;
+        if (Math.abs(st.volume - v.volume) > 1e-6) api.setVolume(v.volume);
+        if (api.getStaticBasicPlayerState()?.mute !== !!v.muted) api.setMute(!!v.muted);
+        return true;
+      },
+
+      controls: {
+        play: session => {
+          if (clickControl(session, SPECS.play)) return true;
+          const v = session?.video;
+          if (!v) return false;
+          try { v.paused ? v.play?.() : v.pause?.(); return true; } catch { return false; }
+        },
+        webFullscreen: session => {
+          if (!session?.video) return false;
+          const wasOpen = isCinemaOpen(session);
+          const ok = clickControl(session, wasOpen ? SPECS.cinemaExit : SPECS.cinemaEntry) ||
+            (wasOpen && clickControl(session, SPECS.cinemaEntry));
+          if (ok) { cinemaState.set(session, !wasOpen); return true; }
+          if (typeof session.fullPage?.toggle === 'function') { session.fullPage.toggle(); return true; }
+          return false;
+        },
+        fullscreen: session => {
+          if (clickControl(session, SPECS.fs, { excludeCinema: true })) return true;
+          session?.fullScreen?.toggle?.();
+          return true;
+        },
+        next: session => clickControl(session, SPECS.next, { allowSingleGlobal: true })
+      },
+
+      setup() {
+        ctx.mergeConfig({ smartVideo: true });
+        const activate = ev => {
+          const direct = eventPath(ev).find(n => String(n?.tagName || '').toUpperCase() === 'VIDEO');
+          const v = direct || queryRoot(findCard(ev?.target), 'video');
+          if (!v || v.isConnected === false || (!findCard(v) && !closest(v, PLAYER_SEL))) return;
+          if (ev.type === 'play' && ctx.doc.pictureInPictureElement !== v && !isVisibleEnough(ctx.win, ctx.doc, v)) return;
+          if (ctx.currentSession?.video !== v) ctx.bus.emit('activateVideo', v);
+        };
+        const onClick = ev => {
+          const ctrl = eventPath(ev).find(isCinemaControl);
+          const session = ctrl && ctx.currentSession;
+          if (!session?.video) return;
+          const card = findCard(session.video);
+          if (card && !markerMatchesCard(ctrl, card)) return;
+          const prev = cinemaState.get(session);
+          cinemaState.set(session, typeof prev === 'boolean' ? !prev : true);
+        };
+        const onKey = ev => {
+          if (getKeyCode(ev) !== 27) return;
+          const session = ctx.currentSession;
+          if (!session || cinemaState.get(session) !== true) return;
+          setTimeout(() => {
+            const card = findCard(session.video);
+            if (!getMarkers().some(m => !card || markerMatchesCard(m, card))) {
+              cinemaState.delete(session);
+              markerSeen.delete(session);
+            }
+          }, 0);
+        };
+        ctx.doc.addEventListener?.('pointerdown', activate, true);
+        ctx.doc.addEventListener?.('play', activate, true);
+        ctx.doc.addEventListener?.('click', onClick, true);
+        ctx.doc.addEventListener?.('keydown', onKey, true);
+        return () => {
+          ctx.doc.removeEventListener?.('pointerdown', activate, true);
+          ctx.doc.removeEventListener?.('play', activate, true);
+          ctx.doc.removeEventListener?.('click', onClick, true);
+          ctx.doc.removeEventListener?.('keydown', onKey, true);
+        };
+      }
+    };
+  };
+
+  return { createTiktokAdapter };
+})();
+
+// === adapters/x-twitter.js ===
+const mod_adapters_x_twitter = (() => {
+  const { closest, eventPath, stopEvent } = mod_core_dom;
+  const { mouseKeyId } = mod_core_keys;
+  const { FullPage, FullScreen } = mod_player_fullscreen;
+
+  const SHELL_SEL = '[data-testid="videoPlayer"], [data-testid="videoComponent"], [data-testid="videoPlayerPreview"]';
+  const GUARDED = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'auxclick', 'click'];
+  const createXAdapter = ctx => {
+    const findShell = video => closest(video, SHELL_SEL) || FullPage.getPlayerContainer(ctx, video);
+
+    const toggleWebFullscreen = session => {
+      if (!session?.video) return;
+      if (session.fullPage?._isFull) {
+        if (Date.now() - (session._xEnteredAt || 0) < 700) return;
+        session.fullPage.exit();
+        return;
+      }
+      const shell = findShell(session.video) || session.video;
+      const comp = closest(session.video, '[data-testid="videoComponent"]');
+      session.fullPage = new FullPage(ctx, shell, () => session.video, { fixedMode: true, extraRoots: comp ? [comp] : [] });
+      session.fullPage.enter();
+      if (!session.fullPage._isFull) return;
+      session._xEnteredAt = Date.now();
+      session.shell = shell;
+      session.fullScreen = new FullScreen(ctx, shell);
+    };
+
+    return {
+      id: 'x-twitter',
+      match: () => ctx.domain === 'x' || ctx.domain === 'twitter',
+      flags: { middleClickVideoOverridesLink: true },
+      controls: { webFullscreen: toggleWebFullscreen },
+
+      setup() {
+        let gesture = null;
+        const inVideo = (v, ev) => {
+          if (!v?.isConnected || ev.clientX == null || ev.clientY == null) return false;
+          const r = v.getBoundingClientRect?.();
+          return !!(r && r.width >= 2 && r.height >= 2 && ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom);
+        };
+        const collectVideos = () => {
+          const list = Array.from(ctx.doc.getElementsByTagName('video'));
+          for (const root of ctx.shadowRoots || []) {
+            try { list.push(...root.querySelectorAll('video')); } catch {}
+          }
+          return Array.from(new Set(list));
+        };
+        const findVideoAt = ev => {
+          const direct = eventPath(ev).find(n => n?.tagName === 'VIDEO');
+          if (inVideo(direct, ev)) return direct;
+          for (const n of ctx.doc.elementsFromPoint?.(ev.clientX, ev.clientY) || []) {
+            if (n.tagName === 'VIDEO' && inVideo(n, ev)) return n;
+            const v = n?.querySelector?.('video') || n?.parentElement?.querySelector?.('video');
+            if (inVideo(v, ev)) return v;
+          }
+          return collectVideos().find(v => inVideo(v, ev)) || null;
+        };
+        const isMidStart = ev =>
+          (ev.type === 'pointerdown' && (ev.button === 1 || (ev.buttons & 4))) ||
+          ((ev.type === 'mousedown' || ev.type === 'auxclick') && ev.button === 1);
+
+        const onEvent = ev => {
+          if (gesture && Date.now() <= gesture.expires &&
+              (ev.clientX == null || (Math.abs(ev.clientX - gesture.x) <= 100 && Math.abs(ev.clientY - gesture.y) <= 100))) {
+            return stopEvent(ev);
+          }
+          if (!isMidStart(ev)) return;
+          const hit = findVideoAt(ev);
+          if (!hit) return;
+          if (ctx.currentSession?.video !== hit) ctx.bus.emit('activateVideo', hit);
+          const session = ctx.currentSession?.video === hit ? ctx.currentSession : null;
+          if (!session) return;
+          gesture = { x: ev.clientX, y: ev.clientY, expires: Date.now() + 1800 };
+          stopEvent(ev);
+          const midKey = mouseKeyId(1);
+          if (ctx.hotkeys?.actions?.has(midKey, 'tap')) {
+            ctx.hotkeys.actions.handle({ h5veKeyId: midKey, pressType: 'tap', button: 1 }, session);
+          } else {
+            (session.webFullscreenAction || session.toggleWebFullscreen).call(session);
+          }
+        };
+
+        for (const t of GUARDED) ctx.win.addEventListener(t, onEvent, true);
+        return () => { for (const t of GUARDED) ctx.win.removeEventListener(t, onEvent, true); };
+      }
+    };
+  };
+
+  return { createXAdapter };
+})();
+
+// === adapters/youtube.js ===
+const mod_adapters_youtube = (() => {
+  const { doClick, polling } = mod_core_dom;
+
+  const YT_CSS = `
+    .gm-fp-body :is(#masthead-container,ytd-masthead,#secondary,#below,ytd-playlist-panel-renderer,#comments,#panels) { display:none!important; opacity:0!important; visibility:hidden!important }
+    .gm-fp-body :is(#page-manager,ytd-app,#columns,#primary) { margin:0!important; padding:0!important; top:0!important }
+    .gm-fp-body :is(ytd-app,#page-manager,ytd-watch-flexy,#player-theater-container,#full-bleed-container) { contain:none!important; transform:none!important; perspective:none!important; filter:none!important; backdrop-filter:none!important }
+    .gm-fp-body ytd-watch-flexy[theater] { --ytd-watch-flexy-player-height:100vh!important; --ytd-watch-flexy-max-player-height:100vh!important; --ytd-watch-flexy-min-player-height:100vh!important; --ytd-watch-flexy-player-width:100vw!important; --ytd-watch-flexy-space-below-player:0px!important }
+    .gm-fp-body :is(#player-theater-container,#full-bleed-container) { position:fixed!important; top:0!important; left:0!important; width:100vw!important; height:100vh!important; max-height:100vh!important; min-height:100vh!important; z-index:2147483644!important; background:#000!important; margin:0!important; padding:0!important }
+    .gm-fp-body :is(#player-theater-container,#full-bleed-container) :is(#player-container-outer,#player-container-inner,#container,#ytd-player,#player,#movie_player,.html5-video-player,.html5-video-container) { width:100%!important; height:100%!important; min-height:100%!important; max-height:100%!important; padding:0!important; margin:0!important; top:0!important; left:0!important }
+    .gm-fp-body :is(#player-theater-container,#full-bleed-container) video.html5-main-video { width:100%!important; height:100%!important; max-width:100%!important; max-height:100%!important; top:0!important; left:0!important; object-fit:contain!important }
+    .gm-fp-body :is(.ytp-chrome-bottom,.ytp-chrome-top) { width:calc(100% - 24px)!important; left:12px!important }
+  `;
+  const createYoutubeAdapter = ctx => {
+    let webFull = false;
+    const getPlayer = () => ctx.doc?.getElementById?.('movie_player') || ctx.query('#movie_player');
+
+    return {
+      id: 'youtube',
+      match: () => ctx.domain === 'youtube',
+      selectors: {
+        shell: '#player',
+        play: 'button.ytp-play-button',
+        next: 'a.ytp-next-button',
+        fullscreen: 'button.ytp-fullscreen-button',
+        tipHost: '#movie_player, .html5-video-player, .html5-video-container'
+      },
+      flags: { takeOverLeftHoldOnVideo: true },
+
+      isIgnoredVideo(video) {
+        return !!(video.closest?.('ytd-video-preview, .ytd-video-preview, #miniplayer') ||
+          video.classList?.contains('ytp-miniplayer-video'));
+      },
+
+      syncRate(_session, rate) {
+        const p = getPlayer();
+        if (!p || typeof p.setPlaybackRate !== 'function') return;
+        const avail = typeof p.getAvailablePlaybackRates === 'function' ? p.getAvailablePlaybackRates() : null;
+        const ok = Array.isArray(avail) && avail.length
+          ? avail.some(r => Math.abs(Number(r) - rate) < 0.001)
+          : (rate >= 0.25 && rate <= 2);
+        if (ok) p.setPlaybackRate(rate);
+      },
+
+      syncVolume(_session, { volume, unmute } = {}) {
+        const p = getPlayer();
+        if (!p || typeof p.setVolume !== 'function') return;
+        if (unmute && volume > 0 && p.isMuted?.() && typeof p.unMute === 'function') p.unMute();
+        p.setVolume(volume * 100);
+      },
+
+      isMuted(session) {
+        const p = getPlayer();
+        try { if (typeof p?.isMuted === 'function') return !!p.isMuted(); } catch {}
+        return !!session?.video?.muted;
+      },
+
+      syncMute(_session, muted) {
+        const p = getPlayer();
+        if (!p) return;
+        if (muted && typeof p.mute === 'function') p.mute();
+        else if (!muted && typeof p.unMute === 'function') p.unMute();
+      },
+
+      controls: {
+        play: session => {
+          const btn = ctx.query('button.ytp-play-button', session?.shell) || ctx.query('button.ytp-play-button');
+          if (btn && (btn.offsetWidth > 1 || btn.getBoundingClientRect?.().width > 1)) {
+            doClick(ctx.doc, btn);
+            return true;
+          }
+          return false;
+        },
+        webFullscreen: () => {
+          webFull = !webFull;
+          ctx.bus.emit('switchWebFullscreen', webFull);
+          (ctx.doc.body || ctx.doc.documentElement).classList.toggle('gm-fp-body', webFull);
+          ctx.doc.documentElement.classList.toggle('gm-fp-root', webFull);
+          ctx.doc.documentElement.style.overflow = webFull ? 'hidden' : '';
+          ctx.win.dispatchEvent(new Event('resize'));
+          setTimeout(() => ctx.win.dispatchEvent(new Event('resize')), 100);
+        }
+      },
+
+      setup() {
+        const cleanups = [];
+        ctx.addStyle(YT_CSS);
+        const offSwitch = ctx.bus.on('switchWebFullscreen', entering => {
+          const flexy = ctx.query('ytd-watch-flexy');
+          const btn = ctx.query('button.ytp-size-button');
+          if (flexy && btn && entering && !flexy.hasAttribute('theater')) btn.click();
+        });
+        const timer = polling(ctx.doc, flexy => {
+          const MO = ctx.win.MutationObserver || MutationObserver;
+          const obs = new MO(list => {
+            if (list.some(m => m.attributeName === 'theater') && !flexy.hasAttribute('theater') && webFull) {
+              ctx.currentSession?.toggleWebFullscreen();
+            }
+          });
+          obs.observe(flexy, { attributes: true, attributeFilter: ['theater'] });
+          cleanups.push(() => obs.disconnect());
+        }, 'ytd-watch-flexy');
+        return () => {
+          offSwitch();
+          clearInterval(timer);
+          for (const fn of cleanups.splice(0)) fn();
+        };
+      }
+    };
+  };
+
+  return { createYoutubeAdapter };
+})();
+
+// === adapters/index.js ===
+const mod_adapters_index = (() => {
+  const { createCctvAdapter } = mod_adapters_cctv;
+  const { createSimpleAdapters } = mod_adapters_simple;
+  const { createTencentAdapter } = mod_adapters_tencent;
+  const { createTiktokAdapter } = mod_adapters_tiktok;
+  const { createXAdapter } = mod_adapters_x_twitter;
+  const { createYoutubeAdapter } = mod_adapters_youtube;
+
+  class AdapterRegistry {
+    constructor(ctx, actions) {
+      this.ctx = ctx;
+      this.actions = actions;
+      this.cleanups = [];
+      const [youku, bilibili, douyin, vod115, iqiyi] = createSimpleAdapters(ctx);
+      this.adapters = [
+        youku,
+        createYoutubeAdapter(ctx),
+        bilibili,
+        douyin,
+        createTiktokAdapter(ctx),
+        createXAdapter(ctx),
+        createTencentAdapter(ctx),
+        vod115,
+        iqiyi,
+        createCctvAdapter(ctx)
+      ];
+    }
+
+    resolve() {
+      return this.adapters.find(a => {
+        try { return a.match(this.ctx); } catch { return false; }
+      }) || null;
+    }
+
+    apply() {
+      const adapter = this.resolve();
+      this.ctx.activeAdapter = adapter;
+      if (adapter) {
+        this.ctx.debug('site adapter activated:', adapter.id);
+        this.ctx.mergeConfig({
+          selectors: adapter.selectors || {},
+          controls: adapter.controls || {},
+          flags: adapter.flags || {}
+        });
+        this.actions.applyHotkeys(adapter.hotkeys);
+        const cleanup = adapter.setup?.(this.ctx, this.actions);
+        if (typeof cleanup === 'function') this.cleanups.push(cleanup);
+      }
+      return adapter;
+    }
+
+    destroy() {
+      for (const fn of this.cleanups.splice(0)) {
+        try { fn(); } catch {}
+      }
+    }
+  }
+
+  return { AdapterRegistry };
+})();
+
+// === core/i18n.js ===
+const mod_core_i18n = (() => {
+  const mapPrefixed = (prefix, obj) => {
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) out[k] = prefix + v;
+    return out;
+  };
+
+  const buildDigitActions = (labelTpl, descTpl) => {
+    const out = {};
+    for (let i = 0; i < 10; i++) {
+      out[`seekPercent${i}`] = { label: labelTpl.replace('%s', i), desc: descTpl.replace('%s', i) };
+    }
+    return out;
+  };
+
+  const DICT = {
+    zh: {
+      consoleInit: '%c脚本 [%s] 初始化成功！',
+      cacheConfirm: '缓冲模式确认：点击确认将全部缓冲，点击取消不执行操作。缓冲时再按 Shift+M 可取消。',
+      cantOpenPIP: '无法进入画中画模式! 错误:\n',
+      cantExitPIP: '无法退出画中画模式! 错误:\n',
+      speedRate: '播放速度: ',
+      settingsTitle: 'HTML5 视频增强高级设置',
+      settingsSubtitle: '播放、按键与快捷键都在这里',
+      menuSettings: '设置',
+      rememberVolume: '自动记忆音量',
+      rememberRate: '按站点记忆倍速',
+      rememberRateHint: '自动记住每个站点上次使用的播放速度，下次打开该站点视频时自动恢复。',
+      defaultRateLabel: '默认播放速度：',
+      defaultRateHint: '未记忆倍速的站点从这个速度开始，Z 键也会切回这个速度。',
+      settingsPlayback: '播放',
+      settingsControls: '按键与快进',
+      settingsDigits: '数字键跳转百分比',
+      longPressRateLabel: '长按倍速目标速度：',
+      volumeStepLabel: '音量调整跨度（百分比）：',
+      volumeLimitLabel: '音量上限：',
+      volumeLimitHint: '可设 100%–300%：超过 100% 的部分用 WebAudio 增益放大，默认 100% 与原生行为一致；跨域且未开启 CORS 的视频源无法增强。',
+      seekSecondsLabel: '普通快进/快退秒数：',
+      seekLargeSecondsLabel: 'Shift 组合快进/快退秒数：',
+      longPressSpeedRate: '长按倍速：',
+      longPressAutoplay: '（已自动播放）',
+      play: '播放',
+      pause: '暂停',
+      forward: '快进 %ss',
+      rewind: '快退 %ss',
+      volume: '音量: %s%',
+      muted: '已静音',
+      unmuted: '已恢复声音',
+      ...mapPrefixed('音量: %s%', {
+        volumeBoost: '（增强）',
+        volumeBoostBlocked: '（该视频源不允许增强）',
+        volumeBoostCrossOrigin: '：跨域源未开 CORS，浏览器会静音，不能增强',
+        volumeBoostUnsupported: '：当前浏览器不支持 WebAudio 增强',
+        volumeBoostGraphFailed: '：播放器已占用音频（如音量平衡），关掉后刷新再试',
+        volumeBoostContextFailed: '：本页音频上下文已达浏览器上限，刷新后再试'
+      }),
+      ...mapPrefixed('当前视频：', {
+        volumeBoostDiagNone: '未检测到可增强的视频',
+        volumeBoostDiagReady: '可增强（音源允许）',
+        volumeBoostDiagActive: '增强中',
+        volumeBoostDiagPending: '等待页面交互后开始增强',
+        volumeBoostDiagCrossOrigin: '跨域直链且未开 CORS，浏览器会静音，无法增强',
+        volumeBoostDiagOwned: '音频已被站点播放器或其它脚本占用',
+        volumeBoostDiagContext: '本页音频上下文已达上限，刷新后再试',
+        volumeBoostDiagUnsupported: '当前浏览器不支持 WebAudio 增强'
+      }),
+      seekPercent: '跳转到视频进度：%s%',
+      fullscreen: '进入全屏',
+      exitFullscreen: '退出全屏',
+      webFullscreen: '进入网页全屏',
+      exitWebFullscreen: '退出网页全屏',
+      prevFrame: '上一帧',
+      nextFrame: '下一帧',
+      rotateLeft: '向左旋转 %s°',
+      rotateRight: '向右旋转 %s°',
+      rotateReset: '画面已恢复正向',
+      rotateUnavailable: '当前画中画模式下无法旋转画面',
+      screenshot: '截图已保存并开始下载',
+      pipEnter: '进入画中画模式',
+      pipExit: '退出画中画模式',
+      cacheStart: '开启强制完全缓存...',
+      cacheEnd: '已退出完全缓存模式',
+      nextMV: '正在跳转下一集...',
+      speedReset: '恢复倍速：%sx',
+      tabSettings: '功能设置',
+      tabHotkeys: '快捷键设置',
+      hotkeyEnabled: '启用',
+      hotkeyShortcut: '当前快捷键',
+      hotkeyAction: '功能',
+      hotkeyOperation: '操作',
+      hotkeyReset: '恢复默认',
+      hotkeyResetAll: '恢复全部默认',
+      hotkeyCancel: '取消',
+      hotkeyAddShortcut: '添加',
+      hotkeyAddShortcutTitle: '添加一个键盘按键、鼠标按键或双击鼠标左键',
+      hotkeyRemoveShortcut: '删除该快捷键',
+      hotkeyHoldBadge: '长按',
+      hotkeyTapBadge: '短按',
+      hotkeyMouseUnsupported: '该鼠标按键不可用，请换一个。',
+      hotkeySearchPlaceholder: '搜索快捷键、功能或按键…',
+      hotkeySearchLabel: '搜索快捷键',
+      hotkeySearchResult: '匹配 %s 项',
+      hotkeySearchEmpty: '没有匹配的快捷键',
+      hotkeyPageSize: '每页',
+      hotkeyPageSizeLabel: '每页显示数量',
+      hotkeyPreviousPage: '上一页',
+      hotkeyNextPage: '下一页',
+      digitSeekPercentLabel: '数字键 %s 跳转百分比：',
+      digitSeekPercentHint: '数字键 0–9 的跳转百分比（默认 0%–90%）：',
+      hotkeyHint: '点“+”后按下键盘按键、鼠标左/右/中/侧键，或双击鼠标左键即可绑定；一个功能可绑定多个。带“长按”标记的功能需按住不放，点 × 删除。',
+      hotkeyRecording: '请按下快捷键…',
+      hotkeyRecordingDoubleClick: '再点左键绑定双击…',
+      hotkeyLeftClickPending: '再次点击鼠标左键绑定“双击鼠标左键”，稍候则绑定“鼠标左键”…',
+      hotkeyRecordingCancel: '点击取消本行快捷键设置',
+      hotkeyRelease: '松开按键完成设置',
+      hotkeyCaptureInProgress: '请先完成当前快捷键设置，或点击取消。',
+      hotkeyCaptureCancelled: '已取消快捷键设置。',
+      hotkeySaved: '快捷键已更新。',
+      hotkeyConflict: '快捷键已被其他功能占用，请换一个。',
+      hotkeyInvalid: '无法识别该按键，请重新按下。',
+      hotkeyDisabled: '已关闭',
+      hotkeyUnassigned: '未分配',
+      hotkeyActions: {
+        resetRate: { label: '重置 / 恢复播放速度', desc: '在当前速度与默认速度间切换' },
+        decreaseRate: { label: '降低播放速度', desc: '播放速度减少 0.1x' },
+        increaseRate: { label: '提高播放速度', desc: '播放速度增加 0.1x' },
+        volumeDown: { label: '降低音量', desc: '按设定跨度降低音量' },
+        volumeUp: { label: '提高音量', desc: '按设定跨度提高音量（最高至上限）' },
+        mute: { label: '静音 / 恢复声音', desc: '切换视频静音状态' },
+        seekBack: { label: '快退', desc: '向后跳转自定义秒数' },
+        seekBackLarge: { label: '组合键快退', desc: '向后大幅跳转自定义秒数' },
+        seekForward: { label: '快进', desc: '向前跳转自定义秒数' },
+        holdSpeed: { label: '长按倍速', desc: '按住临时加速，松开恢复（暂停时自动播放）' },
+        seekForwardLarge: { label: '组合键快进', desc: '向前大幅跳转自定义秒数' },
+        ...buildDigitActions('数字键 %s 跳转', '跳转到数字键 %s 对应的进度百分比'),
+        previousFrame: { label: '上一帧', desc: '后退一帧并暂停' },
+        nextFrame: { label: '下一帧', desc: '前进一帧并暂停' },
+        rotateLeft: { label: '向左旋转画面', desc: '每次逆时针旋转 90°' },
+        rotateRight: { label: '向右旋转画面', desc: '每次顺时针旋转 90°' },
+        rotateReset: { label: '恢复画面方向', desc: '将视频画面转回正向' },
+        playPause: { label: '播放 / 暂停', desc: '切换视频播放状态' },
+        fullscreen: { label: '切换全屏', desc: '进入或退出浏览器全屏' },
+        webFullscreen: { label: '切换网页全屏', desc: '进入或退出网页全屏' },
+        exitFullscreen: { label: '退出全屏', desc: '退出全屏或网页全屏' },
+        pip: { label: '画中画', desc: '进入或退出画中画窗口' },
+        screenshot: { label: '截图', desc: '保存当前视频帧为图片' },
+        cache: { label: '完全缓存', desc: '开启或退出强制完全缓存' },
+        next: { label: '播放下一个', desc: '播放下一集或下一个视频' }
+      }
+    },
+    en: {
+      consoleInit: '%cScript [%s] initialized successfully!',
+      cacheConfirm: 'Caching mode: OK buffers completely, Cancel does nothing. Press Shift+M again to cancel while caching.',
+      cantOpenPIP: 'Cannot enter Picture-in-Picture! Error:\n',
+      cantExitPIP: 'Cannot exit Picture-in-Picture! Error:\n',
+      speedRate: 'Playback Speed: ',
+      settingsTitle: 'HTML5 Video Enhancer Panel',
+      settingsSubtitle: 'Playback, keys and shortcuts in one place',
+      menuSettings: 'Settings & Shortcuts',
+      rememberVolume: 'Remember Volume',
+      rememberRate: 'Remember Speed Per Site',
+      rememberRateHint: 'Automatically remember the last playback speed for each site and restore it next time.',
+      defaultRateLabel: 'Default playback speed:',
+      defaultRateHint: 'Used when a site has no remembered speed, and the Z shortcut switches back to it.',
+      settingsPlayback: 'Playback',
+      settingsControls: 'Keys & seeking',
+      settingsDigits: 'Digit seek percentages',
+      longPressRateLabel: 'Hold-to-speed rate:',
+      volumeStepLabel: 'Volume adjustment step (%):',
+      volumeLimitLabel: 'Volume ceiling:',
+      volumeLimitHint: '100%–300%: anything above 100% is amplified with a WebAudio gain node; the default 100% behaves exactly like the native element. Cross-origin media without CORS cannot be boosted.',
+      seekSecondsLabel: 'Normal seek seconds:',
+      seekLargeSecondsLabel: 'Shift-combination seek seconds:',
+      longPressSpeedRate: 'Long-press Speed: ',
+      longPressAutoplay: ' (auto-playing)',
+      play: 'Play',
+      pause: 'Pause',
+      forward: 'Forward %ss',
+      rewind: 'Rewind %ss',
+      volume: 'Volume: %s%',
+      muted: 'Muted',
+      unmuted: 'Unmuted',
+      ...mapPrefixed('Volume: %s%', {
+        volumeBoost: ' (boosted)',
+        volumeBoostBlocked: ' (this source cannot be boosted)',
+        volumeBoostCrossOrigin: ': cross-origin source without CORS would be silenced',
+        volumeBoostUnsupported: ': this browser cannot boost audio',
+        volumeBoostGraphFailed: ': the player owns the audio (e.g. loudness leveling), disable it and reload',
+        volumeBoostContextFailed: ": this page hit the browser's audio-context limit, reload and try again"
+      }),
+      ...mapPrefixed('Current video: ', {
+        volumeBoostDiagNone: 'none detected',
+        volumeBoostDiagReady: 'boostable',
+        volumeBoostDiagActive: 'boosted',
+        volumeBoostDiagPending: 'waiting for the first interaction',
+        volumeBoostDiagCrossOrigin: 'cross-origin direct source without CORS, it would be silenced',
+        volumeBoostDiagOwned: 'audio owned by the site player or another extension',
+        volumeBoostDiagContext: "this page hit the browser's audio-context limit",
+        volumeBoostDiagUnsupported: 'this browser cannot boost audio'
+      }),
+      seekPercent: 'Seek to %s% of the video',
+      fullscreen: 'Full Screen',
+      exitFullscreen: 'Exit Full Screen',
+      webFullscreen: 'Web Full Screen',
+      exitWebFullscreen: 'Exit Web Full Screen',
+      prevFrame: 'Previous Frame',
+      nextFrame: 'Next Frame',
+      rotateLeft: 'Rotate Left %s°',
+      rotateRight: 'Rotate Right %s°',
+      rotateReset: 'Rotation Reset',
+      rotateUnavailable: 'Cannot rotate while in picture-in-picture',
+      screenshot: 'Screenshot Saved & Downloading',
+      pipEnter: 'Entered Picture-in-Picture',
+      pipExit: 'Exited Picture-in-Picture',
+      cacheStart: 'Forcing full cache...',
+      cacheEnd: 'Exited full cache mode',
+      nextMV: 'Loading next episode...',
+      speedReset: 'Restore Rate: %sx',
+      tabSettings: 'Settings',
+      tabHotkeys: 'Shortcuts',
+      hotkeyEnabled: 'Enabled',
+      hotkeyShortcut: 'Current shortcut',
+      hotkeyAction: 'Action',
+      hotkeyOperation: 'Actions',
+      hotkeyReset: 'Reset',
+      hotkeyResetAll: 'Reset all defaults',
+      hotkeyCancel: 'Cancel',
+      hotkeyAddShortcut: 'Add',
+      hotkeyAddShortcutTitle: 'Add a keyboard key, mouse button, or double-click left',
+      hotkeyRemoveShortcut: 'Remove this shortcut',
+      hotkeyHoldBadge: 'Hold',
+      hotkeyTapBadge: 'Tap',
+      hotkeyMouseUnsupported: 'That mouse button is unavailable. Try another one.',
+      hotkeySearchPlaceholder: 'Search shortcuts, actions, or keys…',
+      hotkeySearchLabel: 'Search shortcuts',
+      hotkeySearchResult: '%s matching actions',
+      hotkeySearchEmpty: 'No matching shortcuts',
+      hotkeyPageSize: 'Per page',
+      hotkeyPageSizeLabel: 'Rows per page',
+      hotkeyPreviousPage: 'Previous',
+      hotkeyNextPage: 'Next',
+      digitSeekPercentLabel: 'Digit %s seek percentage:',
+      digitSeekPercentHint: 'Digit 0–9 seek percentages (0%–90% by default):',
+      hotkeyHint: 'Click + and press a key, click a mouse button, or double-click left to bind. An action can hold several shortcuts; Hold actions trigger while held. Click × to remove.',
+      hotkeyRecording: 'Press a shortcut…',
+      hotkeyRecordingDoubleClick: 'Click left again for 2×…',
+      hotkeyLeftClickPending: 'Click left again to bind Double-Click Left, or wait for Mouse Left…',
+      hotkeyRecordingCancel: 'Cancel this shortcut setup',
+      hotkeyRelease: 'Release to finish',
+      hotkeyCaptureInProgress: 'Finish the current shortcut setup or click Cancel first.',
+      hotkeyCaptureCancelled: 'Shortcut setup cancelled.',
+      hotkeySaved: 'Shortcut updated.',
+      hotkeyConflict: 'That shortcut is already in use. Choose another one.',
+      hotkeyInvalid: 'This key cannot be recognized. Press another key.',
+      hotkeyDisabled: 'Disabled',
+      hotkeyUnassigned: 'Unassigned',
+      hotkeyActions: {
+        resetRate: { label: 'Reset / restore speed', desc: 'Toggle between current and default speed' },
+        decreaseRate: { label: 'Decrease playback speed', desc: 'Decrease speed by 0.1x' },
+        increaseRate: { label: 'Increase playback speed', desc: 'Increase speed by 0.1x' },
+        volumeDown: { label: 'Decrease volume', desc: 'Decrease volume by configured step' },
+        volumeUp: { label: 'Increase volume', desc: 'Increase volume up to the ceiling' },
+        mute: { label: 'Mute / unmute', desc: 'Toggle video mute state' },
+        seekBack: { label: 'Rewind', desc: 'Jump back by configured seconds' },
+        seekBackLarge: { label: 'Large rewind', desc: 'Jump back by large seek seconds' },
+        seekForward: { label: 'Forward', desc: 'Jump forward by configured seconds' },
+        holdSpeed: { label: 'Hold to speed up', desc: 'Hold to speed up, release to restore' },
+        seekForwardLarge: { label: 'Large forward', desc: 'Jump forward by large seek seconds' },
+        ...buildDigitActions('Digit %s seek', 'Seek to digit %s custom percentage'),
+        previousFrame: { label: 'Previous frame', desc: 'Step back one frame and pause' },
+        nextFrame: { label: 'Next frame', desc: 'Step forward one frame and pause' },
+        rotateLeft: { label: 'Rotate left', desc: 'Rotate 90° counter-clockwise' },
+        rotateRight: { label: 'Rotate right', desc: 'Rotate 90° clockwise' },
+        rotateReset: { label: 'Reset rotation', desc: 'Restore upright orientation' },
+        playPause: { label: 'Play / pause', desc: 'Toggle video playback' },
+        fullscreen: { label: 'Toggle fullscreen', desc: 'Enter or exit browser fullscreen' },
+        webFullscreen: { label: 'Toggle web fullscreen', desc: 'Enter or exit web fullscreen' },
+        exitFullscreen: { label: 'Exit fullscreen', desc: 'Exit fullscreen or web fullscreen' },
+        pip: { label: 'Picture-in-picture', desc: 'Toggle floating video window' },
+        screenshot: { label: 'Screenshot', desc: 'Save current video frame' },
+        cache: { label: 'Full cache', desc: 'Toggle forced full caching' },
+        next: { label: 'Play next', desc: 'Play next episode or video' }
+      }
+    }
+  };
+  const detectLanguage = (nav = typeof navigator !== 'undefined' ? navigator : null) =>
+    String(nav?.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  const getMessages = (lang = detectLanguage()) => DICT[lang] || DICT.en;
+
+  return { detectLanguage, getMessages };
+})();
+
+// === core/context.js ===
+const mod_core_context = (() => {
+  const { getMainDomain, isCloudflareChallengeDocument, q, qa } = mod_core_dom;
+  const { detectLanguage, getMessages } = mod_core_i18n;
+
+  class EventBus {
+    constructor() {
+      this.events = new Map();
+    }
+
+    on(event, cb) {
+      let set = this.events.get(event);
+      if (!set) this.events.set(event, (set = new Set()));
+      set.add(cb);
+      return () => set.delete(cb);
+    }
+
+    off(event, cb) {
+      this.events.get(event)?.delete(cb);
+    }
+
+    emit(event, ...args) {
+      for (const cb of this.events.get(event) || []) {
+        try {
+          cb(...args);
+        } catch (err) {
+          console.error('[H5VE] event handler failed:', event, err);
+        }
+      }
+    }
+  }
+  class RuntimeContext {
+    constructor(env = {}) {
+      const win = env.win || (typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window);
+      this.win = win;
+      this.doc = env.doc || document;
+      this.loc = env.loc || location;
+      this.lang = env.lang || detectLanguage(env.navigator || win?.navigator);
+      this.MSG = env.MSG || getMessages(this.lang);
+      this.bus = new EventBus();
+      this.host = this.loc.hostname || '';
+      this.path = this.loc.pathname || '';
+      this.domain = getMainDomain(this.host);
+      this.isTop = this.win.top === this.win.self;
+      this.GM = env.GM || this.createGmApi();
+      this.DEBUG = !!this.GM.getValue('debug', false);
+      this.config = {
+        isLive: false,
+        isNumURL: /[_\W]\d+(\/|\.[a-z]{3,8})?$/.test(this.path),
+        smartVideo: true,
+        selectors: {},
+        controls: {},
+        flags: {}
+      };
+      this.activeAdapter = null;
+      this.currentSession = null;
+      this.hotkeyCaptureActive = false;
+      this.shadowRoots = new Set();
+      this._lastHref = String(this.loc.href || '');
+      this._urlWatching = false;
+      this._onUrl = () => this.checkUrlChange();
+    }
+
+    createGmApi() {
+      const doc = this.doc;
+      return {
+        addStyle(css) {
+          try {
+            if (typeof GM_addStyle === 'function') return GM_addStyle(css);
+          } catch {}
+          const style = doc.createElement('style');
+          style.textContent = css;
+          (doc.head || doc.documentElement)?.appendChild(style);
+          return style;
+        },
+        getValue(key, fallback) {
+          try {
+            if (typeof GM_getValue === 'function') return GM_getValue(key, fallback);
+          } catch {}
+          try {
+            const raw = localStorage.getItem(`h5ve:${key}`);
+            return raw == null ? fallback : JSON.parse(raw);
+          } catch {
+            return fallback;
+          }
+        },
+        setValue(key, value) {
+          try {
+            if (typeof GM_setValue === 'function') return GM_setValue(key, value);
+          } catch {}
+          try {
+            localStorage.setItem(`h5ve:${key}`, JSON.stringify(value));
+          } catch {}
+        },
+        registerMenuCommand(label, cb) {
+          try {
+            if (typeof GM_registerMenuCommand === 'function') return GM_registerMenuCommand(label, cb);
+          } catch {}
+        },
+        xhr(details) {
+          try {
+            if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest(details);
+          } catch {}
+          return fetch(details.url, { method: details.method || 'GET' })
+            .then(async res => {
+              const body = details.responseType === 'json' ? await res.json() : await res.text();
+              details.onload?.({ response: body, responseText: typeof body === 'string' ? body : JSON.stringify(body) });
+            })
+            .catch(err => details.onerror?.(err));
+        }
+      };
+    }
+
+    mergeConfig(partial = {}) {
+      for (const group of ['selectors', 'controls', 'flags']) {
+        if (partial[group]) Object.assign(this.config[group], partial[group]);
+      }
+      for (const [k, v] of Object.entries(partial)) {
+        if (k !== 'selectors' && k !== 'controls' && k !== 'flags') this.config[k] = v;
+      }
+    }
+
+    debug(...args) {
+      if (this.DEBUG) console.log('%c[H5视频增强调试]', 'color:#ff9500; font-weight:bold;', ...args);
+    }
+
+    logInit() {
+      if (!this.DEBUG) return;
+      const name = (typeof GM_info !== 'undefined' && GM_info?.script?.name) || 'HTML5视频增强';
+      console.log(this.MSG.consoleInit, 'color:#00bfff; font-weight:bold;', name);
+    }
+
+    addStyle(css) {
+      return this.GM.addStyle(css);
+    }
+
+    loadScript(url) {
+      return new Promise((resolve, reject) => {
+        this.debug('loadScript:', url);
+        const s = this.doc.createElement('script');
+        s.src = url;
+        s.onload = () => resolve();
+        s.onerror = reject;
+        (this.doc.head || this.doc.documentElement)?.appendChild(s);
+      });
+    }
+
+    query(sel, parent) {
+      return sel ? q(this.doc, sel, parent) : null;
+    }
+
+    queryAll(sel, parent) {
+      return sel ? qa(this.doc, sel, parent) : [];
+    }
+
+    isVerificationPage() {
+      return isCloudflareChallengeDocument(this.doc, this.loc);
+    }
+
+    checkUrlChange() {
+      const href = String(this.loc.href || '');
+      if (!href || href === this._lastHref) return false;
+      const previous = this._lastHref;
+      this._lastHref = href;
+      this.host = this.loc.hostname || '';
+      this.path = this.loc.pathname || '';
+      this.domain = getMainDomain(this.host);
+      this.config.isNumURL = /[_\W]\d+(\/|\.[a-z]{3,8})?$/.test(this.path);
+      this.bus.emit('urlchange', { previous, current: href });
+      return true;
+    }
+
+    startUrlWatcher() {
+      if (this._urlWatching) return;
+      this._urlWatching = true;
+      this.win.addEventListener('popstate', this._onUrl, true);
+      this.win.addEventListener('hashchange', this._onUrl, true);
+    }
+
+    stopUrlWatcher() {
+      if (!this._urlWatching) return;
+      this._urlWatching = false;
+      this.win.removeEventListener('popstate', this._onUrl, true);
+      this.win.removeEventListener('hashchange', this._onUrl, true);
+    }
+  }
+
+  return { RuntimeContext };
+})();
+
+// === core/popup-guard.js ===
+const mod_core_popup_guard = (() => {
+  const { closest, containsDeep, eventPath, getMainDomain, stopEvent } = mod_core_dom;
+  const { BUILTIN_SHELL_SELECTOR, isVideoRendered } = mod_core_player_detect;
+
+  const POPUP_GUARD_WINDOW = 1200;
+  const PLAYER_HINT_RE = /(?:^|[\s_-])(player|vidstack|video[-_]?(?:shell|box|wrap|wrapper|container|stage|area)|vjs|jwplayer|plyr|fluid|dplayer|xgplayer|artplayer)(?:$|[\s_-])/i;
+  const SAFE_ACTION_TEXT_RE = /download|login|sign\s*in|sign\s*up|register|share|save|bookmark|comment|subscribe|下载|登录|注册|分享|收藏|评论/i;
+
+  const parseUrl = (raw, base) => {
+    try { return new URL(String(raw || ''), base); } catch { return null; }
+  };
+
+  const isCrossDomainPopup = (rawUrl, ctx) => {
+    const s = String(rawUrl || '').trim();
+    if (!s || /^about:blank$/i.test(s)) return true;
+    if (/^javascript:/i.test(s)) return false;
+    const u = parseUrl(s, ctx.loc?.href);
+    if (!u || !/^https?:$/i.test(u.protocol)) return false;
+    const targetDomain = getMainDomain(u.hostname);
+    return !!targetDomain && !!ctx.domain && targetDomain !== ctx.domain;
+  };
+
+  const isTransparentHijackLink = (anchor, ctx) => {
+    if (!anchor || String(anchor.tagName || '').toUpperCase() !== 'A') return false;
+    const href = anchor.getAttribute?.('href') || anchor.href || '';
+    if (!href || !isCrossDomainPopup(href, ctx)) return false;
+    const target = String(anchor.getAttribute?.('target') || anchor.target || '').toLowerCase();
+    if (target && target !== '_blank' && target !== '_top') return false;
+
+    const text = String(anchor.textContent || '').trim();
+    if (text.length > 0) return false;
+    const ar = anchor.getBoundingClientRect?.();
+    if (!ar || ar.width < 120 || ar.height < 80) return false;
+
+    const videos = Array.from(ctx.doc?.getElementsByTagName?.('video') || []);
+    for (const v of videos) {
+      const vr = v.getBoundingClientRect?.();
+      if (!vr || vr.width < 80 || vr.height < 60) continue;
+      const ow = Math.max(0, Math.min(ar.right, vr.right) - Math.max(ar.left, vr.left));
+      const oh = Math.max(0, Math.min(ar.bottom, vr.bottom) - Math.max(ar.top, vr.top));
+      if (ow * oh >= vr.width * vr.height * 0.5) return true;
+    }
+    return false;
+  };
+  class PlayerPopupGuard {
+    constructor(ctx) {
+      this.ctx = ctx;
+      this._guardUntil = 0;
+      this._origOpen = null;
+      this._wrappedOpen = null;
+      this._bound = [];
+      this.onInteract = this.onInteract.bind(this);
+      this.onClick = this.onClick.bind(this);
+    }
+
+    isEnabled() {
+      return this.ctx?.config?.flags?.blockPlayerPopups !== false;
+    }
+
+    isInPlayerArea(ev) {
+      const doc = this.ctx.doc;
+      const body = doc?.body;
+      const docEl = doc?.documentElement;
+      const session = this.ctx.currentSession;
+      const path = eventPath(ev).filter(n => n && n.nodeType === 1);
+
+      for (const n of path) {
+        if (n === body || n === docEl) break;
+        const tag = String(n.tagName || '').toUpperCase();
+        if (tag === 'A' && !isTransparentHijackLink(n, this.ctx)) return false;
+        if (tag === 'BUTTON' || tag === 'INPUT') {
+          const txt = `${n.textContent || ''} ${n.getAttribute?.('aria-label') || ''}`.trim();
+          if (txt && txt.length <= 40 && SAFE_ACTION_TEXT_RE.test(txt)) return false;
+        }
+      }
+
+      if (session?.video) {
+        try {
+          if (session.isEventInPlayer?.(ev) || session.isEventOnVideoSurface?.(ev)) return true;
+        } catch {}
+      }
+
+      for (const n of path) {
+        if (n === body || n === docEl) break;
+        const tag = String(n.tagName || '').toUpperCase();
+        if (tag === 'VIDEO') return true;
+        try { if (n.matches?.(BUILTIN_SHELL_SELECTOR)) return true; } catch {}
+        const idCls = `${n.id || ''} ${typeof n.className === 'string' ? n.className : ''}`;
+        if (PLAYER_HINT_RE.test(idCls) && n.querySelector?.('video')) return true;
+      }
+
+      const x = Number(ev?.clientX);
+      const y = Number(ev?.clientY);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        for (const v of Array.from(doc?.getElementsByTagName?.('video') || [])) {
+          const r = v.getBoundingClientRect?.();
+          if (r && r.width >= 100 && r.height >= 60 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+            if (isVideoRendered(this.ctx.win, doc, v) || containsDeep(v.parentElement, ev.target)) return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    arm(ms = POPUP_GUARD_WINDOW) {
+      this._guardUntil = Math.max(this._guardUntil, Date.now() + ms);
+    }
+
+    onInteract(ev) {
+      if (!this.isEnabled() || !ev) return;
+      if (ev.type === 'keydown') {
+        const k = ev.key;
+        if (k !== ' ' && k !== 'Enter') return;
+      }
+      if (this.isInPlayerArea(ev)) this.arm();
+    }
+
+    onClick(ev) {
+      if (!this.isEnabled() || !ev) return;
+      const anchor = closest(ev.target, 'a[href]');
+      if (anchor && isTransparentHijackLink(anchor, this.ctx)) {
+        stopEvent(ev);
+        try {
+          anchor.style.setProperty('pointer-events', 'none', 'important');
+          anchor.style.setProperty('display', 'none', 'important');
+        } catch {}
+        this.arm();
+        this.ctx.debug('blocked transparent player ad-hijack link:', anchor.href || anchor.getAttribute?.('href'));
+        return;
+      }
+      if (this.isInPlayerArea(ev)) this.arm();
+    }
+
+    installOpenGuard() {
+      const win = this.ctx.win;
+      if (!win || typeof win.open !== 'function' || this._origOpen) return;
+      const orig = win.open;
+      const self = this;
+      const guarded = function h5veOpenGuard(url, ...rest) {
+        if (self.isEnabled() && Date.now() <= self._guardUntil && isCrossDomainPopup(url, self.ctx)) {
+          self.ctx.debug('blocked player ad popup:', url);
+          return null;
+        }
+        return orig.call(this, url, ...rest);
+      };
+      try {
+        Object.defineProperty(win, 'open', { value: guarded, configurable: true, writable: true });
+        this._origOpen = orig;
+        this._wrappedOpen = guarded;
+      } catch {
+        try {
+          win.open = guarded;
+          this._origOpen = orig;
+          this._wrappedOpen = guarded;
+        } catch {}
+      }
+    }
+
+    uninstallOpenGuard() {
+      const win = this.ctx.win;
+      if (!win || !this._origOpen) return;
+      try {
+        if (win.open === this._wrappedOpen) {
+          Object.defineProperty(win, 'open', { value: this._origOpen, configurable: true, writable: true });
+        }
+      } catch {
+        try { if (win.open === this._wrappedOpen) win.open = this._origOpen; } catch {}
+      }
+      this._origOpen = null;
+      this._wrappedOpen = null;
+    }
+
+    start() {
+      if (this._bound.length) return;
+      this.installOpenGuard();
+      const bind = (type, fn) => {
+        try { this.ctx.win.addEventListener(type, fn, true); this._bound.push([type, fn]); } catch {}
+      };
+      bind('pointerdown', this.onInteract);
+      bind('mousedown', this.onInteract);
+      bind('keydown', this.onInteract);
+      bind('click', this.onClick);
+    }
+
+    stop() {
+      for (const [type, fn] of this._bound.splice(0)) {
+        try { this.ctx.win.removeEventListener(type, fn, true); } catch {}
+      }
+      this.uninstallOpenGuard();
+      this._guardUntil = 0;
+    }
+  }
+
+  return { PlayerPopupGuard };
+})();
+
+// === core/video-registry.js ===
+const mod_core_video_registry = (() => {
+  const { MIN_VISIBLE_AREA, LINK_SELECTOR, climbUp, closest, eventPath, isVisibleEnough, nodeMetaText, viewArea } = mod_core_dom;
+  const { hasVideoSource, isAdVideo, isVideoRendered } = mod_core_player_detect;
+
+  const MEDIA_READY_EVENTS = ['loadedmetadata', 'loadeddata', 'canplay', 'play', 'playing', 'ended', 'emptied'];
+  const PREVIEW_RE = /(^|[\s_-])(preview|thumbnail|thumb|poster|teaser|hover|card|tile|feed|recommend|related|gallery|grid)([\s_-]|$)/i;
+  const PLAYER_RE = /(^|[\s_-])(player|dplayer|xgplayer|art-video-player|bpx-player|watch|theater|cinema)([\s_-]|$)/i;
+  class VideoRegistry {
+    constructor(ctx) {
+      this.ctx = ctx;
+      this.shadowRoots = ctx.shadowRoots || new Set();
+      this.activeVideo = null;
+      this.lastInteractedVideo = null;
+      this._observers = new Map();
+      this._timer = null;
+      this._scheduled = 0;
+      this._onChange = null;
+      this._offUrl = null;
+      this._onReady = () => this.scheduleScan(0);
+      this._onPointerDown = ev => {
+        this._recordInteraction(ev);
+        this.scan();
+      };
+      this._onClick = ev => {
+        this._recordInteraction(ev);
+        this.scheduleScan(40);
+      };
+      this._onResume = () => {
+        if (this.ctx.doc?.visibilityState !== 'hidden') this.scheduleScan(0);
+      };
+    }
+
+    _recordInteraction(ev) {
+      try {
+        const path = eventPath(ev);
+        const direct = path.find(n => String(n?.tagName || '').toUpperCase() === 'VIDEO');
+        if (direct) { this.lastInteractedVideo = direct; return; }
+        const x = Number(ev?.clientX);
+        const y = Number(ev?.clientY);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        for (const v of this.collectVideos()) {
+          const r = v.getBoundingClientRect?.();
+          if (r && r.width > 8 && r.height > 8 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+            if (isVideoRendered(this.ctx.win, this.ctx.doc, v)) {
+              this.lastInteractedVideo = v;
+              break;
+            }
+          }
+        }
+      } catch {}
+    }
+
+    observeRoot(root) {
+      if (!root || this._observers.has(root)) return;
+      const MO = this.ctx.win.MutationObserver || MutationObserver;
+      const observer = new MO(() => this.scheduleScan());
+      observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'style', 'class', 'hidden'] });
+      this._observers.set(root, observer);
+      for (const type of MEDIA_READY_EVENTS) root.addEventListener?.(type, this._onReady, true);
+    }
+
+    registerShadowRoot(root) {
+      if (!root) return;
+      this.shadowRoots.add(root);
+      this.observeRoot(root);
+    }
+
+    collectOpenShadowRoots(root = this.ctx.doc.documentElement, seen = new Set()) {
+      if (!root || seen.has(root)) return;
+      seen.add(root);
+      const visit = node => {
+        if (!node?.shadowRoot) return;
+        this.registerShadowRoot(node.shadowRoot);
+        this.collectOpenShadowRoots(node.shadowRoot, seen);
+      };
+      visit(root);
+      if (root.querySelectorAll) {
+        for (const node of root.querySelectorAll('*')) visit(node);
+      }
+    }
+
+    collectVideos() {
+      const out = Array.from(this.ctx.doc.getElementsByTagName('video'));
+      this.collectOpenShadowRoots();
+      for (const root of this.shadowRoots) {
+        try {
+          out.push(...root.querySelectorAll('video'));
+        } catch {}
+      }
+      return Array.from(new Set(out));
+    }
+
+    ancestorText(video, limit = 6) {
+      const stop = this.ctx.doc.body || this.ctx.doc.documentElement;
+      let text = '';
+      for (let node = video, depth = 0; node && node !== stop && depth < limit; node = climbUp(node), depth++) {
+        text += ' ' + nodeMetaText(node);
+      }
+      return text;
+    }
+
+    isPreviewVideo(video) {
+      if (closest(video, LINK_SELECTOR) && !this.ctx.config.flags.middleClickVideoOverridesLink) return true;
+      const text = this.ancestorText(video);
+      if (!PREVIEW_RE.test(text) || PLAYER_RE.test(text)) return false;
+      const area = viewArea(this.ctx.win, this.ctx.doc, video);
+      const vp = (this.ctx.win.innerWidth || 0) * (this.ctx.win.innerHeight || 0);
+      const small = vp > 0 && area > 0 && area < vp * 0.35;
+      return small && !!(video.muted || video.defaultMuted || video.autoplay || video.loop || video.playsInline);
+    }
+
+    isIgnored(video) {
+      if (!video) return true;
+      if (this.ctx.activeAdapter?.isIgnoredVideo?.(video, this.ctx)) return true;
+      return this.isPreviewVideo(video);
+    }
+
+    isCandidate(video) {
+      if (!video || video.isConnected === false || this.isIgnored(video)) return false;
+      const sel = this.ctx.config.selectors.video;
+      if (sel && !video.matches?.(sel)) return false;
+      const r = video.getBoundingClientRect?.() || { width: 0, height: 0 };
+      return video.offsetWidth > 9 || r.width * r.height >= MIN_VISIBLE_AREA || video.readyState > 0;
+    }
+
+    score(video) {
+      const isPip = video === this.ctx.doc.pictureInPictureElement;
+      const area = viewArea(this.ctx.win, this.ctx.doc, video);
+      if (this.ctx.config.smartVideo && !isPip) {
+        if (area < MIN_VISIBLE_AREA || !isVideoRendered(this.ctx.win, this.ctx.doc, video)) return -1;
+      }
+      const playing = !video.paused && !video.ended;
+      const ad = isAdVideo(video, this.ctx.doc);
+      return area +
+        (playing ? (ad ? 5e11 : 1e12) : 0) +
+        (isPip ? 1e11 : 0) +
+        (hasVideoSource(video) ? 1e8 : 0) +
+        (!ad ? 1e7 : 0) +
+        (video.readyState >= 2 ? 1e6 : 0) +
+        (video === this.lastInteractedVideo ? 5e5 : 0) +
+        (video.currentTime > 0 ? 1e4 : 0);
+    }
+
+    findActiveVideo() {
+      const candidates = this.collectVideos().filter(v => this.isCandidate(v));
+      if (!candidates.length) return null;
+      if (!this.ctx.config.smartVideo) return candidates[0];
+      let best = null;
+      let bestScore = -1;
+      for (const v of candidates) {
+        const s = this.score(v);
+        if (s > bestScore) {
+          best = v;
+          bestScore = s;
+        }
+      }
+      return best;
+    }
+
+    getPinnedVideo() {
+      const session = this.ctx.currentSession;
+      if (!session?.video || !session.isConnected?.()) return null;
+      const pendingSeek = session.hasPendingSeek?.() && session.isVisible?.();
+      return session.isWebFullscreen?.() || pendingSeek ? session.video : null;
+    }
+
+    scheduleScan(delay = 80) {
+      if (this._scheduled && delay > 0) return;
+      clearTimeout(this._scheduled);
+      this._scheduled = setTimeout(() => {
+        this._scheduled = 0;
+        this.scan();
+      }, delay);
+    }
+
+    scan() {
+      try {
+        this.ctx.checkUrlChange?.();
+        const pinned = this.getPinnedVideo();
+        if (pinned) {
+          this.activeVideo = pinned;
+          return pinned;
+        }
+        const next = this.findActiveVideo();
+        if (!next) {
+          if (this.activeVideo && this.activeVideo.isConnected === false && this.ctx.currentSession?.video === this.activeVideo) {
+            try { this.ctx.currentSession.destroy?.(); } catch {}
+          }
+          this.activeVideo = null;
+          return null;
+        }
+        if (next === this.activeVideo && (!this.ctx.currentSession || this.ctx.currentSession.video === next)) return next;
+        if (this._onChange?.(next) === false) return null;
+        this.activeVideo = next;
+        this.ctx.debug('active video changed:', next);
+        return next;
+      } catch (err) {
+        this.ctx.debug('video activation failed; will retry:', err);
+        return null;
+      } finally {
+        this.ctx.bus?.emit?.('videoscan');
+      }
+    }
+
+    start(onChange) {
+      this._onChange = onChange;
+      this.observeRoot(this.ctx.doc);
+      this.ctx.win.addEventListener('pointerdown', this._onPointerDown, true);
+      this.ctx.win.addEventListener('click', this._onClick, true);
+      this.ctx.win.addEventListener('focus', this._onResume);
+      this.ctx.doc.addEventListener?.('visibilitychange', this._onResume);
+      this._timer = setInterval(() => this.scan(), 900);
+      this._offUrl = this.ctx.bus.on('urlchange', () => {
+        this.activeVideo = null;
+        this.lastInteractedVideo = null;
+        this.scheduleScan(990);
+      });
+      this.scheduleScan(0);
+    }
+
+    isActiveVisible() {
+      return isVisibleEnough(this.ctx.win, this.ctx.doc, this.activeVideo) &&
+        isVideoRendered(this.ctx.win, this.ctx.doc, this.activeVideo);
+    }
+
+    stop() {
+      this.ctx.win.removeEventListener('pointerdown', this._onPointerDown, true);
+      this.ctx.win.removeEventListener('click', this._onClick, true);
+      this.ctx.win.removeEventListener('focus', this._onResume);
+      this.ctx.doc.removeEventListener?.('visibilitychange', this._onResume);
+      for (const [root, observer] of this._observers) {
+        observer.disconnect();
+        for (const type of MEDIA_READY_EVENTS) root.removeEventListener?.(type, this._onReady, true);
+      }
+      this._observers.clear();
+      this._offUrl?.();
+      clearInterval(this._timer);
+      clearTimeout(this._scheduled);
+      this._scheduled = 0;
+    }
+  }
+
+  return { VideoRegistry };
+})();
+
+// === core/config.js ===
+const mod_core_config = (() => {
+  const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
+  const SPECS = Object.freeze({
+    seekSeconds: { key: 'seekSeconds', def: 5, min: 0.1, max: 3600, step: 0.1, dec: 2, pos: true, posFb: true },
+    seekLargeSeconds: { key: 'seekLargeSeconds', def: 20, min: 0.1, max: 3600, step: 0.1, dec: 2, pos: true, posFb: true },
+    volumeStep: { key: 'volumeStep', def: 10, min: 1, max: 100, step: 1, dec: 0, pos: true, posFb: true },
+    volumeLimit: { key: 'volumeLimit', def: 100, min: 100, max: 300, step: 10, dec: 0, pos: true, posFb: false },
+    defaultRate: { key: 'defaultRate', def: 1, min: 0.1, max: 16, step: 0.1, dec: 2, pos: true, posFb: true },
+    longPressRate: { key: 'longPressRate', def: 3, min: 0.5, max: 16, step: 0.1, dec: 2, pos: true, posFb: true },
+    digitPercent: { key: 'digitSeekPercents', def: 0, min: 0, max: 100, step: 1, dec: 2, pos: false, posFb: false }
+  });
+  const DEFAULT_DIGIT_PERCENTS = Object.freeze(Array.from({ length: 10 }, (_, i) => i * 10));
+
+  const toNumber = value => {
+    try {
+      if (typeof value === 'number') return value;
+      if (typeof value === 'string' && value.trim()) return Number(value);
+    } catch {}
+    return NaN;
+  };
+
+  const roundSpec = (n, spec) => {
+    const c = clamp(n, spec.min, spec.max);
+    return spec.dec ? +c.toFixed(spec.dec) : Math.round(c);
+  };
+  const normalizeSetting = (name, value, fallback) => {
+    const spec = SPECS[name];
+    const fb = toNumber(fallback === undefined ? spec.def : fallback);
+    const safeFb = Number.isFinite(fb) && (!spec.posFb || fb > 0) ? roundSpec(fb, spec) : spec.def;
+    const num = toNumber(value);
+    return Number.isFinite(num) && (!spec.pos || num > 0) ? roundSpec(num, spec) : safeFb;
+  };
+  const readRaw = (storage, key, fallback = null) => {
+    try {
+      return storage?.getValue?.(key, fallback);
+    } catch {
+      return fallback;
+    }
+  };
+  const writeRaw = (storage, key, value) => {
+    if (typeof storage?.setValue !== 'function') return false;
+    try {
+      return storage.setValue(key, value) !== false;
+    } catch {
+      return false;
+    }
+  };
+  const getSetting = (storage, name) => {
+    const spec = SPECS[name];
+    return normalizeSetting(name, readRaw(storage, spec.key, spec.def), spec.def);
+  };
+  const setSetting = (storage, name, value) => {
+    const spec = SPECS[name];
+    return writeRaw(storage, spec.key, normalizeSetting(name, value, spec.def));
+  };
+  const isSettingCustomized = (storage, name) => {
+    const spec = SPECS[name];
+    const raw = readRaw(storage, spec.key, null);
+    return raw !== null && raw !== undefined && raw !== '' && normalizeSetting(name, raw, spec.def) !== spec.def;
+  };
+  const normalizeDigitIndex = digit => {
+    if (typeof digit === 'number' && Number.isInteger(digit) && digit >= 0 && digit <= 9) return digit;
+    if (typeof digit === 'string' && /^\d$/.test(digit)) return Number(digit);
+    return null;
+  };
+
+  const parseCollection = value => {
+    if (typeof value !== 'string') return value;
+    const text = value.trim();
+    if (!text) return null;
+    if (!/^[\[{]/.test(text)) return value;
+    try {
+      return JSON.parse(text);
+    } catch {
+      return value;
+    }
+  };
+  const normalizeDigitPercents = (value, fallback = DEFAULT_DIGIT_PERCENTS) => {
+    const src = parseCollection(value);
+    const fbSrc = parseCollection(fallback);
+    const pick = (col, i) => (col && typeof col === 'object' ? col[i] : undefined);
+    return Array.from({ length: 10 }, (_, i) => {
+      const fbVal = normalizeSetting('digitPercent', pick(fbSrc, i), DEFAULT_DIGIT_PERCENTS[i]);
+      return normalizeSetting('digitPercent', pick(src, i), fbVal);
+    });
+  };
+  const getDigitPercents = storage =>
+    normalizeDigitPercents(readRaw(storage, SPECS.digitPercent.key, null), DEFAULT_DIGIT_PERCENTS);
+  const getDigitPercent = (storage, digit) => {
+    const idx = normalizeDigitIndex(digit);
+    return idx === null ? null : getDigitPercents(storage)[idx];
+  };
+  const setDigitPercents = (storage, values) =>
+    writeRaw(storage, SPECS.digitPercent.key, normalizeDigitPercents(values, DEFAULT_DIGIT_PERCENTS));
+  const setDigitPercent = (storage, digit, value) => {
+    const idx = normalizeDigitIndex(digit);
+    if (idx === null) return false;
+    const list = getDigitPercents(storage);
+    list[idx] = normalizeSetting('digitPercent', value, list[idx]);
+    return setDigitPercents(storage, list);
+  };
+  const isDigitPercentCustomized = (storage, digit) => {
+    const list = getDigitPercents(storage);
+    const idx = normalizeDigitIndex(digit);
+    if (idx !== null) return list[idx] !== DEFAULT_DIGIT_PERCENTS[idx];
+    return list.some((v, i) => v !== DEFAULT_DIGIT_PERCENTS[i]);
+  };
+
+  return { clamp, SPECS, DEFAULT_DIGIT_PERCENTS, normalizeSetting, getSetting, setSetting, getDigitPercents, getDigitPercent, setDigitPercents };
+})();
+
+// === input/actions.js ===
+const mod_input_actions = (() => {
+  const { getDigitPercent, getSetting, normalizeSetting } = mod_core_config;
+  const { SHIFT_MASK, formatKey, isMouseDblKey, keyId, mouseDblKeyId, mouseKeyId, normalizeKey } = mod_core_keys;
+
+  const CONFIG_VERSION = 2;
+  const STORAGE_KEY = 'hotkeyConfig';
+  const PREPARE_PRESS_TYPE = 'prepare';
+
+  const getSeekSecs = (session, large = false) => {
+    const name = large ? 'seekLargeSeconds' : 'seekSeconds';
+    try {
+      const v = session?.getSeekSeconds?.(large);
+      if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) > 0) {
+        return normalizeSetting(name, v);
+      }
+    } catch {}
+    return getSetting(session?.ctx?.GM || session?.GM, name);
+  };
+
+  const getVolStep = session => {
+    try {
+      const v = session?.getVolumeStep?.();
+      if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) > 0) {
+        return normalizeSetting('volumeStep', v);
+      }
+    } catch {}
+    return getSetting(session?.ctx?.GM || session?.GM, 'volumeStep');
+  };
+
+  const getDigitPct = (session, digit) => {
+    const fb = digit * 10;
+    try {
+      const v = session?.getDigitSeekPercent?.(digit);
+      if (v !== undefined && v !== null && v !== '') return normalizeSetting('digitPercent', v, fb);
+    } catch {}
+    try {
+      return getDigitPercent(session?.ctx?.GM || session?.GM, digit) ?? fb;
+    } catch {
+      return fb;
+    }
+  };
+
+  const makeDigitHandler = digit => session => {
+    if (typeof session?.seekToPercent !== 'function') return false;
+    try {
+      const ok = typeof session.canSeekToPercent === 'function'
+        ? session.canSeekToPercent()
+        : !(session.isForcedLive?.() ?? session.ctx?.config?.isLive) &&
+          Number.isFinite(Number(session.video?.duration)) && Number(session.video?.duration) > 0;
+      if (!ok) return false;
+      return session.seekToPercent(getDigitPct(session, digit)) !== false;
+    } catch {
+      return false;
+    }
+  };
+  const ACTION_DEFINITIONS = [
+    { id: 'resetRate', defaultKey: 90, handler: s => s.resetOrRestoreRate() },
+    { id: 'decreaseRate', defaultKey: 88, handler: s => s.adjustRate(-0.1) },
+    { id: 'increaseRate', defaultKey: 67, handler: s => s.adjustRate(0.1) },
+    { id: 'volumeDown', defaultKey: 40, repeatable: true, handler: s => s.adjustVolume(-getVolStep(s) / 100) },
+    { id: 'volumeUp', defaultKey: 38, repeatable: true, handler: s => s.adjustVolume(getVolStep(s) / 100) },
+    { id: 'mute', defaultKey: 77, handler: s => s.toggleMute() },
+    { id: 'seekBack', defaultKey: 37, repeatable: true, handler: s => s.seek(-getSeekSecs(s)) },
+    { id: 'seekBackLarge', defaultKey: 37 + SHIFT_MASK, repeatable: true, handler: s => s.seek(-getSeekSecs(s, true)) },
+    {
+      id: 'seekForward',
+      defaultKey: 39,
+      repeatable: true,
+      pressType: 'tap',
+      handler: s => (typeof s.seekForward === 'function' ? s.seekForward() : s.seek(getSeekSecs(s)))
+    },
+    {
+      id: 'holdSpeed',
+      defaultKeys: [39, mouseKeyId(0)],
+      pressType: 'hold',
+      prepare: (s, ev) => s.beginHoldSpeed?.(ev),
+      handler: (s, ev) => s.armHoldSpeed?.(ev)
+    },
+    { id: 'seekForwardLarge', defaultKey: 39 + SHIFT_MASK, repeatable: true, handler: s => s.seek(getSeekSecs(s, true)) },
+    { id: 'previousFrame', defaultKey: 68, handler: s => s.previousFrame() },
+    { id: 'nextFrame', defaultKey: 70, handler: s => s.nextFrame() },
+    { id: 'rotateLeft', defaultKey: 81, handler: s => s.rotateVideo(-90) },
+    { id: 'rotateRight', defaultKey: 69, handler: s => s.rotateVideo(90) },
+    { id: 'rotateReset', defaultKey: 87, handler: s => s.rotateVideo(0, { reset: true }) },
+    { id: 'playPause', defaultKey: 32, handler: s => s.playPause() },
+    {
+      id: 'fullscreen',
+      defaultKeys: [13, mouseDblKeyId(0)],
+      handler: (s, ev) => {
+        if (typeof s?.fullscreenAction === 'function') return s.fullscreenAction(ev);
+        if (typeof s?.toggleFullscreen === 'function') return s.toggleFullscreen();
+        return false;
+      }
+    },
+    {
+      id: 'webFullscreen',
+      defaultKeys: [13 + SHIFT_MASK, mouseKeyId(1)],
+      allowOnControls: true,
+      handler: (s, ev) => {
+        if (typeof s?.webFullscreenAction === 'function') return s.webFullscreenAction(ev);
+        if (typeof s?.toggleWebFullscreen === 'function') return s.toggleWebFullscreen();
+        return false;
+      }
+    },
+    { id: 'exitFullscreen', defaultKey: 27, handler: s => s.exitFullscreenOrWebFullscreen() },
+    { id: 'pip', defaultKey: 73, handler: s => s.togglePip() },
+    { id: 'screenshot', defaultKey: 80, handler: s => s.screenshot() },
+    { id: 'cache', defaultKey: 77 + SHIFT_MASK, handler: s => s.toggleCache() },
+    { id: 'next', defaultKey: 78, handler: s => s.playNext() },
+    ...Array.from({ length: 10 }, (_, d) => ({
+      id: `seekPercent${d}`,
+      defaultKey: 48 + d,
+      defaultKeys: [48 + d, 96 + d],
+      digitIndex: d,
+      handler: makeDigitHandler(d)
+    }))
+  ];
+
+  const toPress = v => (v === 'hold' ? 'hold' : 'tap');
+  const slotOf = (key, press) => `${key}|${toPress(press)}`;
+  const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+  class ActionRegistry {
+    constructor(ctx = {}) {
+      this.ctx = ctx;
+      this.actions = new Map();
+      this.actionKeys = new Map();
+      this.definitions = new Map();
+      this.adapterKeys = new Map();
+      this.manualActions = new Map();
+      this.userBindings = new Map();
+      this.userEnabled = new Map();
+      this.conflicts = [];
+      this.lastError = null;
+      this.registerDefaults();
+    }
+
+    registerDefaults() {
+      this.manualActions.clear();
+      for (const def of ACTION_DEFINITIONS) {
+        this.definitions.set(def.id, { ...def, pressType: toPress(def.pressType) });
+        const defaults = Array.isArray(def.defaultKeys) ? def.defaultKeys : [def.defaultKey];
+        this.adapterKeys.set(def.id, new Set(defaults));
+        this.userEnabled.set(def.id, true);
+      }
+      this.rebuild();
+    }
+
+    normalizeKey(key) { return normalizeKey(key); }
+    keyId(event) { return keyId(event); }
+    mouseKeyId(button) { return mouseKeyId(button); }
+    mouseDblKeyId(button = 0) { return mouseDblKeyId(button); }
+    formatKey(key) { return formatKey(key, this.ctx?.lang || 'zh'); }
+
+    getPressType(id) { return this.definitions.get(id)?.pressType || 'tap'; }
+    isHoldAction(id) { return this.getPressType(id) === 'hold'; }
+    isRepeatable(id) { return !!this.definitions.get(id)?.repeatable; }
+    isDigitAction(id) { return Number.isInteger(this.definitions.get(id)?.digitIndex); }
+
+    getDigitActionIndex(id) {
+      const idx = this.definitions.get(id)?.digitIndex;
+      return Number.isInteger(idx) && idx >= 0 && idx <= 9 ? idx : null;
+    }
+
+    getDigitActionId(digit) {
+      const n = Number(digit);
+      return Number.isInteger(n) && n >= 0 && n <= 9 ? `seekPercent${n}` : null;
+    }
+
+    isDigitFallbackEnabled(digit) {
+      const id = this.getDigitActionId(digit);
+      return !!id && this.isEnabled(id) && !this.hasCustomBinding(id);
+    }
+
+    getDigitFallbackIndexForKey(key) {
+      const n = normalizeKey(key);
+      if (n === null) return null;
+      for (let d = 0; d <= 9; d++) {
+        if (this.isDigitFallbackEnabled(d) && this.adapterKeys.get(`seekPercent${d}`)?.has(n)) return d;
+      }
+      return null;
+    }
+
+    getDigitFallbackKeys(digit) {
+      return this.isDigitFallbackEnabled(digit) ? Array.from(this.adapterKeys.get(`seekPercent${digit}`) || []) : [];
+    }
+
+    getDefinitions() {
+      return Array.from(this.definitions.values(), d => ({
+        id: d.id,
+        defaultKey: d.defaultKey,
+        pressType: d.pressType,
+        ...(Array.isArray(d.defaultKeys) ? { defaultKeys: [...d.defaultKeys] } : {}),
+        ...(Number.isInteger(d.digitIndex) ? { digitIndex: d.digitIndex } : {})
+      }));
+    }
+
+    getDefinition(id) {
+      const d = this.definitions.get(id);
+      return d ? {
+        id: d.id,
+        defaultKey: d.defaultKey,
+        pressType: d.pressType,
+        ...(Array.isArray(d.defaultKeys) ? { defaultKeys: [...d.defaultKeys] } : {}),
+        ...(Number.isInteger(d.digitIndex) ? { digitIndex: d.digitIndex } : {})
+      } : null;
+    }
+
+    hasCustomBinding(id) { return (this.userBindings.get(id)?.length || 0) > 0; }
+    isEnabled(id) { return this.definitions.has(id) && this.userEnabled.get(id) !== false; }
+
+    getConfiguredKeys(id) {
+      if (!this.definitions.has(id)) return [];
+      if (this.userBindings.has(id)) return this.userBindings.get(id).slice();
+      return Array.from(this.adapterKeys.get(id) || []);
+    }
+
+    getActiveKeys(id) {
+      const out = [];
+      for (const [slot, actionId] of this.actionKeys) {
+        if (actionId === id) out.push(Number(slot.split('|')[0]));
+      }
+      return out;
+    }
+
+    getKeys(id) { return this.isEnabled(id) ? this.getConfiguredKeys(id) : []; }
+
+    getActionIdForKey(key, pressType = null) {
+      const n = normalizeKey(key);
+      if (n === null) return null;
+      if (pressType) return this.actionKeys.get(slotOf(n, pressType)) || null;
+      return this.actionKeys.get(slotOf(n, 'tap')) || this.actionKeys.get(slotOf(n, 'hold')) || null;
+    }
+
+    has(key, pressType = null) {
+      const n = normalizeKey(key);
+      if (n === null) return false;
+      if (pressType) return this.actionKeys.has(slotOf(n, pressType));
+      return this.actionKeys.has(slotOf(n, 'tap')) || this.actionKeys.has(slotOf(n, 'hold'));
+    }
+
+    get(key) {
+      const n = normalizeKey(key);
+      if (n === null) return undefined;
+      return this.actions.get(slotOf(n, 'tap')) || this.actions.get(slotOf(n, 'hold'));
+    }
+
+    rebuild() {
+      this.actions.clear();
+      this.actionKeys.clear();
+      this.conflicts = [];
+      const list = [];
+      let order = 0;
+
+      for (const [id, def] of this.definitions) {
+        if (!this.isEnabled(id)) { order++; continue; }
+        const custom = this.hasCustomBinding(id);
+        if (this.isDigitAction(id) && !custom) { order++; continue; }
+        const keys = custom ? this.userBindings.get(id) : this.adapterKeys.get(id);
+        for (const k of keys || []) {
+          const n = normalizeKey(k);
+          if (n !== null) list.push({ id, key: n, pressType: def.pressType, handler: def.handler, prio: custom ? 2 : 1, order });
+        }
+        order++;
+      }
+      for (const [raw, handler] of this.manualActions) {
+        const n = normalizeKey(raw);
+        if (n !== null && typeof handler === 'function') list.push({ id: null, key: n, pressType: 'tap', handler, prio: 3, order: -1 });
+      }
+
+      list.sort((a, b) => b.prio - a.prio || a.order - b.order);
+      for (const c of list) {
+        const slot = slotOf(c.key, c.pressType);
+        if (this.actionKeys.has(slot)) {
+          this.conflicts.push({ key: c.key, id: c.id, pressType: c.pressType, winner: this.actionKeys.get(slot) });
+          continue;
+        }
+        this.actions.set(slot, c.handler);
+        this.actionKeys.set(slot, c.id);
+      }
+      return this.conflicts;
+    }
+
+    getConflicts() { return this.conflicts.map(c => ({ ...c })); }
+    getLastError() { return this.lastError ? { ...this.lastError } : null; }
+
+    set(key, handler) {
+      const n = normalizeKey(key);
+      if (n === null || typeof handler !== 'function') return false;
+      this.manualActions.set(n, handler);
+      this.rebuild();
+      return true;
+    }
+
+    delete(key, rebuild = true, includeUser = true) {
+      const n = normalizeKey(key);
+      if (n === null) return false;
+      let changed = this.manualActions.delete(n);
+      if (includeUser) {
+        for (const [id, list] of this.userBindings) {
+          const next = list.filter(k => k !== n);
+          if (next.length === list.length) continue;
+          if (next.length) this.userBindings.set(id, next);
+          else this.userBindings.delete(id);
+          changed = true;
+        }
+      }
+      for (const set of this.adapterKeys.values()) changed = set.delete(n) || changed;
+      if (rebuild) this.rebuild();
+      return changed;
+    }
+
+    remap(from, to, keepOriginal = false, rebuild = true, includeUser = true) {
+      const f = normalizeKey(from);
+      const t = normalizeKey(to);
+      if (f === null || t === null) return false;
+      if (includeUser && !keepOriginal) {
+        let changed = false;
+        for (const [id, list] of this.userBindings) {
+          if (!list.includes(f)) continue;
+          this.userBindings.set(id, Array.from(new Set(list.map(k => (k === f ? t : k)))));
+          changed = true;
+        }
+        if (changed) { if (rebuild) this.rebuild(); return true; }
+      }
+      if (this.manualActions.has(f)) {
+        const fn = this.manualActions.get(f);
+        if (!keepOriginal) {
+          this.manualActions.delete(f);
+          for (const set of this.adapterKeys.values()) set.delete(f);
+        }
+        this.manualActions.set(t, fn);
+        if (rebuild) this.rebuild();
+        return true;
+      }
+      for (const [id, set] of this.adapterKeys) {
+        if (!set.has(f)) continue;
+        if (!keepOriginal) set.delete(f);
+        set.add(t);
+        if (rebuild) this.rebuild();
+        return true;
+      }
+      return false;
+    }
+
+    applyHotkeys(patch = {}) {
+      if (!patch || typeof patch !== 'object') return;
+      for (const k of Array.isArray(patch.delete) ? patch.delete : []) this.delete(k, false, false);
+      for (const r of Array.isArray(patch.remap) ? patch.remap : []) {
+        if (r && typeof r === 'object') this.remap(r.from, r.to, r.keepOriginal, false, false);
+      }
+      this.rebuild();
+    }
+
+    handle(event, session) {
+      const key = keyId(event);
+      if (event?.pressType === PREPARE_PRESS_TYPE) {
+        const prepare = this.definitions.get(this.actionKeys.get(slotOf(key, 'hold')) || '')?.prepare;
+        return typeof prepare === 'function' && prepare(session, event) !== false;
+      }
+      const press = event?.pressType;
+      const fn = press
+        ? this.actions.get(slotOf(key, press))
+        : (this.actions.get(slotOf(key, 'tap')) || this.actions.get(slotOf(key, 'hold')));
+      return !!fn && fn(session, event) !== false;
+    }
+
+    commit(id, restore) {
+      const conflicts = this.rebuild();
+      const hit = this.isEnabled(id) && conflicts.find(c => c.id === id || c.winner === id);
+      if (!hit) return true;
+      restore();
+      this.rebuild();
+      this.lastError = { type: 'conflict', actionId: id, key: hit.key, pressType: hit.pressType, with: hit.winner ?? hit.id ?? null };
+      return false;
+    }
+
+    setEnabled(id, enabled) {
+      if (!this.definitions.has(id)) return false;
+      this.lastError = null;
+      const prev = this.isEnabled(id);
+      this.userEnabled.set(id, Boolean(enabled));
+      return this.commit(id, () => this.userEnabled.set(id, prev));
+    }
+
+    isKeyAllowedForAction(id, key) {
+      return !(this.isHoldAction(id) && isMouseDblKey(key));
+    }
+
+    normalizeBindingList(input, id = null) {
+      const keys = [];
+      for (const item of Array.isArray(input) ? input : [input]) {
+        if (item === null || item === undefined || item === '') continue;
+        const n = normalizeKey(item);
+        if (n === null || (id && !this.isKeyAllowedForAction(id, n))) return null;
+        if (!keys.includes(n)) keys.push(n);
+      }
+      return keys;
+    }
+
+    setBinding(id, key) { return this.setBindings(id, key); }
+
+    setBindings(id, input) {
+      if (!this.definitions.has(id)) return false;
+      this.lastError = null;
+      const empty = input === null || input === undefined || (Array.isArray(input) && !input.length);
+      const next = empty ? [] : this.normalizeBindingList(input, id);
+      if (next === null) {
+        this.lastError = { type: 'invalid', actionId: id, key: input };
+        return false;
+      }
+      const hadPrev = this.hasCustomBinding(id);
+      const prev = this.userBindings.get(id);
+      if (next.length) this.userBindings.set(id, next);
+      else this.userBindings.delete(id);
+      return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
+    }
+
+    addBinding(id, key) {
+      if (!this.definitions.has(id)) return false;
+      this.lastError = null;
+      const n = normalizeKey(key);
+      if (n === null || !this.isKeyAllowedForAction(id, n)) {
+        this.lastError = { type: 'invalid', actionId: id, key };
+        return false;
+      }
+      const hadPrev = this.hasCustomBinding(id);
+      const prev = this.userBindings.get(id);
+      const base = hadPrev ? prev.slice() : this.getConfiguredKeys(id);
+      if (!base.includes(n)) base.push(n);
+      this.userBindings.set(id, base);
+      return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
+    }
+
+    removeBinding(id, key) {
+      if (!this.definitions.has(id)) return false;
+      this.lastError = null;
+      const n = normalizeKey(key);
+      if (n === null) {
+        this.lastError = { type: 'invalid', actionId: id, key };
+        return false;
+      }
+      const hadPrev = this.hasCustomBinding(id);
+      const prev = this.userBindings.get(id);
+      const base = (hadPrev ? prev : this.getConfiguredKeys(id)).filter(k => k !== n);
+      if (hadPrev && base.length === prev.length) return false;
+      if (base.length) this.userBindings.set(id, base);
+      else this.userBindings.delete(id);
+      return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
+    }
+
+    resetAction(id) {
+      if (!this.definitions.has(id)) return false;
+      this.lastError = null;
+      const hadPrev = this.hasCustomBinding(id);
+      const prevBind = this.userBindings.get(id);
+      const prevEn = this.isEnabled(id);
+      this.userBindings.delete(id);
+      this.userEnabled.set(id, true);
+      return this.commit(id, () => {
+        if (hadPrev) this.userBindings.set(id, prevBind);
+        this.userEnabled.set(id, prevEn);
+      });
+    }
+
+    resetAll() {
+      this.manualActions.clear();
+      this.userBindings.clear();
+      for (const id of this.definitions.keys()) this.userEnabled.set(id, true);
+      this.lastError = null;
+      this.rebuild();
+      return true;
+    }
+
+    loadUserConfig(raw) {
+      this.manualActions.clear();
+      this.userBindings.clear();
+      for (const id of this.definitions.keys()) this.userEnabled.set(id, true);
+      this.lastError = null;
+      if (typeof raw === 'string') {
+        try { raw = JSON.parse(raw); } catch { raw = null; }
+      }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        this.rebuild();
+        return false;
+      }
+      const enabled = raw.enabled && typeof raw.enabled === 'object' ? raw.enabled : {};
+      const bindings = raw.bindings && typeof raw.bindings === 'object' ? raw.bindings : {};
+      for (const id of this.definitions.keys()) {
+        if (hasOwn(enabled, id) && enabled[id] === false) this.userEnabled.set(id, false);
+        if (!hasOwn(bindings, id)) continue;
+        const list = Array.isArray(bindings[id]) ? bindings[id] : [bindings[id]];
+        const keys = [];
+        for (const item of list) {
+          const n = normalizeKey(item);
+          if (n !== null && this.isKeyAllowedForAction(id, n) && !keys.includes(n)) keys.push(n);
+        }
+        if (keys.length) this.userBindings.set(id, keys);
+      }
+      this.rebuild();
+      return true;
+    }
+
+    getUserConfig() {
+      const enabled = {};
+      const bindings = {};
+      for (const id of this.definitions.keys()) {
+        if (!this.isEnabled(id)) enabled[id] = false;
+        const keys = this.userBindings.get(id);
+        if (keys?.length) bindings[id] = keys.length === 1 ? keys[0] : keys.slice();
+      }
+      return { version: CONFIG_VERSION, enabled, bindings };
+    }
+
+    loadFromStorage(storage, key = STORAGE_KEY) {
+      let raw = null;
+      try { raw = storage?.getValue?.(key, null); } catch {}
+      return this.loadUserConfig(raw);
+    }
+
+    saveToStorage(storage, key = STORAGE_KEY) {
+      try {
+        return typeof storage?.setValue === 'function' && storage.setValue(key, this.getUserConfig()) !== false;
+      } catch { return false; }
+    }
+  }
+
+  return { PREPARE_PRESS_TYPE, ActionRegistry };
+})();
+
+// === input/frame-bridge.js ===
+const mod_input_frame_bridge = (() => {
+  const { MIN_VISIBLE_AREA, doClick, getDeepActiveElement, goNextByNumberedUrl, viewArea } = mod_core_dom;
+  const { ALT_MASK, CTRL_MASK, META_MASK, SHIFT_MASK, getKeyCode } = mod_core_keys;
+  const { FullPage } = mod_player_fullscreen;
+
+  const FORWARDED = new Set([
+    'playPause', 'volumeUp', 'volumeDown', 'mute', 'seekBack', 'seekBackLarge',
+    'seekForward', 'seekForwardLarge', 'holdSpeed', 'previousFrame', 'nextFrame',
+    'rotateLeft', 'rotateRight', 'rotateReset', 'resetRate', 'increaseRate', 'decreaseRate'
+  ]);
+  const isForwarded = id => FORWARDED.has(id) || /^seekPercent[0-9]$/.test(id);
+  class FrameBridge {
+    constructor(ctx) {
+      this.ctx = ctx;
+      this.iframeFullPage = null;
+      this.videoFrameSources = new Set();
+      this.videoFrameStates = new Map();
+      this._forwardedKeys = new Map();
+      this._announced = false;
+      this._lastState = '';
+      this._offChange = null;
+      this._offScan = null;
+      this._onState = () => this.announceVideoFrame();
+      this.onMessage = this.onMessage.bind(this);
+    }
+
+    announceVideoFrame() {
+      if (this.ctx.isTop) return;
+      const session = this.ctx.currentSession;
+      if (!session?.video && !this._announced) return;
+      const available = !!this.ctx.hotkeys?.getUsableSession() &&
+        (session.isVisible?.() !== false || !!session.fullPage?._isFull || this.ctx.doc.pictureInPictureElement === session.video);
+      const state = {
+        available,
+        playing: available && !session.video.paused && !session.video.ended,
+        bindings: available ? this.getForwardableBindings(session) : []
+      };
+      const serialized = JSON.stringify(state);
+      if (serialized === this._lastState) return;
+      this.ctx.win.top.postMessage({ id: 'h5ve:init-video-frame', state }, '*');
+      this._lastState = serialized;
+      this._announced = true;
+    }
+
+    createHotkeyEvent(payload) {
+      const actions = this.ctx.hotkeys?.actions;
+      if (!actions || !payload || !['keydown', 'keypress', 'keyup'].includes(payload.type)) return null;
+      const key = actions.normalizeKey(payload.key);
+      if (!Number.isInteger(payload.key) || key === null) return null;
+      const code = key % SHIFT_MASK;
+      return {
+        type: payload.type,
+        keyCode: code,
+        which: code,
+        code: typeof payload.code === 'string' && payload.code.length <= 64 ? payload.code : '',
+        shiftKey: !!(key & SHIFT_MASK),
+        ctrlKey: !!(key & CTRL_MASK),
+        altKey: !!(key & ALT_MASK),
+        metaKey: !!(key & META_MASK),
+        repeat: payload.repeat === true,
+        h5veForwarded: true,
+        target: getDeepActiveElement(this.ctx.doc) || this.ctx.doc.body,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() {},
+        stopImmediatePropagation() {}
+      };
+    }
+
+    getForwardableBindings(session) {
+      const hotkeys = this.ctx.hotkeys;
+      if (!hotkeys || !session?.video || this.ctx.hotkeyCaptureActive) return [];
+      const actions = hotkeys.actions;
+      const out = [];
+      for (const def of actions.getDefinitions()) {
+        const id = def.id;
+        if (!isForwarded(id) || !actions.isEnabled(id)) continue;
+        const digit = actions.getDigitActionIndex(id);
+        if (digit !== null && !hotkeys.canSeekToPercent(session)) continue;
+        if ((id.startsWith('seek') || id === 'previousFrame' || id === 'nextFrame') && session.canSeek?.() === false) continue;
+        if (id.endsWith('Rate') && session.isForcedLive?.()) continue;
+        const keys = new Set([...actions.getActiveKeys(id), ...(digit === null ? [] : actions.getDigitFallbackKeys(digit))]);
+        for (const key of keys) {
+          const owner = actions.getActionIdForKey(key);
+          if (owner && owner !== id) continue;
+          const ev = this.createHotkeyEvent({ type: 'keydown', key });
+          if (ev && !hotkeys.shouldSkip(ev)) out.push({ key, action: id });
+        }
+      }
+      return out;
+    }
+
+    findFrameBySource(source) {
+      const frames = Array.from(this.ctx.doc.getElementsByTagName('iframe'));
+      const direct = frames.find(f => { try { return f.contentWindow === source; } catch { return false; } });
+      if (direct) return direct;
+      return frames.find(f => {
+        try {
+          const target = f.contentWindow;
+          for (let cur = source, d = 0; cur && d < 20; d++, cur = cur.parent) {
+            if (cur === target) return true;
+            if (cur === cur.parent) break;
+          }
+        } catch {}
+        return false;
+      }) || null;
+    }
+
+    findHotkeyTarget(key, action) {
+      if (!isForwarded(action)) return null;
+      let best = null;
+      let bestScore = -1;
+      for (const [source, state] of this.videoFrameStates) {
+        if (!state.available || !state.bindings.some(b => b.key === key && b.action === action)) continue;
+        const frame = this.findFrameBySource(source);
+        if (!frame || frame.isConnected === false) continue;
+        const cs = this.ctx.win.getComputedStyle?.(frame);
+        if (cs && (cs.visibility === 'hidden' || cs.visibility === 'collapse' || cs.opacity === '0')) continue;
+        const area = viewArea(this.ctx.win, this.ctx.doc, frame);
+        if (area < MIN_VISIBLE_AREA) continue;
+        const score = area + (state.playing ? 1e12 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          best = { source, origin: state.origin };
+        }
+      }
+      return best;
+    }
+
+    forwardHotkey(ev, type, action = null) {
+      if (!this.ctx.isTop || !['keydown', 'keypress', 'keyup'].includes(type)) return false;
+      const token = ev.code || String(getKeyCode(ev));
+      const key = this.ctx.hotkeys.actions.keyId(ev);
+      const target = this._forwardedKeys.get(token) || (type === 'keydown' && action ? this.findHotkeyTarget(key, action) : null);
+      if (!target) return false;
+      try {
+        target.source.postMessage({ id: 'h5ve:hotkey', event: { type, key, code: ev.code || '', repeat: ev.repeat === true } }, target.origin);
+        if (type === 'keydown') this._forwardedKeys.set(token, target);
+        if (type === 'keyup') this._forwardedKeys.delete(token);
+        return true;
+      } catch {
+        this._forwardedKeys.delete(token);
+        return false;
+      }
+    }
+
+    resetForwardedHotkeys() {
+      const targets = new Map(Array.from(this._forwardedKeys.values(), t => [t.source, t.origin]));
+      this._forwardedKeys.clear();
+      for (const [src, origin] of targets) {
+        try { src.postMessage({ id: 'h5ve:reset-hotkeys' }, origin); } catch {}
+      }
+    }
+
+    ensureFrameFullPage(source) {
+      const frame = this.findFrameBySource(source);
+      if (!frame) return null;
+      if (!this.iframeFullPage || this.iframeFullPage.container !== frame) {
+        this.iframeFullPage = new FullPage(this.ctx, frame, () => frame);
+      }
+      return this.iframeFullPage;
+    }
+
+    onMessage(ev) {
+      const id = ev.data?.id;
+      if (!ev.source || typeof id !== 'string' || !id.startsWith('h5ve:')) return;
+
+      if (id === 'h5ve:hotkey' || id === 'h5ve:reset-hotkeys') {
+        if (this.ctx.isTop || ev.source !== this.ctx.win.top) return;
+        if (id === 'h5ve:reset-hotkeys') { this.ctx.hotkeys?.resetTransientState(); return; }
+        const syn = this.createHotkeyEvent(ev.data.event);
+        if (!syn) return;
+        if (syn.type === 'keydown' && !this.getForwardableBindings(this.ctx.currentSession).some(b => b.key === this.ctx.hotkeys.actions.keyId(syn))) return;
+        const method = { keydown: 'onKeyDown', keypress: 'onKeyPress', keyup: 'onKeyUp' }[syn.type];
+        this.ctx.hotkeys?.[method](syn);
+        return;
+      }
+
+      if (id === 'h5ve:init-video-frame') {
+        if (!this.findFrameBySource(ev.source)) return;
+        this.videoFrameSources.add(ev.source);
+        const st = ev.data.state;
+        this.videoFrameStates.set(ev.source, {
+          available: st?.available === true,
+          playing: st?.playing === true,
+          origin: ev.origin && ev.origin !== 'null' ? ev.origin : '*',
+          bindings: Array.isArray(st?.bindings) ? st.bindings.slice(0, 64).filter(b => Number.isInteger(b?.key) && isForwarded(b?.action)) : []
+        });
+        return;
+      }
+
+      if (!this.videoFrameSources.has(ev.source)) return;
+      if (id === 'h5ve:toggle-iframe-web-fullscreen') {
+        this.ensureFrameFullPage(ev.source)?.toggle();
+      } else if (id === 'h5ve:is-iframe-web-fullscreen') {
+        if ((this.ctx.doc.body || this.ctx.doc.documentElement).classList.contains('gm-fp-body')) {
+          this.ensureFrameFullPage(ev.source)?.toggle();
+        }
+      } else if (id === 'h5ve:play-next') {
+        if (this.ctx.config.selectors.next) doClick(this.ctx.doc, this.ctx.config.selectors.next);
+        else if (this.ctx.config.isNumURL) goNextByNumberedUrl(this.ctx.loc);
+      } else if (id === 'h5ve:toggle-fullscreen') {
+        this.ctx.currentSession?.toggleFullscreen();
+      }
+    }
+
+    start() {
+      this.ctx.win.addEventListener('message', this.onMessage, false);
+      this._offChange = this.ctx.bus.on('videochange', this._onState);
+      this._offScan = this.ctx.bus.on('videoscan', this._onState);
+      this.ctx.doc.addEventListener?.('focusin', this._onState, true);
+      this.ctx.doc.addEventListener?.('focusout', this._onState, true);
+      if (this.ctx.currentSession?.video) this.announceVideoFrame();
+    }
+
+    stop() {
+      this.ctx.win.removeEventListener('message', this.onMessage, false);
+      this._offChange?.();
+      this._offScan?.();
+      this.ctx.doc.removeEventListener?.('focusin', this._onState, true);
+      this.ctx.doc.removeEventListener?.('focusout', this._onState, true);
+      this._offChange = this._offScan = null;
+      this.resetForwardedHotkeys();
+      this.videoFrameStates.clear();
+      this.videoFrameSources.clear();
+    }
+  }
+
+  return { FrameBridge };
+})();
+
+// === input/mouse.js ===
+const mod_input_mouse = (() => {
+  const { containsDeep, eventPath, getDeepActiveElement, isEditableTarget, isLinkActivationTarget, releasePlayerControlFocus, stopEvent } = mod_core_dom;
+  const { mouseDblKeyId, mouseKeyId } = mod_core_keys;
+  const { GESTURE_SURFACE_SELECTOR, canTakeOverLeftClick, isOverlayInteractiveNode } = mod_core_player_detect;
+
+  const SUPPRESS_WINDOW = 150;
+  const SINGLE_CLICK_DELAY = 220;
+  const DOUBLE_CLICK_WINDOW = 300;
+  const CLICK_DRAG_TOLERANCE = 24;
+  const STRONG_CONTROL_SEL =
+    'input, progress, textarea, select, button, label, summary, option, fieldset, a[href], area[href], [contenteditable]:not([contenteditable="false"]), [aria-haspopup], [aria-valuenow], [aria-valuemin], [aria-expanded]';
+  const SEMANTIC_CONTROL_SEL = `${STRONG_CONTROL_SEL}, [role], [tabindex]`;
+  const JS_HANDLER_RE = /^on(?:mouse|pointer|touch|click)/i;
+  const DATASET_CTRL_RE = /^(?:btn|button|slider|progress|volume|danmaku|toolbar|tooltip|menu|skipAd|adSkip)|(?:Btn|Button|Slider|ControlBtn)$/i;
+  const REACTIVE_STYLE_RE = /visibility|display|opacity|transform|translate|scale|width|height|bottom|top|left|right|-?margin/i;
+  const markMouseEvent = event => {
+    if (!event || event.h5veMouse === true) return event;
+    try { Object.defineProperty(event, 'h5veMouse', { value: true, configurable: true, enumerable: false }); } catch {}
+    return event;
+  };
+
+  const matches = (node, sel) => {
+    try { return !!node?.matches?.(sel); } catch { return false; }
+  };
+
+  const isMedia = node => {
+    const tag = String(node?.tagName || node?.nodeName || '').toLowerCase();
+    return tag === 'video' || tag === 'audio';
+  };
+
+  const rectOf = (node, requireSize = false) => {
+    if (!node) return null;
+    try {
+      const r = node.getBoundingClientRect?.();
+      if (r && Number.isFinite(r.width) && Number.isFinite(r.height)) {
+        if (!requireSize || (r.width > 0 && r.height > 0)) {
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+        }
+      }
+    } catch {}
+    const w = Number(node.offsetWidth);
+    const h = Number(node.offsetHeight);
+    return Number.isFinite(w) && Number.isFinite(h) && (w > 0 || h > 0)
+      ? { left: 0, top: 0, right: w, bottom: h, width: w, height: h }
+      : null;
+  };
+
+  const readNodeMarks = node => {
+    let style = '';
+    let cls = '';
+    let state = '';
+    try { style = node.getAttribute?.('style') || ''; } catch {}
+    try { cls = node.getAttribute?.('class') || ''; } catch {}
+    try {
+      const ds = node.dataset;
+      if (ds && typeof ds === 'object') state = Object.keys(ds).map(k => `${k}=${String(ds[k]).slice(0, 32)}`).join(' ');
+    } catch {}
+    return { style, cls, state };
+  };
+  class MouseHotkeyManager {
+    constructor(hotkeys) {
+      this.hotkeys = hotkeys;
+      this.ctx = hotkeys.ctx;
+      this.gesture = null;
+      this.suppress = null;
+      this.pendingClick = null;
+      this.pending = null;
+      this.mediaRect = null;
+      this._controlBlurSession = null;
+      this._blurTimers = [];
+      this._pointerButtons = 0;
+      this._lastTabAt = 0;
+      this._dispatching = false;
+      this._bound = [];
+      this._docBound = [];
+      this.onDown = this.onDown.bind(this);
+      this.onUp = this.onUp.bind(this);
+      this.onMove = this.onMove.bind(this);
+      this.onCancel = this.onCancel.bind(this);
+      this.onFollowup = this.onFollowup.bind(this);
+      this.onFocusIn = this.onFocusIn.bind(this);
+      this.onKeyTrack = this.onKeyTrack.bind(this);
+      this.onBlur = this.onBlur.bind(this);
+    }
+
+    start() {
+      if (this._bound.length) return;
+      const t = this.ctx.win;
+      const bind = (type, fn, cap = true) => {
+        try { t.addEventListener(type, fn, cap); this._bound.push([type, fn, cap]); } catch {}
+      };
+      bind('pointerdown', this.onDown);
+      bind('mousedown', this.onDown);
+      bind('pointermove', this.onMove);
+      bind('pointerup', this.onUp);
+      bind('mouseup', this.onUp);
+      bind('pointercancel', this.onCancel);
+      bind('dragstart', this.onCancel);
+      bind('keydown', this.onKeyTrack);
+      for (const type of ['click', 'auxclick', 'contextmenu', 'dblclick']) bind(type, this.onFollowup);
+
+      bind('blur', this.onBlur, false);
+      const d = this.ctx.doc;
+      if (d?.addEventListener) {
+        try { d.addEventListener('focusin', this.onFocusIn, true); this._docBound.push(['focusin', this.onFocusIn, true]); } catch {}
+      }
+    }
+
+    stop() {
+      for (const [type, fn, cap] of this._bound.splice(0)) {
+        try { this.ctx.win.removeEventListener(type, fn, cap); } catch {}
+      }
+      for (const [type, fn, cap] of this._docBound.splice(0)) {
+        try { this.ctx.doc?.removeEventListener?.(type, fn, cap); } catch {}
+      }
+      this.reset();
+    }
+
+    cancelPendingClick() {
+      if (!this.pendingClick) return;
+      clearTimeout(this.pendingClick.timer);
+      this.pendingClick.cleanup?.();
+      this.pendingClick = null;
+    }
+
+    clearBlurTimers() {
+      for (const t of this._blurTimers.splice(0)) clearTimeout(t);
+    }
+
+    scheduleControlBlur(session, delays = [0, 60], retriesLeft = 16) {
+      if (!session || this.ctx.hotkeyCaptureActive) return;
+      this.clearBlurTimers();
+      const run = left => {
+        if (this.ctx.hotkeyCaptureActive) return;
+        if ((this._pointerButtons & 1) || session.video?.seeking) {
+          if (left > 0) {
+            const retry = setTimeout(() => run(left - 1), 150);
+            retry?.unref?.();
+            this._blurTimers.push(retry);
+          }
+          return;
+        }
+        releasePlayerControlFocus(this.ctx.doc, session);
+      };
+      for (const delay of delays) {
+        const t = setTimeout(() => run(retriesLeft), delay);
+        t?.unref?.();
+        this._blurTimers.push(t);
+      }
+    }
+
+    onKeyTrack(ev) {
+      if (ev?.key === 'Tab' || ev?.keyCode === 9) {
+        this._lastTabAt = Date.now();
+        this.clearBlurTimers();
+      }
+    }
+
+    onMove(ev) {
+      if (typeof ev?.buttons === 'number') {
+        const prev = this._pointerButtons;
+        this._pointerButtons = ev.buttons;
+
+        if ((prev & 1) && !(ev.buttons & 1)) {
+          const s = this._controlBlurSession || this.getSession(false);
+          if (s) this.scheduleControlBlur(s, [0]);
+        }
+      }
+    }
+
+    onFocusIn(ev) {
+      try {
+        if (this.ctx.hotkeyCaptureActive || this._dispatching) return;
+
+        if (Date.now() - this._lastTabAt < 400) return;
+        const target = ev?.target;
+        if (!target || target.nodeType !== 1 || isEditableTarget(target)) return;
+        const session = this.getSession(false);
+        if (!session?.video) return;
+        const isNativeVideo = target === session.video;
+        const inShell = isNativeVideo || (session.shell && session.shell !== this.ctx.doc?.body &&
+          session.shell !== this.ctx.doc?.documentElement && (target === session.shell || containsDeep(session.shell, target)));
+        if (!inShell) return;
+        this._controlBlurSession = session;
+
+        this.scheduleControlBlur(session, isNativeVideo ? [60, 180] : [0, 80]);
+      } catch {}
+    }
+
+    reset() {
+      this.cancelPendingClick();
+      this.clearBlurTimers();
+      this._controlBlurSession = null;
+      this._pointerButtons = 0;
+      this.gesture = null;
+      this.suppress = null;
+      this.pending = null;
+      this._dispatching = false;
+    }
+
+    onBlur(ev) {
+      if (ev?.target && ev.target !== this.ctx.win) return;
+      this.reset();
+    }
+
+    getSession(resolve = false) {
+      return this.hotkeys?.getUsableSession?.(resolve) || this.hotkeys?.getSession?.() || this.ctx?.currentSession || null;
+    }
+
+    getPath(ev) {
+      return eventPath(ev).filter(n => n && n.nodeType === 1);
+    }
+
+    isWithinClickDistance(x1, y1, x2, y2) {
+      if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) return true;
+      return Math.hypot(x2 - x1, y2 - y1) <= CLICK_DRAG_TOLERANCE;
+    }
+
+    isForeignOverlay(ev, session) {
+      if (!ev || !session?.video) return false;
+      const rawPath = eventPath(ev);
+      const video = session.video;
+      if (rawPath.includes(video)) return false;
+
+      for (const node of rawPath) {
+        if (node?.nodeType === 11 && node.host && !containsDeep(node, video)) return true;
+        if (node?.nodeType === 1 && node !== video && node !== session.shell && node.shadowRoot && !containsDeep(node.shadowRoot, video)) {
+          return true;
+        }
+      }
+
+      const shell = session.shell;
+      const body = this.ctx.doc?.body;
+      const docEl = this.ctx.doc?.documentElement;
+      if (shell && shell !== body && shell !== docEl) {
+        const inShell = rawPath.some(n => n === shell || (n?.nodeType === 1 && containsDeep(shell, n)));
+        if (!inShell) return true;
+      }
+      return false;
+    }
+
+    isInsidePlayer(ev, resolve = false) {
+      const session = this.getSession(resolve);
+      if (!session?.video) return false;
+      if (this.isForeignOverlay(ev, session)) return false;
+      try { if (session.isEventInPlayer?.(ev) || session.isEventOnVideoSurface?.(ev)) return true; } catch {}
+      const path = eventPath(ev);
+      if (path.includes(session.video)) return true;
+      const shell = session.shell;
+      if (!shell || shell === this.ctx.doc?.body || shell === this.ctx.doc?.documentElement) return false;
+      return path.some(n => n?.nodeType === 1 && (n === shell || containsDeep(shell, n)));
+    }
+
+    isLinkTarget(ev) {
+      if (!ev) return false;
+      if (isLinkActivationTarget(ev)) return true;
+      return this.getPath(ev).some(n =>
+        matches(n, 'a[href], area[href], [role="link"]') ||
+        (String(n.tagName || '').toLowerCase() === 'a' && !!(n.hasAttribute?.('href') || n.hasAttribute?.('xlink:href')))
+      );
+    }
+
+    shouldOverrideLink(ev) {
+      if (Number(ev?.button) !== 1) return false;
+      try { return !!this.getSession()?.shouldOverrideMiddleLinkActivation?.(ev); } catch { return false; }
+    }
+
+    hasSemanticMarker(node, checkComputedCursor = false) {
+      if (matches(node, SEMANTIC_CONTROL_SEL)) return true;
+      try {
+        for (const k of Object.keys(node)) if (JS_HANDLER_RE.test(k) && typeof node[k] === 'function') return true;
+      } catch {}
+      if (String(node.style?.cursor || '').toLowerCase() === 'pointer') return true;
+      if (checkComputedCursor) {
+        try {
+          if (String(this.ctx.win?.getComputedStyle?.(node)?.cursor || '').toLowerCase() === 'pointer') return true;
+        } catch {}
+      }
+      const ds = node.dataset;
+      if (ds && typeof ds === 'object') {
+        for (const k of Object.keys(ds)) if (DATASET_CTRL_RE.test(k)) return true;
+      }
+      return false;
+    }
+
+    isPictureLayer(node, surface) {
+      if (!surface || !node) return false;
+      const r = rectOf(node);
+      if (!r) return false;
+      const tol = Math.max(4, Math.min(surface.width, surface.height) * 0.03);
+      if (Math.abs(r.left - surface.left) <= tol && Math.abs(r.top - surface.top) <= tol &&
+          Math.abs(r.width - surface.width) <= tol && Math.abs(r.height - surface.height) <= tol) return true;
+      const encloses = r.left <= surface.left + tol && r.right >= surface.right - tol &&
+        r.top <= surface.top + tol && r.bottom >= surface.bottom - tol;
+      const area = surface.width * surface.height;
+      if (encloses && area > 0 && r.width * r.height <= area * 2.5) return true;
+
+      const within = r.left >= surface.left - tol && r.right <= surface.right + tol &&
+        r.top >= surface.top - tol && r.bottom <= surface.bottom + tol;
+      return within && r.width >= surface.width * 0.75 && r.height >= surface.height * 0.75;
+    }
+
+    isControlBarLayer(node, surface) {
+      if (!surface || !node || this.isPictureLayer(node, surface)) return false;
+      const r = rectOf(node);
+      if (!r || r.width < surface.width * 0.5) return false;
+      return r.top >= surface.top + surface.height * 0.55 || r.bottom <= surface.top + surface.height * 0.45;
+    }
+
+    isBorderLayer(node, surface) {
+      if (!surface) return false;
+      const r = rectOf(node);
+      if (!r || this.isPictureLayer(node, surface)) return false;
+      if (r.width >= surface.width * 0.7 && r.height >= surface.height * 0.7) return false;
+      const tolX = Math.max(2, surface.width * 0.02);
+      const tolY = Math.max(2, surface.height * 0.02);
+      const freeL = r.left - surface.left >= tolX;
+      const freeR = surface.right - r.right >= tolX;
+      const freeT = r.top - surface.top >= tolY;
+      const freeB = surface.bottom - r.bottom >= tolY;
+      return freeL || freeR || freeT || freeB ||
+        ((!freeB || !freeT) && r.width >= surface.width * 0.5) ||
+        ((!freeL || !freeR) && r.height >= surface.height * 0.5);
+    }
+
+    isMeasurable(node) {
+      const r = rectOf(node);
+      return !!r && r.width >= 8 && r.height >= 8;
+    }
+
+    getPlayerRect(path) {
+      const v = this.getSession()?.video;
+      const box = v && rectOf(v, true);
+      if (box && box.width > 8 && box.height > 8) return box;
+      const media = path.find(n => isMedia(n) && this.isMeasurable(n));
+      return (media && rectOf(media, true)) || this.mediaRect || null;
+    }
+
+    isOnNativeControls(ev, media) {
+      if (!media?.controls && !matches(media, 'audio[controls], video[controls]')) return false;
+      if (String(media.tagName || '').toUpperCase() === 'AUDIO') return true;
+      const r = rectOf(media, true);
+      const y = Number(ev?.clientY);
+      if (!r || !Number.isFinite(y)) return true;
+      return y >= r.bottom - Math.min(64, r.height * 0.25);
+    }
+
+    isControlTarget(ev, snapshot, { allowControlBar = false } = {}) {
+      if (this.isLinkTarget(ev) && !this.shouldOverrideLink(ev)) return true;
+      const path = this.getPath(ev);
+      const session = this.getSession();
+      const video = session?.video || null;
+      const shell = session?.shell || null;
+      const body = this.ctx.doc?.body;
+      const docEl = this.ctx.doc?.documentElement;
+      const rect = this.getPlayerRect(path);
+      if (rect) this.mediaRect = rect;
+      if (snapshot?.changed) return true;
+
+      for (const node of path) {
+        if (isMedia(node)) {
+          if (this.isOnNativeControls(ev, node)) return true;
+          break;
+        }
+        if (node === shell || node === body || node === docEl) break;
+        if (matches(node, STRONG_CONTROL_SEL)) return true;
+        if (isOverlayInteractiveNode(node, { win: this.ctx.win, video, shell })) return true;
+      }
+
+      for (const node of path) {
+        if (isMedia(node)) return this.isOnNativeControls(ev, node);
+        if (node === body || node === docEl) break;
+        if (matches(node, GESTURE_SURFACE_SELECTOR)) return false;
+        if (String(node.tagName || '').toUpperCase() === 'CANVAS' && this.isPictureLayer(node, rect) && !this.hasSemanticMarker(node, false)) {
+          return false;
+        }
+        if (this.isPictureLayer(node, rect)) return false;
+        if (this.hasSemanticMarker(node, true)) return true;
+        if (!this.isMeasurable(node)) continue;
+        if (allowControlBar && this.isControlBarLayer(node, rect)) continue;
+        if (this.isBorderLayer(node, rect)) return true;
+      }
+      return false;
+    }
+
+    takeSnapshot(path) {
+      const marks = [];
+      for (const node of path) {
+        if (isMedia(node) || node === this.ctx.doc?.body || node === this.ctx.doc?.documentElement) break;
+        marks.push({ node, ...readNodeMarks(node) });
+      }
+      return { marks, changed: false };
+    }
+
+    resolveSnapshot(snap) {
+      if (!snap || snap.changed) return snap;
+      for (const m of snap.marks) {
+        const cur = readNodeMarks(m.node);
+        const styleChanged = cur.style !== m.style && REACTIVE_STYLE_RE.test(`${cur.style} ${m.style}`);
+        if (styleChanged || cur.cls !== m.cls || cur.state !== m.state) {
+          snap.changed = true;
+          break;
+        }
+      }
+      return snap;
+    }
+
+    hasLeftDblBinding() {
+      const dbl = mouseDblKeyId(0);
+      return dbl !== null && this.hotkeys.actions.has(dbl, 'tap');
+    }
+
+    allowsOnControls(key, button = -1) {
+      const id = this.hotkeys.actions.getActionIdForKey(key, 'tap') || this.hotkeys.actions.getActionIdForKey(key, 'hold');
+      if (id && this.hotkeys.actions.definitions.get(id)?.allowOnControls) return true;
+      if (button === 0) {
+        const dblId = this.hotkeys.actions.getActionIdForKey(mouseDblKeyId(0), 'tap');
+        if (dblId && this.hotkeys.actions.definitions.get(dblId)?.allowOnControls) return true;
+      }
+      return false;
+    }
+
+    shouldTakeOverLeftHold(button, res) {
+      return button === 0 && !!res?.hold && !res?.tap && this.ctx.config.flags?.takeOverLeftHoldOnVideo !== false;
+    }
+
+    startGesture(ev, key) {
+      const button = Number(ev.button);
+      const hasTap = this.hotkeys.actions.has(key, 'tap');
+      const hasHold = this.hotkeys.actions.has(key, 'hold');
+      const hasDbl = button === 0 && this.hasLeftDblBinding();
+      const session = this.getSession(true);
+      const allowLeftTakeOver = this.ctx.config.flags?.takeOverLeftHoldOnVideo !== false;
+
+      if (button === 0 && !hasTap && ((hasHold && allowLeftTakeOver) || hasDbl)) {
+        if (!canTakeOverLeftClick(ev, session, this.ctx.win, this.ctx.doc)) return null;
+      }
+
+      const x = Number(ev.clientX);
+      const y = Number(ev.clientY);
+      const prev = button === 0 ? this.pendingClick : null;
+      const isDoubleClick = !!(hasDbl && prev && Date.now() - prev.time <= DOUBLE_CLICK_WINDOW &&
+        this.isWithinClickDistance(prev.x, prev.y, x, y));
+      if (button === 0) this.cancelPendingClick();
+
+      const media = this.getPath(ev).find(isMedia);
+      const box = media && rectOf(media, true);
+      if (box) this.mediaRect = box;
+
+      if (isDoubleClick) {
+        if (!session) return null;
+        this.gesture = {
+          button, key, token: `mouse:${button}`, tap: false, silent: false, takeOver: true,
+          isDoubleClick: true, syntheticOnly: true, deferredTapKey: null, session,
+          fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y
+        };
+        this.suppress = null;
+        stopEvent(ev);
+        return { handled: true, tap: false, hold: false, session };
+      }
+
+      if (button === 0 && hasDbl && !hasHold) {
+        if (!session) return null;
+        this.gesture = {
+          button, key, token: `mouse:${button}`, tap: false, silent: false, takeOver: true,
+          isDoubleClick: false, syntheticOnly: true, deferredTapKey: hasTap ? key : null, session,
+          fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y
+        };
+        this.suppress = null;
+        stopEvent(ev);
+        return { handled: true, tap: false, hold: false, session };
+      }
+
+      const res = this.hotkeys.pressInput(key, 'mouse', false, markMouseEvent(ev));
+      if (res?.silent) {
+        this.gesture = { button, key, token: res.token, tap: false, silent: true, takeOver: false, isDoubleClick: false, syntheticOnly: false, deferredTapKey: null, fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y };
+        this.suppress = null;
+        stopEvent(ev);
+        return res;
+      }
+      if (!res?.handled) return null;
+      const takeOver = this.shouldTakeOverLeftHold(button, res) || (button === 0 && !hasTap && hasDbl);
+      this.gesture = { button, key, token: res.token, tap: !!res.tap, silent: false, takeOver, isDoubleClick: false, syntheticOnly: false, deferredTapKey: null, session: res.session || null, fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y };
+      this.suppress = null;
+      if (button !== 0 || res.tap || takeOver) stopEvent(ev);
+      return res;
+    }
+
+    blurNonPlayerFocus(session) {
+      try {
+        const active = getDeepActiveElement(this.ctx.doc);
+        if (active && active !== this.ctx.doc.body && active !== this.ctx.doc.documentElement &&
+            active !== session.video && active !== session.shell) active.blur?.();
+      } catch {}
+    }
+
+    handleTakeOverClick(gesture, ev) {
+      const session = gesture.session || this.getSession();
+      if (!session) return;
+      const x = Number(ev?.clientX);
+      const y = Number(ev?.clientY);
+      if (!this.isWithinClickDistance(gesture.x, gesture.y, x, y)) {
+        this.cancelPendingClick();
+        return;
+      }
+      this.blurNonPlayerFocus(session);
+
+      if (gesture.isDoubleClick) {
+        this.cancelPendingClick();
+        const dblKey = mouseDblKeyId(0);
+        if (dblKey !== null && this.hotkeys.actions.has(dblKey, 'tap')) {
+          this._dispatching = true;
+          try {
+            this.hotkeys.actions.handle({ h5veKeyId: dblKey, pressType: 'tap' }, session);
+          } finally {
+            this._dispatching = false;
+          }
+        }
+        return;
+      }
+
+      this.cancelPendingClick();
+      const video = session.video;
+      const wasPaused = !!video?.paused;
+      let externallyToggled = false;
+      const onExternalState = () => {
+        externallyToggled = true;
+        if (this.pendingClick?.timer === timer) this.cancelPendingClick();
+      };
+      const cleanup = () => {
+        video?.removeEventListener?.('play', onExternalState);
+        video?.removeEventListener?.('pause', onExternalState);
+      };
+      if (!gesture.deferredTapKey) {
+        video?.addEventListener?.('play', onExternalState, { once: true });
+        video?.addEventListener?.('pause', onExternalState, { once: true });
+      }
+
+      const timer = setTimeout(() => {
+        if (this.pendingClick?.timer !== timer) return;
+        this.pendingClick = null;
+        cleanup();
+        if (gesture.deferredTapKey) {
+          this._dispatching = true;
+          try {
+            this.hotkeys.actions.handle({ h5veKeyId: gesture.deferredTapKey, pressType: 'tap' }, session);
+          } finally {
+            this._dispatching = false;
+          }
+          return;
+        }
+
+        if (externallyToggled || (video && !!video.paused !== wasPaused)) return;
+        this._dispatching = true;
+        try {
+          session.playPause?.();
+        } finally {
+          this._dispatching = false;
+        }
+      }, SINGLE_CLICK_DELAY);
+      timer?.unref?.();
+      this.pendingClick = { time: Date.now(), x, y, session, timer, cleanup };
+    }
+
+    abortGesture() {
+      const g = this.gesture;
+      this.gesture = null;
+      this.pending = null;
+      this.suppress = null;
+      if (!g) return;
+      this.hotkeys.cancelPendingTap(g.token);
+      this.hotkeys.finishHoldInput(g.token);
+      this.hotkeys._consumedKeys.delete(g.token);
+    }
+
+    onCancel() {
+      this.cancelPendingClick();
+      if (this.gesture) this.abortGesture();
+    }
+
+    onDown(ev) {
+      try {
+        if (this.ctx.hotkeyCaptureActive || this._dispatching || ev?.isTrusted === false) return;
+        const button = Number(ev?.button);
+        if (!ev || !Number.isInteger(button)) return;
+
+        if (typeof ev.buttons === 'number') this._pointerButtons = ev.buttons;
+        else if (button === 0) this._pointerButtons |= 1;
+
+        if (button === 0) {
+          if (isEditableTarget(ev.target) || eventPath(ev).some(isEditableTarget)) {
+            this._controlBlurSession = null;
+            this.clearBlurTimers();
+          } else {
+            const s = this.getSession(false);
+            this._controlBlurSession = s?.video && this.isInsidePlayer(ev, false) ? s : null;
+          }
+        }
+
+        if (ev.defaultPrevented) return;
+
+        if (ev.type === 'mousedown' && this.gesture?.button === button && this.gesture.fromPointer && !this.gesture.sawMouse) {
+          const pending = this.pending;
+          this.pending = null;
+          if (pending && this.resolveSnapshot(pending).changed) {
+            this.abortGesture();
+            return;
+          }
+          this.gesture.sawMouse = true;
+          if (button !== 0 || this.gesture.tap || this.gesture.silent || this.gesture.takeOver) stopEvent(ev);
+          return;
+        }
+
+        if (this.gesture) this.abortGesture();
+        this.suppress = null;
+
+        const key = mouseKeyId(button);
+        const hasKeyBinding = key !== null && this.hotkeys.actions.has(key);
+        const hasDblBinding = button === 0 && this.hasLeftDblBinding();
+        if (key === null || (!hasKeyBinding && !hasDblBinding)) return;
+        if (this.isLinkTarget(ev) && !this.shouldOverrideLink(ev)) return;
+        if (!this.isInsidePlayer(ev, true)) return;
+
+        const allowControlBar = this.allowsOnControls(key, button);
+        if (ev.type === 'pointerdown') {
+          const snap = this.takeSnapshot(this.getPath(ev));
+          if (this.isControlTarget(ev, snap, { allowControlBar })) return;
+          const res = this.startGesture(ev, key);
+          this.pending = res?.handled && !this.gesture?.takeOver ? snap : null;
+          return;
+        }
+
+        this.pending = null;
+        if (!this.isControlTarget(ev, null, { allowControlBar })) this.startGesture(ev, key);
+      } catch (err) {
+        this.ctx.debug('mouse hotkey down failed:', err);
+      }
+    }
+
+    onUp(ev) {
+      try {
+        if (this._dispatching || ev?.isTrusted === false) return;
+        const button = Number(ev?.button);
+        if (typeof ev?.buttons === 'number') this._pointerButtons = ev.buttons;
+        else if (button === 0) this._pointerButtons &= ~1;
+        if (button === 0 && this._controlBlurSession) {
+          this.scheduleControlBlur(this._controlBlurSession);
+        }
+        const g = this.gesture;
+        if (!g || !ev || g.button !== button) {
+          if (ev?.type === 'mouseup' && this.suppress?.consumeUp && this.suppress.button === button && Date.now() <= this.suppress.until) {
+            this.suppress.consumeUp = false;
+            stopEvent(ev);
+          }
+          return;
+        }
+        this.gesture = null;
+        this.pending = null;
+        let res;
+        if (g.syntheticOnly) {
+          res = { handled: true, armed: false, tap: false, hold: false };
+        } else {
+          this._dispatching = true;
+          try { res = this.hotkeys.releaseInput(g.key, 'mouse', markMouseEvent(ev)); } finally { this._dispatching = false; }
+        }
+
+        const shouldSuppress = !!(g.takeOver || res?.tap || res?.armed);
+        this.suppress = shouldSuppress ? {
+          button: g.button,
+          until: Date.now() + SUPPRESS_WINDOW,
+          consumeUp: ev.type === 'pointerup',
+          consumeClick: true,
+          consumeDbl: !!g.takeOver
+        } : null;
+        if (button !== 0 || shouldSuppress) stopEvent(ev);
+        if (g.takeOver) {
+          if (res?.armed) this.cancelPendingClick();
+          else this.handleTakeOverClick(g, ev);
+        }
+      } catch (err) {
+        this.ctx.debug('mouse hotkey up failed:', err);
+      }
+    }
+
+    onFollowup(ev) {
+      try {
+        if (this._dispatching || ev?.isTrusted === false) return;
+        if (ev?.type === 'click' && this._controlBlurSession) {
+          const blurSession = this._controlBlurSession;
+          this._controlBlurSession = null;
+          this.scheduleControlBlur(blurSession);
+        }
+        if (ev?.type === 'contextmenu' && this.gesture?.button === 0) {
+          this.abortGesture();
+          return;
+        }
+        const s = this.suppress;
+        if (!s) return;
+        const now = Date.now();
+        if (now > s.until) { this.suppress = null; return; }
+        if (ev?.button !== undefined && Number(ev.button) !== s.button) return;
+        if (ev?.type === 'dblclick') {
+          if (!s.consumeDbl && !s.consumeClick) return;
+          this.suppress = null;
+          stopEvent(ev);
+          return;
+        }
+        if (!s.consumeClick) return;
+        stopEvent(ev);
+        if (s.consumeDbl && ev?.type === 'click') {
+          s.consumeClick = false;
+          s.consumeUp = false;
+          s.until = Math.min(s.until, now + 80);
+        } else {
+          this.suppress = null;
+        }
+      } catch {}
+    }
+  }
+
+  return { MouseHotkeyManager };
+})();
+
+// === input/hotkeys.js ===
+const mod_input_hotkeys = (() => {
+  const { getDigitPercent, normalizeSetting } = mod_core_config;
+  const { isTypingContext, releasePlayerControlFocus, stopEvent } = mod_core_dom;
+  const { HOLD_DELAY, getDigitKeyIndex, getKeyCode } = mod_core_keys;
+  const { PREPARE_PRESS_TYPE } = mod_input_actions;
+  const { MouseHotkeyManager } = mod_input_mouse;
+
+  const isPlainDigit = ev => !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey;
+  const getEventToken = ev => {
+    if (!ev) return '';
+    if (ev.h5veMouse === true) return `mouse:${ev.button}`;
+    if (typeof ev.code === 'string' && ev.code) return ev.code;
+    return `key:${getKeyCode(ev)}`;
+  };
+  class HotkeyManager {
+    constructor(ctx, actions, getSession) {
+      this.ctx = ctx;
+      this.actions = actions;
+      this.getSession = getSession;
+      this._bound = false;
+      this.target = null;
+      this._consumedKeys = new Map();
+      this._heldKeys = new Map();
+      this._pendingTaps = new Map();
+      this.onKeyDown = this.onKeyDown.bind(this);
+      this.onKeyPress = this.onKeyPress.bind(this);
+      this.onKeyUp = this.onKeyUp.bind(this);
+      this.resetTransientState = this.resetTransientState.bind(this);
+      try {
+        this.mouse = new MouseHotkeyManager(this);
+      } catch {
+        this.mouse = null;
+      }
+    }
+
+    isUsableSession(session) {
+      if (!session?.video || !session.isConnected?.()) return null;
+      const ok = (typeof session.isVisible !== 'function' || session.isVisible()) ||
+        this.ctx.doc.pictureInPictureElement === session.video ||
+        session.isWebFullscreen?.() ||
+        session.fullScreen?.isFull?.();
+      return ok ? session : null;
+    }
+
+    getUsableSession(resolve = false) {
+      let session = this.isUsableSession(this.getSession());
+      if (!session && resolve) {
+        this.ctx.bus?.emit?.('resolveVideoSession');
+        session = this.isUsableSession(this.getSession());
+      }
+      return session;
+    }
+
+    shouldSkip(event) {
+      const code = getKeyCode(event);
+      const key = this.actions.keyId(event);
+      const hasAction = this.actions.has(key);
+      if (!code || event.isComposing || code === 229 || event.defaultPrevented || (event.isTrusted === false && !event.h5veForwarded)) return true;
+      if ((event.ctrlKey || event.metaKey || event.altKey) && !hasAction) return true;
+      if (isTypingContext(this.ctx.doc, event)) return true;
+      if (event.shiftKey && !hasAction && ![13, 37, 39].includes(code)) return true;
+      return false;
+    }
+
+    getDigitSeekPercent(session, digit) {
+      try {
+        const v = session?.getDigitSeekPercent?.(digit);
+        if (v !== undefined && v !== null && v !== '') return normalizeSetting('digitPercent', v, digit * 10);
+      } catch {}
+      return getDigitPercent(this.ctx.GM || session?.ctx?.GM, digit);
+    }
+
+    canSeekToPercent(session) {
+      if (typeof session?.seekToPercent !== 'function') return false;
+      if (typeof session.canSeekToPercent === 'function') {
+        try { return !!session.canSeekToPercent(); } catch { return false; }
+      }
+      const forced = session.isForcedLive?.() ?? !!session.ctx?.config?.isLive;
+      const d = Number(session.video?.duration);
+      return !forced && Number.isFinite(d) && d > 0;
+    }
+
+    tokenList(ev) {
+      if (!ev) return [];
+      if (ev.h5veMouse === true) return [`mouse:${ev.button}`];
+      const list = [];
+      if (typeof ev.code === 'string' && ev.code) list.push(`code:${ev.code}`, ev.code);
+      if (typeof ev.key === 'string' && ev.key) list.push(`keyval:${ev.key}`);
+      const code = getKeyCode(ev);
+      if (code) list.push(`key:${code}`);
+      return list;
+    }
+
+    consumeEvent(ev, pressType = 'tap') {
+      for (const token of this.tokenList(ev)) {
+        if (!this._consumedKeys.has(token)) this._consumedKeys.set(token, pressType);
+      }
+    }
+
+    isOwned(ev) {
+      return this.tokenList(ev).some(t => this._consumedKeys.has(t));
+    }
+
+    consumeFollowupEvent(ev) {
+      if (!this.isOwned(ev)) return false;
+      stopEvent(ev);
+      return true;
+    }
+
+    beginHoldInput(token, key, session) {
+      if (!token) return null;
+      this.finishHoldInput(token);
+      const entry = { token, key, session: session || null, armed: false, timer: null };
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        if (this._heldKeys.get(token) === entry) this.armHoldEntry(entry);
+      }, HOLD_DELAY);
+      entry.timer?.unref?.();
+      this._heldKeys.set(token, entry);
+      return entry;
+    }
+
+    armHoldEntry(entry) {
+      if (!entry || entry.armed) return false;
+      clearTimeout(entry.timer);
+      entry.timer = null;
+      this.cancelPendingTap(entry.token);
+      const session = entry.session || this.getUsableSession();
+      if (!session) return false;
+      entry.armed = true;
+      entry.session = session;
+      try {
+        session.armHoldSpeed?.();
+        return true;
+      } catch {
+        entry.armed = false;
+        return false;
+      }
+    }
+
+    finishHoldInput(token) {
+      const entry = this._heldKeys.get(token);
+      if (!entry) return null;
+      clearTimeout(entry.timer);
+      this._heldKeys.delete(token);
+      const session = entry.session || this.getSession();
+      try { session?.endHoldSpeed?.(); } catch {}
+      return entry;
+    }
+
+    armPendingTap(token, tapId, key, session) {
+      if (!token) return;
+      this.cancelPendingTap(token);
+      const entry = { tapId, key, session, timer: null };
+      entry.timer = setTimeout(() => {
+        if (this._pendingTaps.get(token) === entry) this._pendingTaps.delete(token);
+      }, HOLD_DELAY);
+      entry.timer?.unref?.();
+      this._pendingTaps.set(token, entry);
+    }
+
+    cancelPendingTap(token) {
+      const entry = token && this._pendingTaps.get(token);
+      if (!entry) return false;
+      clearTimeout(entry.timer);
+      this._pendingTaps.delete(token);
+      return true;
+    }
+
+    flushPendingTap(token) {
+      const entry = token && this._pendingTaps.get(token);
+      if (!entry) return null;
+      clearTimeout(entry.timer);
+      this._pendingTaps.delete(token);
+      const session = entry.session || this.getSession();
+      if (session) entry.handled = this.actions.handle({ h5veKeyId: entry.key, pressType: 'tap' }, session) !== false;
+      return entry;
+    }
+
+    pressInput(key, source, repeat = false, event = null, resolved = null) {
+      const tapId = this.actions.getActionIdForKey(key, 'tap');
+      const holdId = this.actions.getActionIdForKey(key, 'hold');
+      if (!tapId && !holdId) {
+        if (source === 'mouse' && event) {
+          this.consumeEvent(event, 'tap');
+          return { handled: false, tap: false, hold: false, token: getEventToken(event) || `input:${key}`, silent: true };
+        }
+        return { handled: false, tap: false, hold: false };
+      }
+      this.resetSpeed(key);
+
+      const session = resolved || this.getUsableSession(!repeat);
+      if (!session) return { handled: false, tap: !!tapId, hold: !!holdId, missingSession: true };
+      const token = getEventToken(event) || `input:${key}`;
+
+      if (repeat) {
+        if (holdId) {
+          this.cancelPendingTap(token);
+          const entry = this._heldKeys.get(token);
+          if (entry) this.armHoldEntry(entry);
+          return { handled: true, tap: false, hold: true, session };
+        }
+        if (!this.actions.isRepeatable(tapId)) {
+          if (event) { this.consumeEvent(event, 'tap'); stopEvent(event); }
+          return { handled: true, tap: true, hold: false, repeated: true, session };
+        }
+        if (event) this.consumeEvent(event, 'tap');
+        const handled = this.actions.handle({ h5veKeyId: key, pressType: 'tap' }, session) !== false;
+        return { handled, tap: true, hold: false, repeated: true, session };
+      }
+
+      if (event) this.consumeEvent(event, holdId && !tapId ? 'hold' : 'tap');
+      if (holdId) {
+        this.beginHoldInput(token, key, session);
+        this.actions.handle({ h5veKeyId: key, pressType: PREPARE_PRESS_TYPE }, session);
+      }
+
+      let pendingTap = false;
+      let tapHandled = false;
+      if (tapId && holdId) {
+        this.armPendingTap(token, tapId, key, session);
+        pendingTap = true;
+      } else if (tapId) {
+        tapHandled = this.actions.handle({ h5veKeyId: key, pressType: 'tap' }, session) !== false;
+      }
+
+      if (event) {
+        this.ctx.debug('hotkey captured:', this.actions.formatKey(key));
+        if (source !== 'mouse') stopEvent(event);
+      }
+      return { handled: true, tap: !!tapId, hold: !!holdId, pendingTap, tapHandled, session, token };
+    }
+
+    releaseInput(key, _source, event = null) {
+      const token = getEventToken(event) || `input:${key}`;
+      const pending = this.flushPendingTap(token);
+      const entry = this.finishHoldInput(token);
+      const pressType = this._consumedKeys.get(token) || null;
+      for (const t of this.tokenList(event)) this._consumedKeys.delete(t);
+      this._consumedKeys.delete(token);
+      if (pending) return { handled: true, armed: false, tap: true, tapHandled: pending.handled !== false, hold: !!entry };
+      if (entry) return { handled: true, armed: entry.armed, tap: false, hold: true };
+      return { handled: pressType !== null, armed: false, tap: pressType === 'tap', hold: false };
+    }
+
+    onKeyDown(event) {
+      try {
+        if (this.ctx.hotkeyCaptureActive) return;
+        const code = getKeyCode(event);
+        const key = this.actions.keyId(event);
+        const hasAction = this.actions.has(key);
+        const digitKey = getDigitKeyIndex(event);
+        const canResolve = !event.defaultPrevented && !event.isComposing &&
+          !isTypingContext(this.ctx.doc, event) &&
+          (hasAction || (isPlainDigit(event) && digitKey !== null));
+        const session = this.getUsableSession(canResolve);
+        const skip = this.shouldSkip(event);
+        if (event.repeat) this.consumeFollowupEvent(event);
+        if (skip) return;
+        this.resetSpeed(key);
+
+        if (this.ctx.frameBridge?.forwardHotkey(event, 'keydown')) {
+          this.consumeEvent(event, this.actions.getActionIdForKey(key, 'tap') ? 'tap' : 'hold');
+          stopEvent(event);
+          return;
+        }
+        if (!session) {
+          const digit = isPlainDigit(event) ? this.actions.getDigitFallbackIndexForKey(code) : null;
+          const fwd = this.actions.getActionIdForKey(key, 'tap') || (digit !== null ? `seekPercent${digit}` : null);
+          if (fwd && this.ctx.frameBridge?.forwardHotkey(event, 'keydown', fwd)) {
+            this.consumeEvent(event, 'tap');
+            stopEvent(event);
+          }
+          return;
+        }
+
+        const tapId = this.actions.getActionIdForKey(key, 'tap');
+        const digitActionIdx = this.actions.getDigitActionIndex(tapId);
+        const fallbackDigit = !hasAction && isPlainDigit(event) ? this.actions.getDigitFallbackIndexForKey(code) : null;
+        const fallbackPct = fallbackDigit !== null ? this.getDigitSeekPercent(session, fallbackDigit) : null;
+        const hasPercentFallback = fallbackDigit !== null && fallbackPct !== null && this.canSeekToPercent(session);
+
+        if (!hasAction && !hasPercentFallback) return;
+        this.mouse?.cancelPendingClick?.();
+        releasePlayerControlFocus(this.ctx.doc, session);
+
+        if (digitActionIdx !== null) {
+          if (event.repeat) {
+            if (this.isOwned(event)) { this.consumeEvent(event, 'tap'); stopEvent(event); }
+            return;
+          }
+          if (!this.canSeekToPercent(session)) return;
+          if (this.actions.handle(event, session) === false) return;
+          this.consumeEvent(event, 'tap');
+          stopEvent(event);
+          return;
+        }
+
+        if (hasPercentFallback) {
+          if (event.repeat) {
+            if (this.isOwned(event)) { this.consumeEvent(event, 'tap'); stopEvent(event); }
+            return;
+          }
+          if (session.seekToPercent(fallbackPct) === false) return;
+          this.consumeEvent(event, 'tap');
+          stopEvent(event);
+          return;
+        }
+
+        this.pressInput(key, 'keyboard', event.repeat, event, session);
+      } catch (err) {
+        this.ctx.debug('hotkey keydown failed:', err);
+      }
+    }
+
+    onKeyPress(event) {
+      try {
+        if (this.ctx.hotkeyCaptureActive) return;
+        this.ctx.frameBridge?.forwardHotkey(event, 'keypress');
+        this.consumeFollowupEvent(event);
+      } catch {}
+    }
+
+    onKeyUp(event) {
+      try {
+        if (this.ctx.hotkeyCaptureActive) return;
+        this.ctx.frameBridge?.forwardHotkey(event, 'keyup');
+        const tokens = this.tokenList(event);
+        let owned = false;
+        for (const token of tokens) {
+          if (this._pendingTaps.has(token)) { this.flushPendingTap(token); owned = true; }
+          if (this._heldKeys.has(token)) { this.finishHoldInput(token); owned = true; }
+          if (this._consumedKeys.has(token)) owned = true;
+        }
+        for (const token of tokens) this._consumedKeys.delete(token);
+        if (owned) stopEvent(event);
+      } catch {}
+    }
+
+    resetSpeed(preservedKey = null) {
+      if (preservedKey != null && this.actions.getActionIdForKey(preservedKey, 'hold')) return;
+      for (const entry of this._pendingTaps.values()) clearTimeout(entry.timer);
+      this._pendingTaps.clear();
+      const held = Array.from(this._heldKeys.values());
+      this._heldKeys.clear();
+      for (const entry of held) {
+        clearTimeout(entry.timer);
+        try { entry.session?.endHoldSpeed?.(); } catch {}
+      }
+      try { this.getSession()?.resetTemporarySpeed?.(); } catch {}
+    }
+
+    resetTransientState() {
+      this.ctx.frameBridge?.resetForwardedHotkeys();
+      this.mouse?.reset();
+      this.resetSpeed();
+      this._consumedKeys.clear();
+    }
+
+    start() {
+      if (this._bound) return;
+      this._bound = true;
+      this.target = this.ctx.win;
+      this.target.addEventListener('keydown', this.onKeyDown, true);
+      this.target.addEventListener('keypress', this.onKeyPress, true);
+      this.target.addEventListener('keyup', this.onKeyUp, true);
+      this.target.addEventListener('blur', this.resetTransientState);
+      this.ctx.doc.addEventListener('visibilitychange', this.resetTransientState);
+      this.mouse?.start();
+    }
+
+    stop() {
+      if (!this._bound) return;
+      this._bound = false;
+      this.target?.removeEventListener('keydown', this.onKeyDown, true);
+      this.target?.removeEventListener('keypress', this.onKeyPress, true);
+      this.target?.removeEventListener('keyup', this.onKeyUp, true);
+      this.target?.removeEventListener('blur', this.resetTransientState);
+      this.target = null;
+      this.ctx.doc.removeEventListener('visibilitychange', this.resetTransientState);
+      this.mouse?.stop();
+      this.resetTransientState();
+    }
+  }
+
+  return { HotkeyManager };
+})();
+
+// === player/audio-boost.js ===
+const mod_player_audio_boost = (() => {
+  const windows = new WeakMap();
+  const handles = new WeakMap();
+  const MAX_GAIN = 4;
+
+  const resolveCtor = win => {
+    const Ctor = win && (win.AudioContext || win.webkitAudioContext);
+    return typeof Ctor === 'function' ? Ctor : null;
+  };
+  const canUseAudioBoost = (win, userActivated) => {
+    try {
+      const ua = win?.navigator?.userActivation;
+      if (ua && typeof ua.hasBeenActive === 'boolean') return ua.hasBeenActive;
+    } catch {}
+    return !!userActivated;
+  };
+  const hasKnownMediaSource = video =>
+    !!(video && (video.srcObject || video.currentSrc || video.src));
+  const canBoostMediaSource = (ctx, video) => {
+    if (!video) return false;
+    if (video.srcObject) return true;
+    const src = video.currentSrc || video.src || '';
+    if (!src) return true;
+    const base = ctx?.loc?.href || ctx?.win?.location?.href || '';
+    let mediaUrl;
+    try { mediaUrl = new URL(src, base || undefined); } catch { return true; }
+    if (mediaUrl.protocol === 'blob:' || mediaUrl.protocol === 'data:') return true;
+    let baseUrl = null;
+    try { baseUrl = base ? new URL(base) : null; } catch {}
+    if (!baseUrl || mediaUrl.origin === baseUrl.origin) return true;
+    try { if (typeof video.hasAttribute === 'function') return video.hasAttribute('crossorigin'); } catch {}
+    return video.crossOrigin === 'anonymous' || video.crossOrigin === 'use-credentials' || video.crossOrigin === '';
+  };
+  class VolumeBoost {
+    constructor(win, video) {
+      this.win = win;
+      this.video = video;
+      this.ctx = null;
+      this.node = null;
+      this.state = 'idle';
+      this.reason = '';
+      this.value = 1;
+    }
+
+    get isActive() { return this.state === 'active'; }
+    get isUnavailable() { return this.state === 'unavailable'; }
+    get supported() { return !!resolveCtor(this.win); }
+
+    fail(reason) {
+      this.state = 'unavailable';
+      this.reason = reason;
+      return false;
+    }
+
+    ensure() {
+      if (this.state === 'active') return true;
+      if (this.state === 'unavailable') return false;
+      const Ctor = resolveCtor(this.win);
+      if (!Ctor) return this.fail('unsupported');
+
+      let record = windows.get(this.win);
+      if (record?.ctx?.state === 'closed') record = null;
+      if (!record) {
+        try {
+          record = { ctx: new Ctor(), gains: new WeakMap() };
+          windows.set(this.win, record);
+        } catch {
+          return this.fail('context');
+        }
+      }
+
+      let node = record.gains.get(this.video);
+      if (!node) {
+        try {
+          const src = record.ctx.createMediaElementSource(this.video);
+          node = record.ctx.createGain();
+          src.connect(node);
+          node.connect(record.ctx.destination);
+          record.gains.set(this.video, node);
+        } catch {
+          return this.fail('graph');
+        }
+      }
+
+      this.ctx = record.ctx;
+      this.node = node;
+      this.state = 'active';
+      this.setGain(this.value);
+      this.resume();
+      return true;
+    }
+
+    resume() {
+      if (!this.ctx || typeof this.ctx.resume !== 'function' || this.ctx.state === 'running') return;
+      try { this.ctx.resume()?.catch?.(() => {}); } catch {}
+    }
+
+    setGain(value) {
+      const n = Number(value);
+      this.value = Number.isFinite(n) && n > 1 ? Math.min(n, MAX_GAIN) : 1;
+      if (this.state !== 'active' || !this.node?.gain) return false;
+      const param = this.node.gain;
+      try {
+        if (this.ctx && typeof param.setTargetAtTime === 'function') {
+          param.setTargetAtTime(this.value, Number(this.ctx.currentTime) || 0, 0.02);
+        } else {
+          param.value = this.value;
+        }
+      } catch {
+        try { param.value = this.value; } catch { return false; }
+      }
+      if (this.value > 1) this.resume();
+      return true;
+    }
+
+    reset() { return this.setGain(1); }
+  }
+  const getVolumeBoost = (win, video) => {
+    if (!win || !video) return null;
+    let handle = handles.get(video);
+    if (!handle) handles.set(video, (handle = new VolumeBoost(win, video)));
+    return handle;
+  };
+
+  return { canUseAudioBoost, hasKnownMediaSource, canBoostMediaSource, getVolumeBoost };
+})();
+
+// === player/memory.js ===
+const mod_player_memory = (() => {
+  const READY_EVENTS = ['loadedmetadata', 'canplay', 'playing'];
+  const INPUT_EVENTS = ['pointerdown', 'mousedown', 'keydown'];
+
+  class SiteMemory {
+    constructor(ctx, video, opts) {
+      this.ctx = ctx;
+      this.video = video;
+      this.opts = opts;
+      this.restoreUntil = 0;
+      this.restoreTimer = null;
+      this.ignoreUntil = 0;
+      this.gestureUntil = 0;
+      this.userModified = false;
+    }
+
+    ignoreFor(ms = 80) {
+      this.ignoreUntil = Date.now() + ms;
+    }
+
+    restore(duration = 800) {
+      if (this.opts.isBlocked?.()) return false;
+      this.restoreUntil = Math.max(this.restoreUntil, Date.now() + duration);
+      const applied = this.opts.applyRemembered();
+      clearTimeout(this.restoreTimer);
+      if (applied) {
+        this.restoreTimer = setTimeout(() => {
+          if (!this.opts.isBlocked?.()) this.opts.applyRemembered();
+        }, 120);
+      }
+      return applied;
+    }
+
+    bind() {
+      const { win } = this.ctx;
+      const { video, opts } = this;
+      const onReady = () => opts.onReady?.(this);
+      const onInput = ev => {
+        opts.onAnyInput?.(ev);
+        if (opts.isControlGesture(ev)) this.gestureUntil = Date.now() + 1500;
+      };
+      const onChange = () => opts.onChange(this);
+
+      for (const t of INPUT_EVENTS) win.addEventListener(t, onInput, true);
+      for (const t of READY_EVENTS) video.addEventListener(t, onReady);
+      video.addEventListener(opts.event, onChange);
+      this.restoreUntil = Date.now() + 1200;
+
+      return () => {
+        clearTimeout(this.restoreTimer);
+        for (const t of INPUT_EVENTS) win.removeEventListener(t, onInput, true);
+        for (const t of READY_EVENTS) video.removeEventListener(t, onReady);
+        video.removeEventListener(opts.event, onChange);
+      };
+    }
+  }
+
+  return { SiteMemory };
+})();
+
+// === player/rotation.js ===
+const mod_player_rotation = (() => {
+  class VideoRotator {
+    constructor(ctx, video) {
+      this.ctx = ctx;
+      this.video = video;
+      this.applied = null;
+    }
+
+    getAngle() {
+      return this.applied?.video === this.video ? this.applied.angle : 0;
+    }
+
+    canRotate() {
+      if (!this.video?.style) return false;
+      try {
+        if (this.ctx.doc?.pictureInPictureElement === this.video) return false;
+        if (String(this.video.tagName || '').toLowerCase() === 'canvas') return false;
+      } catch {}
+      return true;
+    }
+
+    rotate(delta, { reset = false } = {}) {
+      if (!this.video || !this.canRotate()) return false;
+      const step = Number.isFinite(Number(delta)) ? Math.round(Number(delta) / 90) * 90 : 0;
+      const angle = (((reset ? 0 : this.getAngle() + step) % 360) + 360) % 360;
+      this.apply(angle);
+      return angle;
+    }
+
+    measure(node) {
+      try {
+        const r = node?.getBoundingClientRect?.();
+        if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height)) return null;
+        return { width: Number(node.offsetWidth) || r.width, height: Number(node.offsetHeight) || r.height };
+      } catch {
+        return null;
+      }
+    }
+
+    findFrame(quarter) {
+      const stopA = this.ctx.doc?.body;
+      const stopB = this.ctx.doc?.documentElement;
+      const box = this.measure(this.video);
+      for (let node = this.video?.parentElement, depth = 0; node && depth < 6; node = node.parentElement, depth++) {
+        if (node === stopA || node === stopB) continue;
+        const rect = this.measure(node);
+        if (!rect || !box || rect.width < 48 || rect.height < 48) continue;
+        if (rect.width * rect.height > box.width * box.height * 4) continue;
+        try {
+          const oy = this.ctx.win?.getComputedStyle?.(node)?.overflowY;
+          if (oy && oy !== 'visible' && oy !== 'hidden') continue;
+          if (oy === 'hidden' && !quarter) continue;
+        } catch {}
+        return node;
+      }
+      return this.video;
+    }
+
+    fitScale(frame) {
+      const v = this.video;
+      const box = this.measure(v);
+      if (!box || box.width <= 0 || box.height <= 0) return 1;
+      if (frame && frame !== v) {
+        const r = this.measure(frame);
+        if (!r || r.width <= 0 || r.height <= 0) return 1;
+        return Math.max(0.1, Math.min(1, Math.min(r.width / box.height, r.height / box.width)));
+      }
+      const vw = Number(v.videoWidth) || 0;
+      const vh = Number(v.videoHeight) || 0;
+      const natural = vw > 0 && vh > 0 ? vw / vh : 0;
+      let fit = 'contain';
+      try {
+        fit = (v.style?.objectFit || this.ctx.win?.getComputedStyle?.(v)?.objectFit || 'contain').trim().toLowerCase();
+      } catch {}
+      const visibleRatio = fit === 'cover' || !natural ? box.width / box.height : natural;
+      return Math.max(0.1, Math.min(1, box.width / (box.height * visibleRatio)));
+    }
+
+    readVideoStyle() {
+      const st = this.video.style || {};
+      if (typeof st.rotate === 'string' && st.rotate !== '') {
+        return { prop: 'rotate', value: st.rotate, scale: st.scale ?? '' };
+      }
+      return { prop: 'transform', value: st.transform || '', origin: st.transformOrigin || '', scale: st.scale || '' };
+    }
+
+    readFrameStyle(node) {
+      if (!node) return null;
+      const st = node.style || {};
+      let cs = null;
+      try { cs = this.ctx.win?.getComputedStyle?.(node); } catch {}
+      return {
+        node,
+        isVideo: node === this.video,
+        posComputed: cs?.position || '',
+        position: st.position || '',
+        overflow: st.overflow || '',
+        overflowClipMargin: st.overflowClipMargin || '',
+        width: st.width || '',
+        height: st.height || '',
+        maxWidth: st.maxWidth || '',
+        maxHeight: st.maxHeight || ''
+      };
+    }
+
+    restoreState(state) {
+      const v = state?.video;
+      const orig = state?.original;
+      if (v?.style && orig) {
+        if (orig.prop === 'rotate') {
+          v.style.rotate = orig.value;
+          v.style.scale = orig.scale ?? '';
+        } else {
+          v.style.transform = orig.value;
+          if (orig.origin !== undefined) v.style.transformOrigin = orig.origin;
+        }
+      }
+      const f = state?.frame;
+      if (f?.node?.style) {
+        const st = f.node.style;
+        st.position = f.position;
+        st.overflow = f.overflow;
+        st.overflowClipMargin = f.overflowClipMargin;
+        st.width = f.width;
+        st.height = f.height;
+        st.maxWidth = f.maxWidth;
+        st.maxHeight = f.maxHeight;
+      }
+    }
+
+    disableTransition() {
+      const st = this.video?.style;
+      if (!st || st.transition === 'none') return;
+      const prev = st.transition;
+      st.transition = 'none';
+      const restore = () => { st.transition = prev; };
+      try {
+        const raf = this.ctx.win?.requestAnimationFrame;
+        if (raf) raf(() => raf(restore));
+        else setTimeout(restore, 32);
+      } catch {
+        restore();
+      }
+    }
+
+    apply(angle) {
+      const v = this.video;
+      if (!v?.style) return;
+      if (this.applied?.video === v) this.restoreState(this.applied);
+      const snap = this.readVideoStyle();
+      if (angle === 0) {
+        this.applied = { video: v, angle: 0, original: null, frame: null };
+        return;
+      }
+      const quarter = angle % 180 !== 0;
+      const frame = this.findFrame(quarter);
+      const photo = this.readFrameStyle(frame);
+      const scale = quarter ? Math.min(1, this.fitScale(frame)) : 1;
+      const rot = `rotate(${angle}deg)`;
+      if (snap.prop === 'rotate') {
+        v.style.rotate = [snap.value.trim(), rot].filter(Boolean).join(' ');
+        if (scale < 1) v.style.scale = String(+scale.toFixed(4));
+      } else {
+        const kept = snap.value.trim();
+        const parts = [kept && kept !== 'none' ? kept : '', scale < 1 ? `scale(${+scale.toFixed(4)})` : '', rot].filter(Boolean);
+        v.style.transform = parts.join(' ');
+        v.style.transformOrigin = 'center center';
+      }
+      if (scale < 1) this.disableTransition();
+      if (frame?.style) {
+        if (photo.posComputed === 'static') frame.style.position = 'relative';
+        frame.style.overflow = 'visible';
+        if ('overflowClipMargin' in frame.style) frame.style.overflowClipMargin = '200%';
+        if (photo.isVideo && scale < 1) {
+          frame.style.maxWidth = 'none';
+          frame.style.maxHeight = 'none';
+        }
+      }
+      this.applied = { video: v, angle, original: snap, frame: photo };
+    }
+
+    reset() {
+      if (this.applied) this.restoreState(this.applied);
+      this.applied = null;
+    }
+  }
+
+  return { VideoRotator };
+})();
+
+// === player/seek.js ===
+const mod_player_seek = (() => {
+  const { clamp } = mod_core_config;
+  const { containsDeep, eventPath } = mod_core_dom;
+  const { getKeyCode } = mod_core_keys;
+
+  const PLAY_CTRL_SEL = 'button, summary, a[href], area[href], input, textarea, select, [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"], [contenteditable], [aria-haspopup]';
+  const PENDING_SEEK_TTL = 2500;
+  class SeekController {
+    constructor(session) {
+      this.session = session;
+      this.pending = null;
+    }
+
+    cancel() {
+      this.pending?.cleanup();
+    }
+
+    hasPending() {
+      const v = this.session.video;
+      return !!this.pending && this.pending.video === v && this.pending.source === (v?.currentSrc || v?.src || '');
+    }
+
+    seekTo(target) {
+      const s = this.session;
+      const v = s.video;
+      if (!v) return false;
+      const posRaw = Number(target);
+      const dur = Number(v.duration);
+      if (!Number.isFinite(posRaw)) return false;
+      const pos = clamp(posRaw, 0, Number.isFinite(dur) && dur > 0 ? dur : Infinity);
+      if (v.currentTime === pos) return true;
+
+      const source = v.currentSrc || v.src || '';
+      const wasPlaying = v.ended !== true && (v.paused === false || this.hasPending());
+      this.cancel();
+
+      let scheduleResume = null;
+      if (wasPlaying && typeof v.play === 'function') {
+        const pending = { video: v, source, timer: null, expireTimer: null, cleanup: null };
+        const cancelOnGesture = ev => {
+          if (ev.type === 'keydown') {
+            const code = getKeyCode(ev);
+            if (![13, 32, 75, 179].includes(code) || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
+            return cleanup();
+          }
+          if (ev.type === 'click' && ev.button > 0) return;
+          const path = eventPath(ev);
+          const ctrl = path.find(n => n === v || n?.matches?.(PLAY_CTRL_SEL));
+          const playSel = s.ctx.config.selectors?.play;
+          if (ctrl === v || (typeof playSel === 'string' && ctrl?.matches?.(playSel)) ||
+              (ctrl && s.shell && containsDeep(s.shell, ctrl))) cleanup();
+        };
+        const onExternalPause = () => {
+          if (!v.seeking) cleanup();
+        };
+        const cleanup = () => {
+          clearTimeout(pending.timer);
+          clearTimeout(pending.expireTimer);
+          for (const t of ['seeked', 'canplay']) v.removeEventListener?.(t, scheduleResume);
+          for (const t of ['emptied', 'loadstart', 'play']) v.removeEventListener?.(t, cleanup);
+          v.removeEventListener?.('pause', onExternalPause);
+          s.ctx.doc?.removeEventListener?.('click', cancelOnGesture, true);
+          s.ctx.doc?.removeEventListener?.('keydown', cancelOnGesture, true);
+          if (this.pending === pending) this.pending = null;
+        };
+        scheduleResume = () => {
+          clearTimeout(pending.timer);
+          pending.timer = setTimeout(() => {
+            pending.timer = null;
+            if (this.pending !== pending) return;
+            if (s.video !== v || v.isConnected === false || v.ended ||
+              (s.ctx.currentSession && s.ctx.currentSession !== s) ||
+              (v.currentSrc || v.src || '') !== source) {
+              return cleanup();
+            }
+            if (v.seeking) return;
+            cleanup();
+            if (v.paused) {
+              try { v.play()?.catch?.(() => {}); } catch {}
+            }
+          }, 0);
+        };
+        pending.cleanup = cleanup;
+        pending.expireTimer = setTimeout(cleanup, PENDING_SEEK_TTL);
+        pending.expireTimer?.unref?.();
+        this.pending = pending;
+        for (const t of ['seeked', 'canplay']) v.addEventListener?.(t, scheduleResume);
+        for (const t of ['emptied', 'loadstart', 'play']) v.addEventListener?.(t, cleanup);
+        v.addEventListener?.('pause', onExternalPause);
+        s.ctx.doc?.addEventListener?.('click', cancelOnGesture, true);
+        s.ctx.doc?.addEventListener?.('keydown', cancelOnGesture, true);
+      }
+
+      try { v.currentTime = pos; } catch { this.cancel(); return false; }
+      if (!v.seeking) scheduleResume?.();
+      return true;
+    }
+  }
+
+  return { SeekController };
+})();
+
+// === player/session.js ===
+const mod_player_session = (() => {
+  const { clamp, getDigitPercent, getSetting, normalizeSetting } = mod_core_config;
+  const { INTERACTIVE_SELECTOR, LINK_SELECTOR, clickDualButton, containsDeep, doClick, eventPath, goNextByNumberedUrl, isLinkActivationTarget, isVisibleEnough, nodeMetaText, sleep } = mod_core_dom;
+  const { getKeyCode } = mod_core_keys;
+  const { findBuiltInShell, findVisiblePlayTrigger, hasVideoSource, isVideoRendered } = mod_core_player_detect;
+  const { canBoostMediaSource, canUseAudioBoost, getVolumeBoost, hasKnownMediaSource } = mod_player_audio_boost;
+  const { FullPage, FullScreen } = mod_player_fullscreen;
+  const { SiteMemory } = mod_player_memory;
+  const { VideoRotator } = mod_player_rotation;
+  const { SeekController } = mod_player_seek;
+  const { TipManager } = mod_player_tip;
+
+  const RATE_META_RE = /speed|playback[-_]?rate|倍速|播放速度/i;
+  const RATE_TEXT_RE = /^(?:\d+(?:\.\d+)?\s*x|0?\.\d+|[1-9](?:\.\d+)?|normal|正常|原速)$/i;
+  const VOL_META_RE = /volume|mute|sound|音量|静音/i;
+  const sameNum = (a, b, eps = 0.001) => Math.abs(Number(a) - Number(b)) < eps;
+  class PlayerSession {
+    constructor(ctx, video, adapter) {
+      this.ctx = ctx;
+      this.video = video;
+      this.adapter = adapter;
+      this.tip = ctx._tip || (ctx._tip = new TipManager(ctx));
+      this.rotator = new VideoRotator(ctx, video);
+      this.seeker = new SeekController(this);
+      this.shell = this.fullPage = this.fullScreen = null;
+      this.buttons = {};
+      this.cleanups = [];
+      this.cache = {
+        cached: false, mode: false, playPos: 0, bufferedEnd: 0,
+        onCache: () => this.onCacheProgress(),
+        onPlay: () => { if (this.cache.cached) this.video?.pause?.(); }
+      };
+      this.volumeBoost = this.boostedLevel = this.pendingBoostLevel = this.boostNoticeReason = null;
+      this.userActivated = this.isLongPressingSpeed = false;
+      this.holdSpeedOriginalRate = this.recalledRate = null;
+      this._tipTimer = 0;
+
+      this.rateMemory = new SiteMemory(ctx, video, {
+        event: 'ratechange',
+        isBlocked: () => this.isLongPressingSpeed || !this.supportsPlaybackRate(),
+        applyRemembered: () => this.applyRememberedRate(),
+        isControlGesture: ev => this.isRateControlGesture(ev),
+        onReady: mem => {
+          if (this.isLongPressingSpeed || !this.supportsPlaybackRate()) return;
+          if (this.getRememberedRate() !== null) mem.restore(800);
+          else if (!mem.userModified) this.applyDefaultRate();
+        },
+        onChange: mem => {
+          if (this.isLongPressingSpeed || !this.supportsPlaybackRate() || !this.shouldRememberRate()) return;
+          const now = Date.now();
+          const cur = this.getCurrentRate();
+          if (now >= mem.ignoreUntil && now < mem.gestureUntil) {
+            mem.restoreUntil = 0;
+            mem.userModified = true;
+            this.rememberRate(cur);
+            return;
+          }
+          const rem = this.getRememberedRate();
+          if (rem !== null && !sameNum(cur, rem) && now < mem.restoreUntil) {
+            clearTimeout(mem.restoreTimer);
+            mem.restoreTimer = setTimeout(() => { if (!this.isLongPressingSpeed) this.applyRememberedRate(); }, 0);
+          }
+        }
+      });
+
+      this.volumeMemory = new SiteMemory(ctx, video, {
+        event: 'volumechange',
+        applyRemembered: () => this.applyRememberedVolume(),
+        isControlGesture: ev => this.isVolumeControlGesture(ev),
+        onAnyInput: () => {
+          this.userActivated = true;
+          if (this.pendingBoostLevel > 1) this.flushPendingBoost();
+        },
+        onReady: mem => {
+          mem.restore(800);
+          if (this.pendingBoostLevel > 1) this.flushPendingBoost();
+        },
+        onChange: mem => {
+          const now = Date.now();
+          const native = Number(this.video.volume);
+          if (this.boostedLevel > 1 && Number.isFinite(native) && native < 0.995 && now >= mem.ignoreUntil) {
+            this.dropVolumeBoost();
+          }
+          if (!this.shouldRememberVolume()) return;
+          const rem = this.getRememberedVolume();
+          if (rem !== null && !sameNum(this.getVolumeLevel(), rem, 0.005) && now < mem.restoreUntil) {
+            clearTimeout(mem.restoreTimer);
+            mem.restoreTimer = setTimeout(() => this.applyRememberedVolume(), 0);
+            return;
+          }
+          if (now < mem.ignoreUntil || now < mem.restoreUntil || now >= mem.gestureUntil) return;
+          this.rememberVolume(this.getVolumeLevel());
+        }
+      });
+
+      try {
+        this.bind();
+      } catch (err) {
+        try { this.destroy(); } catch {}
+        if (this.ctx.currentSession === this) this.ctx.currentSession = null;
+        throw err;
+      }
+    }
+
+    bind() {
+      this.ctx.currentSession = this;
+      this.updateShell();
+      this.cleanups.push(this.rateMemory.bind());
+      if (!this.applyRememberedRate()) this.applyDefaultRate();
+      this.cleanups.push(this.volumeMemory.bind());
+      this.applyRememberedVolume();
+      this.cleanups.push(this.tip.trackNativeControls(this.video));
+      const onMediaReady = () => this.updateShell();
+      for (const type of ['loadedmetadata', 'canplay', 'playing']) {
+        this.video.addEventListener(type, onMediaReady);
+        this.cleanups.push(() => this.video.removeEventListener(type, onMediaReady));
+      }
+      const adapterCleanup = this.adapter?.onVideoChange?.(this, this.ctx);
+      if (typeof adapterCleanup === 'function') this.cleanups.push(adapterCleanup);
+      this.ctx.bus.emit('videochange', this);
+    }
+
+    isForcedLive() { return !!this.ctx.config.isLive; }
+    hasFiniteDuration() { return Number.isFinite(this.video?.duration) && this.video.duration > 0; }
+    supportsPlaybackRate() { return !this.isForcedLive(); }
+    getDefaultRate() { return getSetting(this.ctx?.GM, 'defaultRate'); }
+    getSeekSeconds(large = false) { return getSetting(this.ctx?.GM, large ? 'seekLargeSeconds' : 'seekSeconds'); }
+    getVolumeStep() { return getSetting(this.ctx?.GM, 'volumeStep'); }
+    getVolumeLimitRatio() { return getSetting(this.ctx?.GM, 'volumeLimit') / 100; }
+    getDigitSeekPercent(digit) { return getDigitPercent(this.ctx?.GM, digit); }
+
+    canSeek() {
+      if (!this.video || this.isForcedLive()) return false;
+      if (this.hasFiniteDuration()) return true;
+      try { return !!(this.video.seekable?.length > 0); } catch { return false; }
+    }
+
+    canSeekToPercent() {
+      try {
+        const d = Number(this.video?.duration);
+        return !this.isForcedLive() && Number.isFinite(d) && d > 0;
+      } catch { return false; }
+    }
+
+    shouldRememberRate() { return this.supportsPlaybackRate() && this.ctx?.GM?.getValue?.('rememberRate', true) !== false; }
+    rateStorageKey() { return `playbackRate:${this.ctx?.domain || this.ctx?.host || 'global'}`; }
+
+    getRememberedRate() {
+      if (!this.shouldRememberRate()) return null;
+      const raw = this.ctx?.GM?.getValue?.(this.rateStorageKey(), null);
+      const n = raw === null || raw === undefined || raw === '' ? NaN : Number(raw);
+      return Number.isFinite(n) && n > 0 ? normalizeSetting('defaultRate', n, this.getDefaultRate()) : null;
+    }
+
+    rememberRate(v) {
+      if (this.shouldRememberRate()) this.ctx?.GM?.setValue?.(this.rateStorageKey(), normalizeSetting('defaultRate', v, this.getDefaultRate()));
+    }
+
+    getCurrentRate() {
+      const raw = Number(this.video?.playbackRate);
+      return Number.isFinite(raw) && raw > 0 ? normalizeSetting('defaultRate', raw, this.getDefaultRate()) : this.getDefaultRate();
+    }
+
+    writePlaybackRate(rate) {
+      if (!this.video || !this.supportsPlaybackRate()) return false;
+      this.rateMemory.ignoreFor(80);
+      try { this.adapter?.syncRate?.(this, rate); } catch {}
+      try { this.video.playbackRate = rate; return true; } catch { return false; }
+    }
+
+    setPlaybackRate(value, tipTpl = '', { persist = false } = {}) {
+      if (!this.video || !this.supportsPlaybackRate()) return false;
+      const rate = normalizeSetting('defaultRate', value, this.getDefaultRate());
+      if (!this.writePlaybackRate(rate)) return false;
+      if (persist) { this.rateMemory.userModified = true; this.rememberRate(rate); }
+      if (tipTpl) this.showTip(tipTpl.replace('%s', rate));
+      return true;
+    }
+
+    applyDefaultRate() {
+      if (!this.video || !this.supportsPlaybackRate()) return false;
+      this.holdSpeedOriginalRate = null;
+      this.isLongPressingSpeed = false;
+      return this.writePlaybackRate(this.getDefaultRate());
+    }
+
+    applyRememberedRate() {
+      if (!this.video || !this.supportsPlaybackRate() || this.isLongPressingSpeed) return false;
+      const rem = this.getRememberedRate();
+      return rem !== null && this.writePlaybackRate(rem);
+    }
+
+    restoreRememberedRate(duration = 800) { return this.rateMemory.restore(duration); }
+
+    adjustRate(delta) {
+      if (!this.video || !this.supportsPlaybackRate()) return false;
+      return this.setPlaybackRate(normalizeSetting('defaultRate', this.getCurrentRate() + delta, this.getDefaultRate()), `${this.ctx.MSG.speedRate}%sx`, { persist: true });
+    }
+
+    resetOrRestoreRate() {
+      if (!this.video || !this.supportsPlaybackRate()) return false;
+      const def = this.getDefaultRate();
+      const cur = this.getCurrentRate();
+      if (!sameNum(cur, def)) this.recalledRate = cur;
+      const target = sameNum(cur, def) ? (this.recalledRate && !sameNum(this.recalledRate, def) ? this.recalledRate : def) : def;
+      return this.setPlaybackRate(target, `${this.ctx.MSG.speedRate}%sx`, { persist: true });
+    }
+
+    isInsideShellPath(path) {
+      const shell = this.shell || this.video;
+      return path.some(n => n === this.video || n === shell || containsDeep(shell, n));
+    }
+
+    isRateControlGesture(ev) {
+      const path = eventPath(ev);
+      if (!this.isInsideShellPath(path)) return false;
+      if (this.video?.controls && path.includes(this.video)) return true;
+      return path.some(n => {
+        if (!n || n.nodeType !== 1) return false;
+        if (RATE_META_RE.test(nodeMetaText(n)) || n.matches?.('[role="menuitem"], [role="menuitemradio"], [role="option"]')) return true;
+        const t = typeof n.textContent === 'string' ? n.textContent.trim() : '';
+        return !!(t && t.length <= 20 && RATE_TEXT_RE.test(t));
+      });
+    }
+
+    shouldRememberVolume() { return this.ctx.GM.getValue('rememberVolume', true) !== false; }
+    volumeStorageKey() { return `volumeLevel:${this.ctx.domain || this.ctx.host || 'global'}`; }
+
+    getRememberedVolume() {
+      if (!this.shouldRememberVolume()) return null;
+      const raw = this.ctx.GM.getValue(this.volumeStorageKey(), null);
+      const n = raw === null || raw === undefined || raw === '' ? NaN : Number(raw);
+      return Number.isFinite(n) ? +clamp(n, 0, this.getVolumeLimitRatio()).toFixed(2) : null;
+    }
+
+    rememberVolume(v) {
+      if (this.shouldRememberVolume()) this.ctx.GM.setValue(this.volumeStorageKey(), +clamp(Number(v) || 0, 0, this.getVolumeLimitRatio()).toFixed(2));
+    }
+
+    getVolumeLevel() {
+      if (this.boostedLevel > 1) return +this.boostedLevel.toFixed(2);
+      const v = Number(this.video?.volume);
+      return Number.isFinite(v) ? +clamp(v, 0, 1).toFixed(2) : 0;
+    }
+
+    canBoostMediaSource() { return canBoostMediaSource(this.ctx, this.video); }
+
+    applyVolumeBoost(gain) {
+      const wanted = Number.isFinite(gain) && gain > 1.001 ? gain : 1;
+      if (wanted === 1) { this.dropVolumeBoost(); return { boosted: false, pending: false }; }
+      if (!hasKnownMediaSource(this.video)) { this.pendingBoostLevel = wanted; this.boostedLevel = null; return { boosted: false, pending: true }; }
+      if (!this.canBoostMediaSource()) { this.dropVolumeBoost(); return { boosted: false, refused: 'cross-origin' }; }
+      if (!canUseAudioBoost(this.ctx?.win, this.userActivated)) { this.pendingBoostLevel = wanted; this.boostedLevel = null; return { boosted: false, pending: true }; }
+      const boost = this.volumeBoost || (this.volumeBoost = getVolumeBoost(this.ctx?.win, this.video));
+      if (!boost?.ensure()) { this.pendingBoostLevel = this.boostedLevel = null; return { boosted: false, refused: boost?.reason || 'unsupported' }; }
+      boost.setGain(wanted);
+      boost.resume();
+      this.boostedLevel = wanted;
+      this.pendingBoostLevel = this.boostNoticeReason = null;
+      return { boosted: true };
+    }
+
+    showBoostRefusal(mediaVol, reason) {
+      const MSG = this.ctx.MSG;
+      const pct = Math.round(mediaVol * 100);
+      if (this.boostNoticeReason !== reason) {
+        this.boostNoticeReason = reason;
+        try { console.info('[H5VE] volume boost unavailable:', reason, '| src:', this.video?.currentSrc || this.video?.src || '(empty)'); } catch {}
+        const detail = { 'cross-origin': MSG.volumeBoostCrossOrigin, unsupported: MSG.volumeBoostUnsupported, context: MSG.volumeBoostContextFailed }[reason] || MSG.volumeBoostGraphFailed;
+        if (detail) return this.showTip(detail.replace('%s', pct));
+      }
+      this.showTip((MSG.volumeBoostBlocked || MSG.volume).replace('%s', pct));
+    }
+
+    flushPendingBoost() {
+      return !!(this.pendingBoostLevel > 1 && canUseAudioBoost(this.ctx?.win, this.userActivated) && this.applyVolumeBoost(this.pendingBoostLevel).boosted);
+    }
+
+    dropVolumeBoost() {
+      this.pendingBoostLevel = this.boostedLevel = null;
+      this.volumeBoost?.reset();
+    }
+
+    applyVolumeLimit() {
+      const lim = this.getVolumeLimitRatio();
+      return this.getVolumeLevel() > lim + 0.004 && this.setVolume(lim, { persist: true });
+    }
+
+    setVolume(value, { persist = false, unmute = false, showTip = false } = {}) {
+      if (!this.video) return false;
+      const target = +clamp(Number(value) || 0, 0, this.getVolumeLimitRatio()).toFixed(2);
+      const mediaVol = Math.min(target, 1);
+      this.volumeMemory.ignoreFor(80);
+      if (unmute && mediaVol > 0) this.video.muted = false;
+      this.video.volume = mediaVol;
+      const boost = this.applyVolumeBoost(target > 1 ? target : 1);
+      try { this.adapter?.syncVolume?.(this, { volume: mediaVol, unmute }); } catch {}
+      if (persist) this.rememberVolume(boost.refused ? mediaVol : target);
+      if (showTip) {
+        if (boost.boosted) this.showTip((this.ctx.MSG.volumeBoost || this.ctx.MSG.volume).replace('%s', Math.round(target * 100)));
+        else if (boost.refused) this.showBoostRefusal(mediaVol, boost.refused);
+        else this.showTip(this.ctx.MSG.volume.replace('%s', Math.round(mediaVol * 100)));
+      }
+      return true;
+    }
+
+    adjustVolume(delta) {
+      if (this.video) this.setVolume(+clamp(this.getVolumeLevel() + delta, 0, this.getVolumeLimitRatio()).toFixed(2), { persist: true, unmute: true, showTip: true });
+    }
+
+    toggleMute() {
+      if (!this.video) return false;
+      this.volumeMemory.ignoreFor(80);
+      const nextMuted = !(this.adapter?.isMuted ? this.adapter.isMuted(this) : this.video.muted);
+      this.video.muted = nextMuted;
+      if (!nextMuted && this.pendingBoostLevel > 1) this.flushPendingBoost();
+      try { this.adapter?.syncMute?.(this, nextMuted); } catch {}
+      try { this.adapter?.syncVolume?.(this, { volume: this.video.volume, unmute: !nextMuted }); } catch {}
+      this.showTip(nextMuted ? this.ctx.MSG.muted : this.ctx.MSG.unmuted);
+      return true;
+    }
+
+    applyRememberedVolume() {
+      const rem = this.getRememberedVolume();
+      return rem !== null && this.setVolume(rem);
+    }
+
+    restoreRememberedVolume(duration = 800) { return this.volumeMemory.restore(duration); }
+
+    isVolumeControlGesture(ev) {
+      const path = eventPath(ev);
+      if (!this.isInsideShellPath(path)) return false;
+      const code = getKeyCode(ev);
+      if (ev.type === 'keydown' && (code === 38 || code === 40)) return true;
+      if (this.video?.controls && path.includes(this.video)) return true;
+      return path.some(n => n?.nodeType === 1 && (n.matches?.('input[type="range"], [role="slider"]') || VOL_META_RE.test(nodeMetaText(n))));
+    }
+
+    updateShell() {
+      if (this.fullPage?._isFull) { this.resolveButtons(); return this.shell; }
+      const owns = n => !!n && (n === this.video || containsDeep(n, this.video));
+      let adapterShell = null;
+      try { adapterShell = this.adapter?.getShell?.(this.video, this.ctx) || null; } catch {}
+      if (!owns(adapterShell)) adapterShell = null;
+
+      const cfgShell = this.ctx.config.selectors.shell;
+      let selShell = null;
+      if (typeof cfgShell === 'function') {
+        try { selShell = cfgShell(this.video, this.ctx) || null; } catch {}
+      } else if (cfgShell) {
+        try {
+          const list = this.ctx.queryAll(cfgShell);
+          selShell = list.find(owns) || list[0] || this.ctx.query(cfgShell);
+        } catch {}
+      }
+      if (!owns(selShell)) selShell = null;
+
+      const builtIn = findBuiltInShell(this.video);
+      const strictBuiltIn = builtIn?.matches?.('.dplayer, .art-video-player, .video-js') ? builtIn : null;
+
+      const nextShell = adapterShell || strictBuiltIn || selShell || builtIn ||
+        (!this.ctx.isTop ? (this.ctx.doc.body || this.ctx.doc.documentElement) : FullPage.getPlayerContainer(this.ctx, this.video));
+
+      if (this.shell === nextShell && this.fullPage && this.fullScreen) {
+        this.resolveButtons();
+        return this.shell;
+      }
+      this.fullPage?.destroy();
+      this.shell = nextShell;
+      this.buttons = {};
+      this.fullPage = new FullPage(this.ctx, this.shell, () => this.video);
+      this.fullScreen = new FullScreen(this.ctx, this.shell || this.video, () => this.video);
+      this.resolveButtons();
+      return this.shell;
+    }
+
+    resolveButton(name) {
+      const sel = this.ctx.config.selectors[name];
+      if (!sel) return (this.buttons[name] = null);
+      const valid = el => !!(el && (el.offsetWidth > 1 || el.getBoundingClientRect?.().width > 1));
+      const cur = this.buttons[name];
+      if (valid(cur) || valid(cur?.nextElementSibling)) return cur;
+      let next = null;
+      try { if (this.shell?.matches?.(sel)) next = this.shell; } catch {}
+      return (this.buttons[name] = next || this.ctx.query(sel, this.shell) || this.ctx.query(sel));
+    }
+
+    resolveButtons() { for (const name of ['webFullscreen', 'fullscreen', 'next', 'play']) this.resolveButton(name); }
+
+    callControl(name) {
+      const ctrl = this.ctx.config.controls[name];
+      if (typeof ctrl === 'function') { try { return ctrl(this, this.ctx) !== false; } catch { return false; } }
+      if (typeof ctrl === 'string') { doClick(this.ctx.doc, ctrl); return true; }
+      return false;
+    }
+
+    clickButton(name) {
+      const btn = this.resolveButton(name);
+      if (!btn) return false;
+      clickDualButton(this.ctx.doc, this.ctx.win, btn);
+      return true;
+    }
+
+    showTip(msg) { this.tip.show(this.video, this.shell, msg); }
+
+    playPause({ silent = false } = {}) {
+      this.seeker.cancel();
+      if (this.cache.cached) this.finishCache(true);
+      if (this.isLongPressingSpeed) this.endHoldSpeed();
+      clearTimeout(this._tipTimer);
+      if (!(this.callControl('play') || this.clickButton('play'))) {
+        if (this.video.paused) {
+          const triggerPlayBtn = () => {
+            if (!this.video?.paused) return;
+            const btn = findVisiblePlayTrigger(this.ctx.win, this.shell, this.video);
+            if (btn) doClick(this.ctx.doc, btn);
+          };
+          if (!hasVideoSource(this.video)) {
+            triggerPlayBtn();
+          } else {
+            try {
+              const p = this.video.play?.();
+              if (p?.catch) {
+                p.catch(err => {
+
+                  if (err?.name === 'NotSupportedError') triggerPlayBtn();
+                });
+              }
+            } catch {
+              triggerPlayBtn();
+            }
+          }
+        } else {
+          this.video.pause?.();
+        }
+      }
+      if (!silent) {
+        this._tipTimer = setTimeout(() => {
+          this._tipTimer = 0;
+          this.showTip(this.video.paused ? this.ctx.MSG.pause : this.ctx.MSG.play);
+        }, 50);
+      }
+    }
+
+    seek(seconds) {
+      if (!this.canSeek()) return;
+      const amount = Number(seconds);
+      if (!Number.isFinite(amount) || amount === 0 || !this.seeker.seekTo(Math.max(0, this.video.currentTime + amount))) return;
+      this.showTip((amount >= 0 ? this.ctx.MSG.forward : this.ctx.MSG.rewind).replace('%s', Math.abs(amount)));
+    }
+
+    seekForward() { return this.seek(this.getSeekSeconds()); }
+    hasPendingSeek() { return this.seeker.hasPending(); }
+
+    seekToPercent(percent) {
+      if (!this.video || this.isForcedLive() || percent == null || (typeof percent === 'string' && !percent.trim())) return false;
+      const p = Number(percent);
+      const dur = Number(this.video.duration);
+      if (!Number.isFinite(p) || !Number.isFinite(dur) || dur <= 0) return false;
+      const clamped = clamp(p, 0, 100);
+      if (!this.seeker.seekTo(clamp(dur * clamped / 100, 0, dur))) return false;
+      const disp = Number.isInteger(clamped) ? String(clamped) : String(+clamped.toFixed(2));
+      this.showTip((this.ctx.MSG.seekPercent || 'Seek to %s%').replace('%s', disp));
+      return true;
+    }
+
+    stepFrame(delta, tip) {
+      if (!this.canSeek()) return;
+      this.seeker.cancel();
+      this.video.currentTime = Math.max(0, this.video.currentTime + delta);
+      this.video.pause();
+      this.showTip(tip);
+    }
+
+    previousFrame() { this.stepFrame(-0.03, this.ctx.MSG.prevFrame); }
+    nextFrame() { this.stepFrame(0.03, this.ctx.MSG.nextFrame); }
+
+    beginHoldSpeed() {
+      if (!this.video) return false;
+      if (this.supportsPlaybackRate()) this.holdSpeedOriginalRate = this.getCurrentRate();
+      return true;
+    }
+
+    armHoldSpeed() {
+      if (!this.video || this.isLongPressingSpeed) return false;
+      if (!this.supportsPlaybackRate()) return this.seekForward() !== false;
+      if (this.holdSpeedOriginalRate === null) this.holdSpeedOriginalRate = this.getCurrentRate();
+      const target = getSetting(this.ctx.GM, 'longPressRate');
+      this.isLongPressingSpeed = true;
+      try { this.video.playbackRate = target; } catch { this.isLongPressingSpeed = false; return false; }
+      let resumed = false;
+      if (this.video.paused && !this.video.ended) {
+        try { this.callControl('play'); } catch {}
+        if (this.video.paused) { try { this.video.play?.()?.catch?.(() => {}); } catch {} }
+        resumed = true;
+      }
+      this.showTip(`${this.ctx.MSG.longPressSpeedRate}${target}x${resumed ? (this.ctx.MSG.longPressAutoplay || '') : ''}`);
+      return true;
+    }
+
+    endHoldSpeed() {
+      const orig = this.holdSpeedOriginalRate;
+      this.holdSpeedOriginalRate = null;
+      if (!this.video || !this.isLongPressingSpeed) { this.isLongPressingSpeed = false; return false; }
+      this.isLongPressingSpeed = false;
+      this.rateMemory.ignoreFor(80);
+      try { this.video.playbackRate = Number(orig) || this.getDefaultRate(); } catch {}
+      this.showTip(this.ctx.MSG.speedReset.replace('%s', this.video.playbackRate));
+      return true;
+    }
+
+    resetTemporarySpeed() { this.endHoldSpeed(); }
+
+    rotateVideo(delta, opts = {}) {
+      if (!this.video) return false;
+      const angle = this.rotator.rotate(delta, opts);
+      if (angle === false) { this.showTip(this.ctx.MSG.rotateUnavailable); return false; }
+      this.showTip(angle === 0 ? this.ctx.MSG.rotateReset : (angle > 180 ? this.ctx.MSG.rotateLeft.replace('%s', String(360 - angle)) : this.ctx.MSG.rotateRight.replace('%s', String(angle))));
+      return angle;
+    }
+
+    getRotation() { return this.rotator.getAngle(); }
+
+    isWebFullscreen() {
+      try { if (this.adapter?.isWebFullscreen?.(this, this.ctx) === true) return true; } catch {}
+      if (this.fullPage?._isFull) return true;
+      const body = this.ctx.doc.body || this.ctx.doc.documentElement;
+      return body.classList.contains('gm-fp-body') || (!this.fullScreen?.isFull() && FullPage.isFull(this.ctx, this.shell || this.video));
+    }
+
+    toggleFullscreen() {
+      this.updateShell();
+      if (!(this.callControl('fullscreen') || this.clickButton('fullscreen'))) this.fullScreen.toggle();
+      setTimeout(() => this.showTip(this.fullScreen.isFull() ? this.ctx.MSG.fullscreen : this.ctx.MSG.exitFullscreen), 100);
+    }
+
+    toggleWebFullscreen() {
+      if (!this.ctx.isTop) return this.ctx.win.top.postMessage({ id: 'h5ve:toggle-iframe-web-fullscreen' }, '*');
+      this.updateShell();
+      if (!(this.callControl('webFullscreen') || this.clickButton('webFullscreen'))) this.fullPage.toggle();
+      setTimeout(() => this.showTip(this.isWebFullscreen() ? this.ctx.MSG.webFullscreen : this.ctx.MSG.exitWebFullscreen), 150);
+    }
+
+    fullscreenAction(ev) {
+      if (ev?.button === 1 && isLinkActivationTarget(ev) && !this.shouldOverrideMiddleLinkActivation(ev)) return false;
+      return this.toggleFullscreen();
+    }
+
+    webFullscreenAction(ev) {
+      if (ev?.button === 1 && isLinkActivationTarget(ev) && !this.shouldOverrideMiddleLinkActivation(ev)) return false;
+      return this.toggleWebFullscreen();
+    }
+
+    exitFullscreenOrWebFullscreen() {
+      if (this.fullScreen?.isFull()) {
+        if (!(this.callControl('fullscreen') || this.clickButton('fullscreen'))) this.fullScreen.exit();
+        return this.showTip(this.ctx.MSG.exitFullscreen);
+      }
+      if (!this.ctx.isTop) return this.ctx.win.top.postMessage({ id: 'h5ve:is-iframe-web-fullscreen' }, '*');
+      if (this.isWebFullscreen()) {
+        if (!(this.callControl('webFullscreen') || this.clickButton('webFullscreen'))) this.fullPage.exit();
+        this.showTip(this.ctx.MSG.exitWebFullscreen);
+      }
+    }
+
+    togglePip() {
+      if (!this.video?.requestPictureInPicture) return;
+      if (!this.ctx.doc.pictureInPictureElement) {
+        this.video.requestPictureInPicture().then(() => this.showTip(this.ctx.MSG.pipEnter)).catch(err => alert(this.ctx.MSG.cantOpenPIP + err));
+      } else {
+        this.ctx.doc.exitPictureInPicture().then(() => this.showTip(this.ctx.MSG.pipExit)).catch(err => alert(this.ctx.MSG.cantExitPIP + err));
+      }
+    }
+
+    screenshot() {
+      if (!this.video) return;
+      try {
+        const c = this.ctx.doc.createElement('canvas');
+        c.width = this.video.videoWidth;
+        c.height = this.video.videoHeight;
+        c.getContext('2d').drawImage(this.video, 0, 0, c.width, c.height);
+        c.toBlob(async blob => {
+          if (!blob) return;
+          const url = URL.createObjectURL(blob);
+          const a = this.ctx.doc.createElement('a');
+          a.onclick = ev => ev.stopPropagation();
+          a.href = url;
+          a.download = `${Date.now().toString(36)}.png`;
+          a.style.display = 'none';
+          (this.ctx.doc.body || this.ctx.doc.documentElement).appendChild(a);
+          a.click();
+          a.remove();
+          this.showTip(this.ctx.MSG.screenshot);
+          await sleep(500);
+          URL.revokeObjectURL(url);
+        });
+      } catch {}
+    }
+
+    checkCacheProgress() {
+      const buf = this.video.buffered;
+      if (!buf.length) return false;
+      this.cache.bufferedEnd = buf.end(buf.length - 1);
+      return this.cache.mode
+        ? this.cache.bufferedEnd > this.video.duration - 55
+        : buf.start(0) >= this.cache.playPos || this.cache.bufferedEnd > this.video.duration - 55;
+    }
+
+    onCacheProgress() {
+      if (!this.cache.cached) return;
+      if (this.checkCacheProgress()) this.finishCache();
+      else { this.video.currentTime = this.cache.bufferedEnd; this.video.pause(); }
+    }
+
+    startCache() {
+      if (this.isForcedLive() || !this.video || !this.hasFiniteDuration() || !confirm(this.ctx.MSG.cacheConfirm)) return;
+      this.seeker.cancel();
+      this.cache.mode = this.cache.cached = true;
+      this.video.pause();
+      this.cache.playPos = this.video.currentTime;
+      this.video.addEventListener('canplaythrough', this.cache.onCache);
+      this.video.addEventListener('play', this.cache.onPlay, true);
+      this.checkCacheProgress();
+      this.video.currentTime = this.cache.bufferedEnd;
+      this.showTip(this.ctx.MSG.cacheStart);
+    }
+
+    finishCache(silent = false) {
+      if (!this.cache.cached) return;
+      this.video.removeEventListener('canplaythrough', this.cache.onCache);
+      this.video.removeEventListener('play', this.cache.onPlay, true);
+      this.video.currentTime = this.cache.playPos;
+      this.cache.cached = false;
+      setTimeout(() => this.video.pause(), 33);
+      if (!silent) this.showTip(this.ctx.MSG.cacheEnd);
+    }
+
+    toggleCache() { this.cache.cached ? this.finishCache() : this.startCache(); }
+
+    playNext() {
+      this.showTip(this.ctx.MSG.nextMV);
+      if (!this.ctx.isTop) return this.ctx.win.top.postMessage({ id: 'h5ve:play-next' }, '*');
+      const scoped = this.ctx.config.flags?.scopedNextControl === true || this.adapter?.flags?.scopedNextControl === true;
+      if (this.callControl('next') || scoped || this.clickButton('next')) return;
+      if (this.ctx.config.isNumURL) goNextByNumberedUrl(this.ctx.loc);
+    }
+
+    isEventInPlayer(ev) {
+      const path = eventPath(ev);
+      if (path.includes(this.video)) return true;
+      const shell = this.shell;
+      return !!(shell && shell !== this.ctx.doc.body && shell !== this.ctx.doc.documentElement && path.some(n => n?.nodeType === 1 && containsDeep(shell, n)));
+    }
+
+    isEventOnVideoSurface(ev) {
+      if (!this.video) return false;
+      if (eventPath(ev).includes(this.video)) return true;
+      const r = this.video.getBoundingClientRect?.();
+      return !!(r && ev.clientX != null && ev.clientY != null && ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom);
+    }
+
+    shouldOverrideMiddleLinkActivation(ev) {
+      if (!this.ctx?.config?.flags?.middleClickVideoOverridesLink || !this.video) return false;
+      if (eventPath(ev).includes(this.video)) return true;
+      const t = ev?.target;
+      if (!t || t.nodeType !== 1) return false;
+      try { if (t.matches?.(LINK_SELECTOR) || t.closest?.(INTERACTIVE_SELECTOR)) return false; } catch { return false; }
+      const box = t.getBoundingClientRect?.();
+      const pic = this.video.getBoundingClientRect?.();
+      return !!(box && pic && pic.width >= 2 && pic.height >= 2 &&
+        Math.abs(box.left - pic.left) <= 2 && Math.abs(box.top - pic.top) <= 2 &&
+        Math.abs(box.width - pic.width) <= 2 && Math.abs(box.height - pic.height) <= 2);
+    }
+
+    isVisible() {
+      return isVisibleEnough(this.ctx.win, this.ctx.doc, this.video) &&
+        isVideoRendered(this.ctx.win, this.ctx.doc, this.video);
+    }
+
+    isConnected() {
+      if (!this.video) return false;
+      if (this.video.isConnected) return true;
+      const root = this.video.getRootNode?.();
+      return root === this.ctx.doc || !!root?.host?.isConnected;
+    }
+
+    destroy() {
+      clearTimeout(this._tipTimer);
+      this.seeker.cancel();
+      this.finishCache(true);
+      this.resetTemporarySpeed();
+      this.rotator.reset();
+      this.dropVolumeBoost();
+      for (const fn of this.cleanups.splice(0)) { try { fn(); } catch {} }
+      if (this.tip?.activeVideo === this.video) this.tip.stopTracking();
+      this.fullPage?.destroy();
+      if (this.ctx.currentSession === this) this.ctx.currentSession = null;
+    }
+  }
+
+  return { PlayerSession };
+})();
+
+// === ui/panel.css.js ===
+const mod_ui_panel_css = (() => {
+  const PANEL_CSS = `
+    .h5-enhanced-sidebar { --bg:#fff; --sf:#f6f7f9; --sf2:#eceef2; --bd:#e4e7ec; --bd2:#d3d8e0; --tx:#14161a; --mt:#6b7280; --ac:#2f6bff; --ac2:rgba(47,107,255,0.1); --hd:#b26a00; --hd2:#fff5e6; --dg:#e5484d; --dg2:rgba(229,72,77,0.1); position:fixed; top:0; right:0; width:min(680px,100vw); height:100%; background:var(--bg); box-shadow:-8px 0 32px rgba(15,23,42,0.18); z-index:2147483647; display:flex; flex-direction:column; transform:translateX(102%); transition:transform 0.3s cubic-bezier(0.25,0.8,0.25,1); font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif; color:var(--tx); text-align:left; box-sizing:border-box }
+    .h5-enhanced-sidebar.active { transform:translateX(0) }
+    .h5-enhanced-sidebar :is(*,*::before,*::after) { box-sizing:border-box }
+    .h5-sidebar-header { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding:16px 20px 14px; border-bottom:1px solid var(--bd); flex:none }
+    .h5-sidebar-title { margin:0; font-size:15px; font-weight:650 }
+    .h5-sidebar-subtitle { margin:2px 0 0; font-size:11.5px; color:var(--mt) }
+    .h5-sidebar-close { flex:none; width:28px; height:28px; margin:-2px -4px 0 0; border:1px solid transparent; border-radius:8px; background:none; color:var(--mt); font-size:18px; line-height:1; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; transition:background 0.15s,color 0.15s }
+    .h5-sidebar-close:hover { background:var(--dg2); color:var(--dg) }
+    .h5-tabs { display:flex; padding:10px 20px; border-bottom:1px solid var(--bd); flex:none }
+    .h5-tabs-inner { display:flex; gap:2px; padding:3px; width:100%; background:var(--sf); border-radius:10px }
+    .h5-tab { flex:1; height:28px; padding:0 12px; border:0; border-radius:8px; background:none; color:var(--mt); font:600 12.5px inherit; cursor:pointer; transition:background 0.15s,color 0.15s }
+    .h5-tab:hover { color:var(--tx) }
+    .h5-tab.active { background:var(--bg); color:var(--ac); box-shadow:0 1px 2px rgba(15,23,42,0.1) }
+    .h5-sidebar-body { flex:1; min-height:0; overflow-y:auto; padding:16px 20px 28px }
+    .h5-sidebar-body::-webkit-scrollbar { width:10px }
+    .h5-sidebar-body::-webkit-scrollbar-thumb { background:var(--bd2); border-radius:999px; border:3px solid var(--bg) }
+    .h5-card { border:1px solid var(--bd); border-radius:12px; background:var(--bg); margin:0 0 14px }
+    .h5-card-head { padding:12px 16px 10px; border-bottom:1px solid var(--bd) }
+    .h5-card-title { margin:0; font-size:11px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:var(--mt) }
+    .h5-card-hint { margin:3px 0 0; font-size:11.5px; color:var(--mt) }
+    .h5-card-body { padding:2px 16px }
+    .h5-card-body.h5-card-body-flush { padding:0 }
+    .h5-row { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:12px 0 }
+    .h5-row + .h5-row,.h5-hk-row + .h5-hk-row { border-top:1px solid var(--bd) }
+    .h5-row-text,.h5-hk-main { min-width:0 }
+    .h5-row-label { display:block; font-size:13px; font-weight:550 }
+    .h5-row-desc { display:block; margin-top:2px; font-size:11.5px; color:var(--mt) }
+    .h5-row-control { flex:none; display:flex; align-items:center; min-height:30px; gap:6px }
+    .h5-unit { flex:none; min-width:11px; font-size:11.5px; color:var(--mt) }
+    .h5-input { height:30px; width:78px; padding:0 8px; border:1px solid var(--bd2); border-radius:8px; background:var(--bg); color:var(--tx); font:13px inherit; text-align:center; outline:none; transition:border-color 0.15s,box-shadow 0.15s }
+    .h5-input:focus,.h5-select:focus,.h5-search:focus { border-color:var(--ac); box-shadow:0 0 0 3px var(--ac2) }
+    .h5-switch { appearance:none; -webkit-appearance:none; position:relative; flex:none; width:38px; height:22px; margin:0; border:1px solid var(--bd2); border-radius:999px; background:var(--sf2); cursor:pointer; outline:none; transition:background 0.18s,border-color 0.18s }
+    .h5-switch::after { content:""; position:absolute; top:2px; left:2px; width:16px; height:16px; border-radius:999px; background:#fff; box-shadow:0 1px 2px rgba(15,23,42,0.28); transition:transform 0.18s }
+    .h5-switch:checked { background:var(--ac); border-color:var(--ac) }
+    .h5-switch:checked::after { transform:translateX(16px) }
+    .h5-switch:focus-visible { box-shadow:0 0 0 3px var(--ac2) }
+    .h5-digit-grid { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; padding:10px 0 }
+    .h5-digit-cell { display:flex; align-items:center; gap:6px }
+    .h5-digit-key { font-size:11.5px; font-weight:600; color:var(--mt); width:12px; text-align:center; flex:none }
+    .h5-digit-cell .h5-input { width:100%; min-width:0; padding:0 4px }
+    .h5-btn { height:28px; padding:0 10px; border:1px solid var(--bd2); border-radius:8px; background:var(--bg); color:var(--tx); font:500 12px inherit; cursor:pointer; white-space:nowrap; transition:background 0.15s,border-color 0.15s,color 0.15s }
+    .h5-btn:hover { background:var(--sf) }
+    .h5-btn:disabled { opacity:0.45; cursor:default }
+    .h5-btn.is-danger { color:var(--dg); border-color:rgba(229,72,77,0.35); background:var(--dg2) }
+    .h5-toolbar { display:flex; align-items:center; gap:10px; padding:10px 16px; border-bottom:1px solid var(--bd) }
+    .h5-search { flex:1; min-width:0; height:30px; padding:0 10px; border:1px solid var(--bd2); border-radius:8px; background:var(--sf); color:var(--tx); font:12.5px inherit; outline:none; transition:border-color 0.15s,box-shadow 0.15s,background 0.15s }
+    .h5-search:focus { background:var(--bg) }
+    .h5-search-count,.h5-page-size-label { flex:none; font-size:11.5px; color:var(--mt); white-space:nowrap }
+    .h5-hk-nav { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 12px; padding:8px 16px; border-bottom:1px solid var(--bd); background:var(--sf) }
+    .h5-hk-nav-left,.h5-pager { display:flex; align-items:center; gap:8px; min-width:0 }
+    .h5-hk-head,.h5-hk-row { display:grid; align-items:center; gap:10px; grid-template-columns:42px minmax(200px,1.3fr) minmax(145px,1.05fr) 76px }
+    .h5-hk-head { padding:7px 16px; border-bottom:1px solid var(--bd) }
+    .h5-hk-head span { font-size:10.5px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:var(--mt) }
+    .h5-hk-head span:nth-child(1) { text-align:center }
+    .h5-hk-head span:nth-child(4) { text-align:right }
+    .h5-hk-body { padding:4px 8px 8px }
+    .h5-hk-row { padding:8px 8px; border-radius:8px }
+    .h5-hk-row:hover { background:var(--sf) }
+    .h5-hk-row.is-off :is(.h5-hk-main,.h5-hk-keys) { opacity:0.5 }
+    .h5-hk-toggle { display:flex; align-items:center; justify-content:center }
+    .h5-hk-name { display:flex; align-items:center; gap:6px; font-size:13px; font-weight:550; line-height:1.3 }
+    .h5-hk-name-text,.h5-chip-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+    .h5-badge { flex:none; padding:1px 6px; border-radius:999px; font-size:10px; font-weight:700; background:var(--sf2); color:var(--mt) }
+    .h5-badge.is-hold { background:var(--hd2); color:var(--hd) }
+    .h5-hk-desc { display:block; margin-top:2px; font-size:11.5px; color:var(--mt); line-height:1.35; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+    .h5-hk-desc.is-error,.h5-status.is-error { color:var(--dg) }
+    .h5-hk-keys { display:flex; flex-wrap:wrap; align-items:center; gap:5px; min-width:0 }
+    .h5-chip { display:inline-flex; align-items:center; gap:2px; max-width:100%; min-width:0; padding:2px 3px 2px 8px; border:1px solid var(--bd2); border-radius:999px; background:var(--bg); font-size:11.5px; color:var(--tx) }
+    .h5-chip.is-hold { border-color:rgba(178,106,0,0.35); background:var(--hd2); color:var(--hd) }
+    .h5-chip-label { font:11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace }
+    .h5-chip-x { flex:none; width:16px; height:16px; padding:0; border:0; border-radius:999px; background:none; color:currentColor; opacity:0.55; font-size:12px; line-height:1; cursor:pointer; display:inline-flex; align-items:center; justify-content:center }
+    .h5-chip-x:hover { opacity:1; background:var(--dg2); color:var(--dg) }
+    .h5-chip.is-recording { padding:2px 8px; border-style:dashed; border-color:var(--ac); background:var(--ac2); color:var(--ac); font-weight:600; cursor:pointer; font-family:inherit; animation:h5-pulse 1.4s ease-in-out infinite }
+    @keyframes h5-pulse { 0%,100% { opacity:1 } 50% { opacity:0.55 }  }
+    .h5-hk-empty { padding:22px 16px; text-align:center; color:var(--mt); font-size:12px }
+    .h5-page-size { display:inline-flex; align-items:center; gap:6px }
+    .h5-select { height:28px; padding:0 4px; border:1px solid var(--bd2); border-radius:8px; background:var(--bg); color:var(--tx); font:12px inherit; cursor:pointer; outline:none }
+    .h5-pager-info { min-width:48px; text-align:center; font-size:11.5px; color:var(--mt); font-variant-numeric:tabular-nums }
+    .h5-status { padding:0; font-size:11.5px; color:var(--ac); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+    .h5-status:empty { display:none }
+    .h5-status:not(:empty) { padding:7px 16px; border-bottom:1px solid var(--bd) }
+    .h5-enhanced-sidebar.is-capturing { user-select:none; -webkit-user-select:none }
+    .h5-enhanced-sidebar.is-capturing #panel-hotkeys .h5-card { border-color:var(--ac); box-shadow:0 0 0 3px var(--ac2); cursor:crosshair }
+    .h5-enhanced-sidebar.is-capturing #panel-hotkeys .h5-card :not(.is-danger) { cursor:crosshair }
+    .h5-enhanced-sidebar.is-capturing .h5-hk-row.is-capturing-row { background:var(--ac2) }
+    .h5-enhanced-sidebar.is-capturing .h5-btn.is-danger { cursor:pointer }
+    @media (prefers-color-scheme:dark) { .h5-enhanced-sidebar { --bg:#17181b; --sf:#1f2126; --sf2:#2a2d33; --bd:#2c2f35; --bd2:#3b3f47; --tx:#f2f3f5; --mt:#9aa1ad; --ac:#6c9bff; --ac2:rgba(108,155,255,0.16); --hd:#f0b25c; --hd2:rgba(240,178,92,0.14); --dg:#ff6b70; --dg2:rgba(255,107,112,0.14); color-scheme:dark; box-shadow:-8px 0 32px rgba(0,0,0,0.55) } .h5-tab.active { box-shadow:0 1px 2px rgba(0,0,0,0.45) }  }
+    @media (max-width:720px) { .h5-enhanced-sidebar { width:100vw } .h5-sidebar-body { padding:14px 14px 24px } .h5-tabs { padding:8px 14px } .h5-hk-head,.h5-hk-row { grid-template-columns:38px minmax(0,1.15fr) minmax(0,1fr) 72px; gap:8px }  }
+  `;
+
+  return { PANEL_CSS };
+})();
+
+// === ui/settings-panel.js ===
+const mod_ui_settings_panel = (() => {
+  const { DEFAULT_DIGIT_PERCENTS, SPECS, clamp, getDigitPercents, getSetting, normalizeSetting, setDigitPercents, setSetting } = mod_core_config;
+  const { appendNodes, clearChildren, containsDeep, h, stopEvent } = mod_core_dom;
+  const { getKeyCode, isModifierOnly, mouseDblKeyId, mouseKeyId } = mod_core_keys;
+  const { PANEL_CSS } = mod_ui_panel_css;
+
+  const DEFAULT_HOTKEY_PAGE_SIZE = 10;
+  const HOTKEY_PAGE_SIZES = [5, 10, 15, 20];
+
+  const GUARD_EVENTS = ['click', 'auxclick', 'contextmenu', 'dblclick'];
+  const DOUBLE_CLICK_CAPTURE_WINDOW = 350;
+  class SettingsPanel {
+    constructor(ctx, actions) {
+      this.ctx = ctx;
+      this.actions = actions;
+      this.sidebar = null;
+      this.started = false;
+      this.pendingOpen = false;
+      this.hotkeyTableBody = null;
+      this.hotkeyStatus = null;
+      this.hotkeyPageSize = DEFAULT_HOTKEY_PAGE_SIZE;
+      this.hotkeyPage = 1;
+      this.hotkeySearchQuery = '';
+      this.hotkeySearchInput = null;
+      this.hotkeyPagination = null;
+      this.hotkeyPageInfo = null;
+      this.hotkeyPrevButton = null;
+      this.hotkeyNextButton = null;
+      this.hotkeyResultInfo = null;
+      this.hotkeyPageSizeSelect = null;
+      this.boostDiagnostic = null;
+
+      this.captureActionId = null;
+      this.capturePendingCode = 0;
+      this.capturePendingPhysical = '';
+      this.captureButton = null;
+      this.captureCancelButton = null;
+      this.captureAddButton = null;
+      this.captureRow = null;
+      this.capturePrevious = null;
+      this.captureAppend = false;
+      this.captureChanged = false;
+      this.captureLeftClickTimer = null;
+      this._guardFn = null;
+      this._guardUntil = 0;
+      this._guardTimer = null;
+
+      this.onCaptureKeyDown = this.onCaptureKeyDown.bind(this);
+      this.onCaptureKeyPress = this.onCaptureKeyPress.bind(this);
+      this.onCaptureKeyUp = this.onCaptureKeyUp.bind(this);
+      this.onCaptureMouseDown = this.onCaptureMouseDown.bind(this);
+      this.onCaptureMouseUp = this.onCaptureMouseUp.bind(this);
+      this.onCaptureContextMenu = this.onCaptureContextMenu.bind(this);
+      this.onCaptureSelectStart = this.onCaptureSelectStart.bind(this);
+    }
+
+    getActionInfo(id) { return this.ctx.MSG?.hotkeyActions?.[id] || {}; }
+
+    setHotkeyStatus(msg, error = false) {
+      if (!this.hotkeyStatus) return;
+      this.hotkeyStatus.textContent = msg || '';
+      this.hotkeyStatus.classList.toggle('is-error', !!error);
+    }
+
+    getHotkeyEntries() {
+      return this.actions.getDefinitions().map(def => ({ type: 'action', definition: def }));
+    }
+
+    getEntrySearchText(entry) {
+      const id = entry?.definition?.id || '';
+      const info = this.getActionInfo(id);
+      const keys = this.actions.getConfiguredKeys(id);
+      const labels = keys.map(k => this.actions.formatKey(k) || k);
+      return [id, info.label, info.desc, ...keys, ...labels].map(v => String(v ?? '')).join(' ').toLocaleLowerCase();
+    }
+
+    getFilteredHotkeyEntries(query = this.hotkeySearchQuery) {
+      const terms = String(query ?? '').trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+      const entries = this.getHotkeyEntries();
+      if (!terms.length) return entries;
+      return entries.filter(e => {
+        const hay = this.getEntrySearchText(e);
+        return terms.every(t => hay.includes(t));
+      });
+    }
+
+    filterHotkeyEntries(query = this.hotkeySearchQuery) { return this.getFilteredHotkeyEntries(query); }
+
+    normalizeHotkeyPageSize(v) {
+      const n = Math.floor(Number(v));
+      return HOTKEY_PAGE_SIZES.includes(n) ? n : DEFAULT_HOTKEY_PAGE_SIZE;
+    }
+
+    setHotkeyPageSize(size) {
+      const next = this.normalizeHotkeyPageSize(size);
+      if (next === this.hotkeyPageSize) return false;
+      this.hotkeyPageSize = next;
+      this.hotkeyPage = 1;
+      if (this.hotkeyPageSizeSelect) this.hotkeyPageSizeSelect.value = String(next);
+      this.renderHotkeyRows();
+      return true;
+    }
+
+    getHotkeyPageCount(entries = this.getFilteredHotkeyEntries()) {
+      return Math.max(1, Math.ceil(entries.length / Math.max(1, this.hotkeyPageSize)));
+    }
+
+    getHotkeyPageEntries(entries = this.getFilteredHotkeyEntries()) {
+      const count = this.getHotkeyPageCount(entries);
+      this.hotkeyPage = clamp(Math.floor(Number(this.hotkeyPage) || 1), 1, count);
+      const start = (this.hotkeyPage - 1) * this.hotkeyPageSize;
+      return entries.slice(start, start + this.hotkeyPageSize);
+    }
+
+    setHotkeySearch(query) {
+      if (this.captureActionId) {
+        this.setHotkeyStatus(this.ctx.MSG.hotkeyCaptureInProgress, true);
+        return false;
+      }
+      this.hotkeySearchQuery = String(query ?? '');
+      this.hotkeyPage = 1;
+      if (this.hotkeySearchInput && this.hotkeySearchInput.value !== this.hotkeySearchQuery) {
+        this.hotkeySearchInput.value = this.hotkeySearchQuery;
+      }
+      this.renderHotkeyRows();
+      return true;
+    }
+
+    setHotkeyPage(page) {
+      if (this.captureActionId) {
+        this.setHotkeyStatus(this.ctx.MSG.hotkeyCaptureInProgress, true);
+        return false;
+      }
+      const n = Number(page);
+      this.hotkeyPage = Number.isFinite(n) ? clamp(Math.floor(n), 1, this.getHotkeyPageCount()) : 1;
+      this.renderHotkeyRows();
+      return true;
+    }
+
+    buildKeyChip(id, key, hold) {
+      const doc = this.ctx.doc;
+      const MSG = this.ctx.MSG;
+      const label = h(doc, 'span', { className: 'h5-chip-label', text: this.actions.formatKey(key) || String(key) });
+      const remove = h(doc, 'button', {
+        type: 'button',
+        className: 'h5-chip-x',
+        text: '\u00d7',
+        title: MSG.hotkeyRemoveShortcut,
+        'aria-label': `${MSG.hotkeyRemoveShortcut}: ${label.textContent}`
+      });
+      remove.addEventListener('click', ev => { ev.stopPropagation(); this.removeShortcut(id, key); });
+      return h(doc, 'span', { className: hold ? 'h5-chip is-hold' : 'h5-chip' }, [label, remove]);
+    }
+
+    buildHotkeyRows(entries = this.getHotkeyPageEntries()) {
+      const doc = this.ctx.doc;
+      const MSG = this.ctx.MSG;
+      const conflicts = this.actions.getConflicts();
+      return entries.map(entry => {
+        const def = entry?.type === 'action' ? entry.definition : entry;
+        if (!def) return null;
+        const id = def.id;
+        const enabled = this.actions.isEnabled(id);
+        const info = this.getActionInfo(id);
+        const keys = this.actions.getConfiguredKeys(id);
+        const hold = this.actions.isHoldAction(id);
+        const conflict = conflicts.find(c => c.id === id || c.winner === id);
+
+        const toggle = h(doc, 'input', {
+          type: 'checkbox', className: 'h5-switch', checked: enabled,
+          'aria-label': `${MSG.hotkeyEnabled}: ${info.label || id}`
+        });
+        toggle.addEventListener('change', () => this.toggleAction(id, toggle));
+
+        const descText = conflict ? `${info.desc || ''}${info.desc ? ' \u00b7 ' : ''}${MSG.hotkeyConflict}` : (info.desc || '');
+        const desc = h(doc, 'div', {
+          className: conflict ? 'h5-hk-desc is-error' : 'h5-hk-desc',
+          text: descText,
+          title: descText
+        });
+        const main = h(doc, 'div', { className: 'h5-hk-main' }, [
+          h(doc, 'div', { className: 'h5-hk-name' }, [
+            h(doc, 'span', { className: 'h5-hk-name-text', text: info.label || id, title: info.label || id }),
+            h(doc, 'span', { className: hold ? 'h5-badge is-hold' : 'h5-badge', text: hold ? MSG.hotkeyHoldBadge : MSG.hotkeyTapBadge })
+          ]),
+          desc
+        ]);
+
+        const recordBtn = h(doc, 'button', {
+          type: 'button', className: 'h5-chip is-recording', text: MSG.hotkeyRecording,
+          title: MSG.hotkeyRecording, 'aria-label': `${MSG.hotkeyRecording}: ${info.label || id}`
+        });
+        recordBtn.style.display = 'none';
+        recordBtn.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); });
+
+        const cancelBtn = h(doc, 'button', {
+          type: 'button', className: 'h5-btn is-danger', text: MSG.hotkeyCancel,
+          title: MSG.hotkeyRecordingCancel || MSG.hotkeyCancel
+        });
+        cancelBtn.style.display = 'none';
+        cancelBtn.addEventListener('click', () => this.cancelCapture());
+
+        const keyCell = h(doc, 'div', { className: 'h5-hk-keys' },
+          keys.length
+            ? keys.map(k => this.buildKeyChip(id, k, hold))
+            : [h(doc, 'span', { className: 'h5-hk-desc', text: enabled ? MSG.hotkeyUnassigned : MSG.hotkeyDisabled })]
+        );
+        const addBtn = h(doc, 'button', {
+          type: 'button', className: 'h5-btn', text: '+',
+          title: MSG.hotkeyAddShortcutTitle, 'aria-label': `${MSG.hotkeyAddShortcut}: ${info.label || id}`
+        });
+        addBtn.addEventListener('click', () => this.startCapture(id, recordBtn, cancelBtn, { append: true, addButton: addBtn }));
+        appendNodes(keyCell, [addBtn, recordBtn, cancelBtn]);
+
+        const resetBtn = h(doc, 'button', {
+          type: 'button', className: 'h5-btn', text: MSG.hotkeyReset,
+          title: `${MSG.hotkeyReset}: ${info.label || id}`
+        });
+        resetBtn.addEventListener('click', () => this.resetAction(id));
+
+        return h(doc, 'div', { className: enabled ? 'h5-hk-row' : 'h5-hk-row is-off' }, [
+          h(doc, 'div', { className: 'h5-hk-toggle' }, toggle),
+          main,
+          keyCell,
+          h(doc, 'div', { style: 'text-align:right;' }, resetBtn)
+        ]);
+      }).filter(Boolean);
+    }
+
+    renderHotkeyRows() {
+      if (!this.hotkeyTableBody) return;
+      const entries = this.getFilteredHotkeyEntries();
+      const pageCount = this.getHotkeyPageCount(entries);
+      const rows = this.buildHotkeyRows(this.getHotkeyPageEntries(entries));
+      clearChildren(this.hotkeyTableBody);
+      appendNodes(this.hotkeyTableBody, rows.length ? rows : [
+        h(this.ctx.doc, 'div', { className: 'h5-hk-empty', text: this.ctx.MSG.hotkeySearchEmpty })
+      ]);
+      if (this.hotkeyPageInfo) this.hotkeyPageInfo.textContent = `${this.hotkeyPage} / ${pageCount}`;
+      if (this.hotkeyResultInfo) this.hotkeyResultInfo.textContent = this.ctx.MSG.hotkeySearchResult.replace('%s', entries.length);
+      if (this.hotkeyPrevButton) this.hotkeyPrevButton.disabled = this.hotkeyPage <= 1;
+      if (this.hotkeyNextButton) this.hotkeyNextButton.disabled = this.hotkeyPage >= pageCount;
+    }
+
+    runMutation(fn, onFail) {
+      if (this.captureActionId) {
+        onFail?.();
+        this.setHotkeyStatus(this.ctx.MSG.hotkeyCaptureInProgress, true);
+        return;
+      }
+      if (!fn()) {
+        onFail?.();
+        const err = this.actions.getLastError();
+        this.setHotkeyStatus(err?.type === 'conflict' ? this.ctx.MSG.hotkeyConflict : this.ctx.MSG.hotkeyInvalid, true);
+        return;
+      }
+      this.actions.saveToStorage(this.ctx.GM);
+      this.renderHotkeyRows();
+      this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
+    }
+
+    toggleAction(id, checkbox) {
+      this.runMutation(() => this.actions.setEnabled(id, checkbox.checked), () => { checkbox.checked = this.actions.isEnabled(id); });
+    }
+
+    removeShortcut(id, key) { this.runMutation(() => this.actions.removeBinding(id, key)); }
+    resetAction(id) { this.runMutation(() => this.actions.resetAction(id)); }
+
+    resetAllHotkeys() {
+      if (this.captureActionId) this.cancelCapture();
+      this.actions.resetAll();
+      this.actions.saveToStorage(this.ctx.GM);
+      this.renderHotkeyRows();
+      this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
+    }
+
+    toggleCaptureListeners(add) {
+      const op = add ? 'addEventListener' : 'removeEventListener';
+      const w = this.ctx.win;
+      w[op]('keydown', this.onCaptureKeyDown, true);
+      w[op]('keypress', this.onCaptureKeyPress, true);
+      w[op]('keyup', this.onCaptureKeyUp, true);
+      w[op]('mousedown', this.onCaptureMouseDown, true);
+      w[op]('mouseup', this.onCaptureMouseUp, true);
+      w[op]('auxclick', this.onCaptureMouseUp, true);
+      w[op]('contextmenu', this.onCaptureContextMenu, true);
+      this.ctx.doc?.[op]?.('selectstart', this.onCaptureSelectStart, true);
+    }
+
+    startCapture(id, keyBtn, cancelBtn, { append = false, addButton = null } = {}) {
+      if (!this.actions.getDefinition(id) || !keyBtn || !cancelBtn) return;
+      if (this.captureActionId) {
+        this.setHotkeyStatus(this.ctx.MSG.hotkeyCaptureInProgress, true);
+        return;
+      }
+      this.captureAppend = !!append;
+      this.captureActionId = id;
+      this.capturePendingCode = 0;
+      this.capturePendingPhysical = '';
+      this.captureButton = keyBtn;
+      this.captureCancelButton = cancelBtn;
+      this.captureAddButton = addButton;
+      this.captureRow = keyBtn.closest?.('.h5-hk-row') || null;
+      this.capturePrevious = { hadCustom: this.actions.hasCustomBinding(id), keys: this.actions.getConfiguredKeys(id) };
+      this.captureChanged = false;
+      this.ctx.currentSession?.resetTemporarySpeed?.();
+      this.ctx.hotkeyCaptureActive = true;
+      this.sidebar?.classList?.add('is-capturing');
+      this.captureRow?.classList?.add('is-capturing-row');
+      try { this.ctx.win?.getSelection?.()?.removeAllRanges?.(); } catch {}
+      this.toggleCaptureListeners(true);
+      keyBtn.classList.add('recording');
+      keyBtn.textContent = this.ctx.MSG.hotkeyRecording;
+      keyBtn.style.display = 'inline-flex';
+      cancelBtn.style.display = 'inline-flex';
+      try { keyBtn.focus?.({ preventScroll: true }); } catch {}
+      if (addButton?.style) addButton.style.display = 'none';
+      this.setHotkeyStatus(this.ctx.MSG.hotkeyRecording);
+    }
+
+    clearLeftClickCapture() {
+      if (this.captureLeftClickTimer) {
+        clearTimeout(this.captureLeftClickTimer);
+        this.captureLeftClickTimer = null;
+      }
+    }
+
+    finishCapture(message = '') {
+      if (!this.captureActionId) return;
+      this.clearLeftClickCapture();
+      this.toggleCaptureListeners(false);
+      this.ctx.hotkeyCaptureActive = false;
+      this.sidebar?.classList?.remove('is-capturing');
+      this.captureRow?.classList?.remove('is-capturing-row');
+      this.captureActionId = null;
+      this.capturePendingCode = 0;
+      this.capturePendingPhysical = '';
+      this.captureButton = this.captureCancelButton = this.captureAddButton = this.captureRow = this.capturePrevious = null;
+      this.captureAppend = this.captureChanged = false;
+      if (this.hotkeySearchInput && this.hotkeySearchInput.value !== this.hotkeySearchQuery) {
+        this.hotkeySearchInput.value = this.hotkeySearchQuery;
+      }
+      this.renderHotkeyRows();
+      if (message) this.setHotkeyStatus(message);
+    }
+
+    cancelCapture() {
+      if (this.captureActionId && this.captureChanged) {
+        const prev = this.capturePrevious;
+        this.actions.setBindings(this.captureActionId, prev?.hadCustom ? prev.keys : null);
+        this.actions.saveToStorage(this.ctx.GM);
+      }
+      this.finishCapture(this.ctx.MSG.hotkeyCaptureCancelled);
+    }
+
+    commitCapturedKey(key) {
+      if (!this.captureActionId) return false;
+      const id = this.captureActionId;
+      const press = this.actions.getPressType(id);
+      let ok;
+      if (this.captureAppend) {
+        ok = this.actions.addBinding(id, key);
+      } else {
+        const kept = this.actions.getConfiguredKeys(id).filter(k => {
+          if (k === key) return false;
+          const owner = this.actions.getActionIdForKey(k, press);
+          return !!owner && owner !== id;
+        });
+        ok = this.actions.setBindings(id, kept.concat(key));
+      }
+      if (!ok) {
+        const err = this.actions.getLastError();
+        this.setHotkeyStatus(err?.type === 'conflict' ? this.ctx.MSG.hotkeyConflict : this.ctx.MSG.hotkeyInvalid, true);
+        return false;
+      }
+      this.captureChanged = true;
+      this.actions.saveToStorage(this.ctx.GM);
+      this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
+      return true;
+    }
+
+    onCaptureKeyDown(ev) {
+      if (!this.captureActionId) return;
+      stopEvent(ev);
+      this.clearLeftClickCapture();
+      if (ev.repeat || this.capturePendingCode) return;
+      const code = getKeyCode(ev);
+      if (!code || isModifierOnly(ev, code)) {
+        this.setHotkeyStatus(this.ctx.MSG.hotkeyInvalid, true);
+        return;
+      }
+      const key = this.actions.keyId(ev);
+      if (!this.commitCapturedKey(key)) return;
+      this.capturePendingCode = code;
+      this.capturePendingPhysical = typeof ev.code === 'string' ? ev.code : '';
+      if (this.captureButton) {
+        this.captureButton.textContent = `${this.actions.formatKey(key)} (${this.ctx.MSG.hotkeyRelease})`;
+      }
+    }
+
+    onCaptureKeyPress(ev) { if (this.captureActionId) stopEvent(ev); }
+
+    onCaptureKeyUp(ev) {
+      if (!this.captureActionId) return;
+      stopEvent(ev);
+      if ((this.capturePendingCode && getKeyCode(ev) === this.capturePendingCode) ||
+          (this.capturePendingPhysical && ev.code === this.capturePendingPhysical)) {
+        this.finishCapture(this.ctx.MSG.hotkeySaved);
+      }
+    }
+
+    isCaptureEscapeControl(target) {
+      if (!target) return false;
+      if (this.captureCancelButton && containsDeep(this.captureCancelButton, target)) return true;
+      if (!containsDeep(this.sidebar, target)) return false;
+      try { return !!target.closest?.('.h5-sidebar-close, .h5-tab'); } catch { return false; }
+    }
+
+    isCaptureControl(target) {
+      if (this.captureActionId) return this.isCaptureEscapeControl(target);
+      if (!target || !containsDeep(this.sidebar, target)) return false;
+      if (this.captureButton && containsDeep(this.captureButton, target)) return false;
+      try { return !!target.closest?.('button, input, select, textarea, a, label'); } catch { return false; }
+    }
+
+    onCaptureSelectStart(ev) {
+      if (this.captureActionId) stopEvent(ev);
+    }
+
+    onCaptureMouseDown(ev) {
+      if (!this.captureActionId) return;
+      const t = ev.target || null;
+
+      if (this.isCaptureEscapeControl(t)) return;
+      stopEvent(ev);
+      try { this.ctx.win?.getSelection?.()?.removeAllRanges?.(); } catch {}
+      const button = Number(ev.button);
+      const key = mouseKeyId(button);
+      if (key === null) {
+        this.setHotkeyStatus(this.ctx.MSG.hotkeyMouseUnsupported || this.ctx.MSG.hotkeyInvalid, true);
+        return;
+      }
+
+      if (button === 0 && !this.actions.isHoldAction(this.captureActionId)) {
+        this.guardCaptureClick();
+        if (this.captureLeftClickTimer) {
+          this.clearLeftClickCapture();
+          const dblKey = mouseDblKeyId(0);
+          if (this.commitCapturedKey(dblKey)) {
+            this.finishCapture(this.ctx.MSG.hotkeySaved);
+          } else if (this.captureButton) {
+            this.captureButton.textContent = this.ctx.MSG.hotkeyRecording;
+          }
+          return;
+        }
+        if (this.captureButton) {
+          this.captureButton.textContent = this.ctx.MSG.hotkeyRecordingDoubleClick || this.ctx.MSG.hotkeyRecording;
+        }
+        this.setHotkeyStatus(this.ctx.MSG.hotkeyLeftClickPending || this.ctx.MSG.hotkeyRecording);
+        this.captureLeftClickTimer = setTimeout(() => {
+          this.captureLeftClickTimer = null;
+          if (!this.captureActionId) return;
+          if (this.commitCapturedKey(key)) {
+            this.finishCapture(this.ctx.MSG.hotkeySaved);
+          } else if (this.captureButton) {
+            this.captureButton.textContent = this.ctx.MSG.hotkeyRecording;
+          }
+        }, DOUBLE_CLICK_CAPTURE_WINDOW);
+        this.captureLeftClickTimer?.unref?.();
+        return;
+      }
+
+      this.clearLeftClickCapture();
+      this.guardCaptureClick();
+      if (this.commitCapturedKey(key)) {
+        this.finishCapture(this.ctx.MSG.hotkeySaved);
+      }
+    }
+
+    guardCaptureClick() {
+      this._guardUntil = Date.now() + 450;
+      if (this._guardFn) return;
+      this._guardFn = ev => {
+        if (this.captureActionId && this.isCaptureEscapeControl(ev.target)) return;
+        if (Date.now() > this._guardUntil) return this.releaseCaptureClickGuard();
+        stopEvent(ev);
+      };
+      for (const type of GUARD_EVENTS) this.ctx.win.addEventListener(type, this._guardFn, true);
+      this._guardTimer = setTimeout(() => this.releaseCaptureClickGuard(), 500);
+      this._guardTimer?.unref?.();
+    }
+
+    releaseCaptureClickGuard() {
+      clearTimeout(this._guardTimer);
+      if (this._guardFn) {
+        for (const type of GUARD_EVENTS) this.ctx.win.removeEventListener(type, this._guardFn, true);
+      }
+      this._guardFn = this._guardTimer = null;
+    }
+
+    onCaptureMouseUp(ev) {
+      if (this.captureActionId && !this.isCaptureEscapeControl(ev?.target)) stopEvent(ev);
+    }
+    onCaptureContextMenu(ev) {
+      if (this.captureActionId && !this.isCaptureEscapeControl(ev?.target)) stopEvent(ev);
+    }
+    onCaptureBlur() { return false; }
+
+    describeVolumeBoost() {
+      const MSG = this.ctx.MSG;
+      const session = this.ctx.currentSession;
+      if (!session?.video) return MSG.volumeBoostDiagNone;
+      const b = session.volumeBoost;
+      if (b?.isUnavailable) {
+        if (b.reason === 'graph') return MSG.volumeBoostDiagOwned;
+        if (b.reason === 'context') return MSG.volumeBoostDiagContext;
+        return MSG.volumeBoostDiagUnsupported;
+      }
+      if (session.boostedLevel > 1) return MSG.volumeBoostDiagActive;
+      try { if (session.canBoostMediaSource?.() === false) return MSG.volumeBoostDiagCrossOrigin; } catch {}
+      if (session.pendingBoostLevel > 1) return MSG.volumeBoostDiagPending;
+      return MSG.volumeBoostDiagReady;
+    }
+
+    refreshVolumeBoostDiagnostic() {
+      if (!this.boostDiagnostic) return;
+      const msg = this.describeVolumeBoost() || '';
+      this.boostDiagnostic.textContent = msg;
+      this.boostDiagnostic.style.display = msg ? 'block' : 'none';
+    }
+
+    init() {
+      if (this.sidebar || !this.ctx.doc.body) return;
+      this.ctx.addStyle(PANEL_CSS);
+      const doc = this.ctx.doc;
+      const MSG = this.ctx.MSG;
+      const GM = this.ctx.GM;
+
+      const text = (tag, className, content) => h(doc, tag, { className, text: content });
+      const row = (label, desc, controls, cls = '') => h(doc, 'div', { className: cls ? `h5-row ${cls}` : 'h5-row' }, [
+        h(doc, 'div', { className: 'h5-row-text' }, [
+          text('span', 'h5-row-label', label),
+          desc ? text('span', 'h5-row-desc', desc) : null
+        ]),
+        h(doc, 'div', { className: 'h5-row-control' }, controls)
+      ]);
+      const card = (title, hint, children, bodyCls = 'h5-card-body') => h(doc, 'section', { className: 'h5-card' }, [
+        h(doc, 'div', { className: 'h5-card-head' }, [
+          text('h4', 'h5-card-title', title),
+          hint ? text('p', 'h5-card-hint', hint) : null
+        ]),
+        h(doc, 'div', { className: bodyCls }, children)
+      ]);
+      const numRow = (id, specName, label, desc, unitText, onCommit) => {
+        const spec = SPECS[specName];
+        const input = h(doc, 'input', {
+          type: 'number', id, className: 'h5-input', value: getSetting(GM, specName),
+          min: String(spec.min), max: String(spec.max), step: String(spec.step), 'aria-label': label
+        });
+        input.addEventListener('change', () => {
+          const val = normalizeSetting(specName, input.value);
+          input.value = val;
+          setSetting(GM, specName, val);
+          onCommit?.(val);
+        });
+        return row(label, desc, [input, text('span', 'h5-unit', unitText)]);
+      };
+      const switchRow = (id, key, label, desc, onCommit) => {
+        const box = h(doc, 'input', {
+          type: 'checkbox', id, className: 'h5-switch',
+          checked: GM.getValue(key, true) !== false, 'aria-label': label
+        });
+        box.addEventListener('change', () => {
+          GM.setValue(key, box.checked);
+          onCommit?.(box.checked);
+        });
+        return row(label, desc, [box, text('span', 'h5-unit', '')], 'h5-row-switch');
+      };
+
+      this.boostDiagnostic = text('p', 'h5-row-desc', '');
+      const playbackCard = card(MSG.settingsPlayback, null, [
+        numRow('input-default-rate', 'defaultRate', MSG.defaultRateLabel, MSG.defaultRateHint, 'x', () => this.ctx.currentSession?.applyDefaultRate?.()),
+        switchRow('checkbox-remember-rate', 'rememberRate', MSG.rememberRate, MSG.rememberRateHint, on => { if (on) this.ctx.currentSession?.restoreRememberedRate?.(0); }),
+        numRow('input-volume-limit', 'volumeLimit', MSG.volumeLimitLabel, MSG.volumeLimitHint, '%', () => this.ctx.currentSession?.applyVolumeLimit?.()),
+        switchRow('checkbox-remember-volume', 'rememberVolume', MSG.rememberVolume, null, on => { if (on) this.ctx.currentSession?.restoreRememberedVolume?.(0); }),
+        this.boostDiagnostic
+      ]);
+
+      const controlsCard = card(MSG.settingsControls, null, [
+        numRow('input-longpress-rate', 'longPressRate', MSG.longPressRateLabel, null, 'x'),
+        numRow('input-volume-step', 'volumeStep', MSG.volumeStepLabel, null, '%'),
+        numRow('input-seek-seconds', 'seekSeconds', MSG.seekSecondsLabel, null, 's'),
+        numRow('input-seek-large-seconds', 'seekLargeSeconds', MSG.seekLargeSecondsLabel, null, 's')
+      ]);
+
+      const digitPercents = getDigitPercents(GM);
+      const digitCells = digitPercents.map((val, d) => {
+        const input = h(doc, 'input', {
+          type: 'number', id: `input-digit-seek-${d}`, className: 'h5-input', value: val,
+          min: '0', max: '100', step: '1', 'aria-label': MSG.digitSeekPercentLabel.replace('%s', d)
+        });
+        input.addEventListener('change', () => {
+          const next = normalizeSetting('digitPercent', input.value, DEFAULT_DIGIT_PERCENTS[d]);
+          input.value = next;
+          digitPercents[d] = next;
+          setDigitPercents(GM, digitPercents);
+        });
+        return h(doc, 'div', { className: 'h5-digit-cell' }, [text('span', 'h5-digit-key', String(d)), input]);
+      });
+      const digitCard = card(MSG.settingsDigits, MSG.digitSeekPercentHint, [h(doc, 'div', { className: 'h5-digit-grid' }, digitCells)]);
+      const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, controlsCard, digitCard]);
+
+      this.hotkeyStatus = h(doc, 'div', { className: 'h5-status', 'aria-live': 'polite' });
+      this.hotkeySearchInput = h(doc, 'input', {
+        type: 'search', id: 'input-hotkey-search', className: 'h5-search',
+        placeholder: MSG.hotkeySearchPlaceholder, 'aria-label': MSG.hotkeySearchLabel
+      });
+      this.hotkeyResultInfo = h(doc, 'span', { className: 'h5-search-count', 'aria-live': 'polite' });
+      this.hotkeyTableBody = h(doc, 'div', { className: 'h5-hk-body', role: 'group' });
+      this.hotkeyPrevButton = h(doc, 'button', { type: 'button', id: 'button-hotkey-previous', className: 'h5-btn', text: MSG.hotkeyPreviousPage, disabled: true });
+      this.hotkeyPageInfo = h(doc, 'span', { id: 'hotkey-page-info', className: 'h5-pager-info', 'aria-live': 'polite', text: '1 / 1' });
+      this.hotkeyNextButton = h(doc, 'button', { type: 'button', id: 'button-hotkey-next', className: 'h5-btn', text: MSG.hotkeyNextPage, disabled: true });
+      this.hotkeyPagination = h(doc, 'div', { className: 'h5-pager' }, [this.hotkeyPrevButton, this.hotkeyPageInfo, this.hotkeyNextButton]);
+      this.hotkeyPageSizeSelect = h(doc, 'select', {
+        id: 'select-hotkey-page-size', className: 'h5-select', 'aria-label': MSG.hotkeyPageSizeLabel
+      }, HOTKEY_PAGE_SIZES.map(s => {
+        const opt = h(doc, 'option', { value: String(s), text: String(s) });
+        if (s === this.hotkeyPageSize) opt.selected = true;
+        return opt;
+      }));
+      this.hotkeyPageSizeSelect.value = String(this.hotkeyPageSize);
+      this.hotkeyPageSizeSelect.addEventListener('change', () => this.setHotkeyPageSize(this.hotkeyPageSizeSelect.value));
+      this.hotkeySearchInput.addEventListener('input', () => this.setHotkeySearch(this.hotkeySearchInput.value));
+      this.hotkeyPrevButton.addEventListener('click', () => this.setHotkeyPage(this.hotkeyPage - 1));
+      this.hotkeyNextButton.addEventListener('click', () => this.setHotkeyPage(this.hotkeyPage + 1));
+
+      const resetAllBtn = h(doc, 'button', { type: 'button', className: 'h5-btn is-danger', text: MSG.hotkeyResetAll });
+      resetAllBtn.addEventListener('click', () => this.resetAllHotkeys());
+
+      const hotkeyCard = card(MSG.tabHotkeys, MSG.hotkeyHint, [
+        h(doc, 'div', { className: 'h5-toolbar' }, [this.hotkeySearchInput, this.hotkeyResultInfo]),
+        h(doc, 'div', { className: 'h5-hk-nav' }, [
+          h(doc, 'div', { className: 'h5-hk-nav-left' }, [
+            this.hotkeyPagination,
+            h(doc, 'label', { className: 'h5-page-size' }, [text('span', 'h5-page-size-label', MSG.hotkeyPageSize), this.hotkeyPageSizeSelect])
+          ]),
+          resetAllBtn
+        ]),
+        this.hotkeyStatus,
+        h(doc, 'div', { className: 'h5-hk-head' }, [
+          text('span', '', MSG.hotkeyEnabled),
+          text('span', '', MSG.hotkeyAction),
+          text('span', '', MSG.hotkeyShortcut),
+          text('span', '', MSG.hotkeyOperation)
+        ]),
+        this.hotkeyTableBody
+      ], 'h5-card-body h5-card-body-flush');
+      const panelHotkeys = h(doc, 'div', { id: 'panel-hotkeys', style: 'display:none;' }, [hotkeyCard]);
+
+      const closeBtn = h(doc, 'button', { type: 'button', className: 'h5-sidebar-close', text: '\u00d7', 'aria-label': 'Close' });
+      const tabSettings = h(doc, 'button', { type: 'button', className: 'h5-tab active', text: MSG.tabSettings });
+      const tabHotkeys = h(doc, 'button', { type: 'button', className: 'h5-tab', text: MSG.tabHotkeys });
+      const switchTab = showHotkeys => {
+        if (!showHotkeys && this.captureActionId) this.cancelCapture();
+        tabHotkeys.classList.toggle('active', showHotkeys);
+        tabSettings.classList.toggle('active', !showHotkeys);
+        panelHotkeys.style.display = showHotkeys ? 'block' : 'none';
+        panelSettings.style.display = showHotkeys ? 'none' : 'block';
+      };
+      closeBtn.addEventListener('click', () => {
+        if (this.captureActionId) this.cancelCapture();
+        this.sidebar.classList.remove('active');
+      });
+      tabSettings.addEventListener('click', () => switchTab(false));
+      tabHotkeys.addEventListener('click', () => switchTab(true));
+
+      this.sidebar = h(doc, 'div', { className: 'h5-enhanced-sidebar' }, [
+        h(doc, 'div', { className: 'h5-sidebar-header' }, [
+          h(doc, 'div', {}, [text('h3', 'h5-sidebar-title', MSG.settingsTitle), text('p', 'h5-sidebar-subtitle', MSG.settingsSubtitle)]),
+          closeBtn
+        ]),
+        h(doc, 'div', { className: 'h5-tabs' }, [h(doc, 'div', { className: 'h5-tabs-inner' }, [tabSettings, tabHotkeys])]),
+        h(doc, 'div', { className: 'h5-sidebar-body' }, [panelSettings, panelHotkeys])
+      ]);
+      doc.body.appendChild(this.sidebar);
+      switchTab(false);
+      this.renderHotkeyRows();
+    }
+
+    open() {
+      if (!this.ctx.doc.body) {
+        if (!this.pendingOpen) {
+          this.pendingOpen = true;
+          this.ctx.doc.addEventListener('DOMContentLoaded', () => { this.pendingOpen = false; this.open(); }, { once: true });
+        }
+        return;
+      }
+      this.init();
+      this.sidebar?.classList.add('active');
+      this.refreshVolumeBoostDiagnostic();
+    }
+
+    start() {
+      if (this.started || !this.ctx.isTop) return;
+      this.started = true;
+      this.ctx.bus.on('openSettingsPanel', () => this.open());
+      this.ctx.GM.registerMenuCommand(this.ctx.MSG.menuSettings, () => this.ctx.bus.emit('openSettingsPanel'));
+    }
+  }
+
+  SettingsPanel.DEFAULT_HOTKEY_PAGE_SIZE = DEFAULT_HOTKEY_PAGE_SIZE;
+  SettingsPanel.HOTKEY_PAGE_SIZES = HOTKEY_PAGE_SIZES;
+
+  return { SettingsPanel };
+})();
+
+// ============================================================================
+// Entry: main.js
+// ============================================================================
+const { AdapterRegistry } = mod_adapters_index;
+const { RuntimeContext } = mod_core_context;
+const { PlayerPopupGuard } = mod_core_popup_guard;
+const { VideoRegistry } = mod_core_video_registry;
+const { ActionRegistry } = mod_input_actions;
+const { FrameBridge } = mod_input_frame_bridge;
+const { HotkeyManager } = mod_input_hotkeys;
+const { PlayerSession } = mod_player_session;
+const { SettingsPanel } = mod_ui_settings_panel;
+
+const bootstrap = (ctx = new RuntimeContext()) => {
+  let started = false;
+
+  const start = () => {
+    if (started || ctx.isVerificationPage()) return;
+    started = true;
+    ctx.startUrlWatcher();
+
+    const actions = new ActionRegistry(ctx);
+    const adapters = new AdapterRegistry(ctx, actions);
+    const activeAdapter = adapters.apply();
+    actions.loadFromStorage(ctx.GM);
+
+    const frameBridge = new FrameBridge(ctx);
+    ctx.frameBridge = frameBridge;
+    frameBridge.start();
+
+    const popupGuard = new PlayerPopupGuard(ctx);
+    ctx.popupGuard = popupGuard;
+    popupGuard.start();
+
+    const hotkeys = new HotkeyManager(ctx, actions, () => ctx.currentSession);
+    ctx.hotkeys = hotkeys;
+    hotkeys.start();
+
+    const settingsPanel = new SettingsPanel(ctx, actions);
+    settingsPanel.start();
+
+    const registry = new VideoRegistry(ctx);
+    const activateVideo = video => {
+      if (ctx.currentSession?.video === video) {
+        registry.activeVideo = video;
+        return true;
+      }
+      registry.activeVideo = null;
+      try {
+        ctx.currentSession?.destroy();
+        ctx.currentSession = null;
+        ctx.currentSession = new PlayerSession(ctx, video, activeAdapter);
+        registry.activeVideo = video;
+        return true;
+      } catch (err) {
+        ctx.currentSession = null;
+        ctx.debug('player session init failed; will retry:', err);
+        return false;
+      }
+    };
+
+    ctx.bus.on('activateVideo', activateVideo);
+    ctx.bus.on('resolveVideoSession', () => registry.scan());
+    registry.start(activateVideo);
+    ctx.logInit();
+  };
+
+  if (ctx.isVerificationPage()) return ctx;
+  if (ctx.doc.documentElement) {
+    start();
+  } else {
+    const MO = ctx.win.MutationObserver || MutationObserver;
+    const obs = new MO(() => {
+      if (!ctx.doc.documentElement) return;
+      obs.disconnect();
+      start();
+    });
+    obs.observe(ctx.doc, { childList: true });
+  }
+  return ctx;
+};
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  bootstrap();
+}
+})();
