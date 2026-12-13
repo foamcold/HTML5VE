@@ -8,6 +8,29 @@ const DOUBLE_CLICK_WINDOW = 300;
 const CLICK_DRAG_TOLERANCE = 24;
 const STRONG_CONTROL_SEL =
   'input, progress, textarea, select, button, label, summary, option, fieldset, a[href], area[href], [contenteditable]:not([contenteditable="false"]), [aria-haspopup], [aria-valuenow], [aria-valuemin], [aria-expanded]';
+const CONTROL_BAR_SEL = [
+  '.ytp-chrome-bottom',
+  '.ytp-chrome-top',
+  '.ytp-chrome-controls',
+  '.ytp-progress-bar-container',
+  '.bpx-player-control-wrap',
+  '.bpx-player-control-entity',
+  '.bpx-player-control-top',
+  '.bpx-player-control-bottom',
+  '.bpx-player-sending-area',
+  '.bpx-player-sending-bar',
+  '.vjs-control-bar',
+  '.dplayer-controller',
+  '.art-bottom',
+  '.xgplayer-controls',
+  '.plyr__controls',
+  '.jw-controlbar',
+  '.fp-controls',
+  '.fluid_controls_container',
+  '.txp_bottom',
+  'media-control-bar',
+  '.vds-controls-group'
+].join(', ');
 const SEMANTIC_CONTROL_SEL = `${STRONG_CONTROL_SEL}, [role], [tabindex]`;
 const JS_HANDLER_RE = /^on(?:mouse|pointer|touch|click)/i;
 const DATASET_CTRL_RE = /^(?:btn|button|slider|progress|volume|danmaku|toolbar|tooltip|menu|skipAd|adSkip)|(?:Btn|Button|Slider|ControlBtn)$/i;
@@ -314,6 +337,7 @@ export class MouseHotkeyManager {
     if (!surface || !node || this.isPictureLayer(node, surface)) return false;
     const r = rectOf(node);
     if (!r || r.width < surface.width * 0.5) return false;
+    if (r.top >= surface.bottom - 1 || r.bottom <= surface.top + 1) return false;
     return r.top >= surface.top + surface.height * 0.55 || r.bottom <= surface.top + surface.height * 0.45;
   }
 
@@ -376,6 +400,7 @@ export class MouseHotkeyManager {
       }
       if (node === shell || node === body || node === docEl) break;
       if (matches(node, STRONG_CONTROL_SEL)) return true;
+      if (!allowControlBar && matches(node, CONTROL_BAR_SEL)) return true;
       if (isOverlayInteractiveNode(node, { win: this.ctx.win, video, shell })) return true;
     }
 
@@ -424,13 +449,12 @@ export class MouseHotkeyManager {
   }
 
   allowsOnControls(key, button = -1) {
+    // Left button drives player controls and uses single-click play/pause takeover;
+    // never let it bypass control bar strips even if an allowOnControls action (e.g. webFullscreen)
+    // is bound to left-click or double-click left.
+    if (button === 0) return false;
     const id = this.hotkeys.actions.getActionIdForKey(key, 'tap') || this.hotkeys.actions.getActionIdForKey(key, 'hold');
-    if (id && this.hotkeys.actions.definitions.get(id)?.allowOnControls) return true;
-    if (button === 0) {
-      const dblId = this.hotkeys.actions.getActionIdForKey(mouseDblKeyId(0), 'tap');
-      if (dblId && this.hotkeys.actions.definitions.get(dblId)?.allowOnControls) return true;
-    }
-    return false;
+    return !!(id && this.hotkeys.actions.definitions.get(id)?.allowOnControls);
   }
 
   shouldTakeOverLeftHold(button, res) {

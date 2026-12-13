@@ -694,3 +694,152 @@ test('frame-bridge: announces only after session exists and forwards allowed hot
   pBridge.stop(); pHotkeys.stop();
   cBridge.stop(); cHotkeys.stop();
 });
+
+test('mouse-hotkeys: left-click on YouTube/Bilibili control bar background never leaks to playPause even when webFullscreen is bound to double-click left', async () => {
+  // 1. YouTube player with webFullscreen rebound to Double-Click Left
+  const ytEnv = createEnv({ href: 'https://www.youtube.com/watch?v=test123' });
+  const ytCtx = new RuntimeContext({ win: ytEnv.win, doc: ytEnv.doc, loc: ytEnv.loc, GM: ytEnv.gm });
+  const ytActions = new ActionRegistry(ytCtx);
+  ytActions.removeBinding('fullscreen', mouseDblKeyId(0));
+  assert.equal(ytActions.addBinding('webFullscreen', mouseDblKeyId(0)), true);
+
+  const ytCalls = [];
+  const moviePlayer = ytEnv.doc.createElement('div');
+  moviePlayer.id = 'movie_player';
+  moviePlayer.className = 'html5-video-player';
+  moviePlayer._rect = { left: 16, top: 68, right: 889, bottom: 559, width: 873, height: 491 };
+  const ytVideo = ytEnv.doc.createElement('video');
+  ytVideo._rect = { left: 16, top: 68, right: 889, bottom: 559, width: 873, height: 491 };
+  ytVideo.paused = false;
+
+  const chromeBottom = ytEnv.doc.createElement('div');
+  chromeBottom.className = 'ytp-chrome-bottom';
+  chromeBottom._rect = { left: 28, top: 500, right: 877, bottom: 559, width: 849, height: 59 };
+  const chromeControls = ytEnv.doc.createElement('div');
+  chromeControls.className = 'ytp-chrome-controls';
+  chromeControls._rect = { left: 28, top: 503, right: 877, bottom: 559, width: 849, height: 56 };
+  const leftControls = ytEnv.doc.createElement('div');
+  leftControls.className = 'ytp-left-controls';
+  leftControls._rect = { left: 28, top: 503, right: 629, bottom: 559, width: 601, height: 56 };
+  chromeControls.appendChild(leftControls);
+  chromeBottom.appendChild(chromeControls);
+  moviePlayer.appendChild(ytVideo);
+  moviePlayer.appendChild(chromeBottom);
+  ytEnv.doc.body.appendChild(moviePlayer);
+
+  const ytSession = {
+    video: ytVideo,
+    shell: moviePlayer,
+    isConnected: () => true,
+    isVisible: () => true,
+    beginHoldSpeed() {},
+    armHoldSpeed() { ytCalls.push('holdSpeed'); },
+    endHoldSpeed() {},
+    resetTemporarySpeed() {},
+    playPause() { ytCalls.push('playPause'); },
+    webFullscreenAction() { ytCalls.push('webFullscreen'); return true; }
+  };
+  const ytHotkeys = new HotkeyManager(ytCtx, ytActions, () => ytSession);
+  ytHotkeys.start();
+
+  // Clicking empty strip in .ytp-left-controls & .ytp-chrome-controls must NOT be intercepted or pause video
+  for (const target of [leftControls, chromeControls, chromeBottom]) {
+    const down = { type: 'pointerdown', button: 0, clientX: 450, clientY: 552, target };
+    target.dispatchEvent(down);
+    assert.equal(down.defaultPrevented, false);
+    target.dispatchEvent({ type: 'pointerup', button: 0, clientX: 450, clientY: 552, target });
+  }
+  await new Promise(r => setTimeout(r, 260));
+  assert.deepEqual(ytCalls, []);
+
+  // Middle click on overlay control bar still triggers webFullscreen
+  const midEv = { type: 'pointerdown', button: 1, clientX: 450, clientY: 552, target: chromeControls };
+  chromeControls.dispatchEvent(midEv);
+  assert.equal(midEv.defaultPrevented, true);
+  assert.deepEqual(ytCalls, ['webFullscreen']);
+
+  // Double-click left on actual video surface still triggers webFullscreen cleanly (zero playPause)
+  ytCalls.length = 0;
+  ytVideo.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 400, clientY: 250, target: ytVideo });
+  ytVideo.dispatchEvent({ type: 'pointerup', button: 0, clientX: 400, clientY: 250, target: ytVideo });
+  ytVideo.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 400, clientY: 250, target: ytVideo });
+  ytVideo.dispatchEvent({ type: 'pointerup', button: 0, clientX: 400, clientY: 250, target: ytVideo });
+  await new Promise(r => setTimeout(r, 260));
+  assert.deepEqual(ytCalls, ['webFullscreen']);
+  ytHotkeys.stop();
+
+  // 2. Bilibili player with control-wrap, control-bottom, wide center & below-video sending-bar
+  const biliEnv = createEnv({ href: 'https://www.bilibili.com/video/BV1test' });
+  const biliCtx = new RuntimeContext({ win: biliEnv.win, doc: biliEnv.doc, loc: biliEnv.loc, GM: biliEnv.gm });
+  const biliActions = new ActionRegistry(biliCtx);
+  biliActions.removeBinding('fullscreen', mouseDblKeyId(0));
+  biliActions.addBinding('webFullscreen', mouseDblKeyId(0));
+
+  const biliCalls = [];
+  const biliPlayer = biliEnv.doc.createElement('div');
+  biliPlayer.id = 'bilibili-player';
+  biliPlayer._rect = { left: 40, top: 100, right: 1320, bottom: 866, width: 1280, height: 766 };
+  const videoArea = biliEnv.doc.createElement('div');
+  videoArea.className = 'bpx-player-video-area';
+  videoArea._rect = { left: 40, top: 100, right: 1320, bottom: 820, width: 1280, height: 720 };
+  const biliVideo = biliEnv.doc.createElement('video');
+  biliVideo._rect = { left: 40, top: 100, right: 1320, bottom: 820, width: 1280, height: 720 };
+  biliVideo.paused = false;
+
+  const ctrlWrap = biliEnv.doc.createElement('div');
+  ctrlWrap.className = 'bpx-player-control-wrap';
+  ctrlWrap._rect = { left: 40, top: 765, right: 1320, bottom: 820, width: 1280, height: 55 };
+  const ctrlEntity = biliEnv.doc.createElement('div');
+  ctrlEntity.className = 'bpx-player-control-entity';
+  ctrlEntity._rect = { left: 40, top: 785, right: 1320, bottom: 820, width: 1280, height: 35 };
+  const ctrlBottom = biliEnv.doc.createElement('div');
+  ctrlBottom.className = 'bpx-player-control-bottom';
+  ctrlBottom._rect = { left: 40, top: 785, right: 1320, bottom: 820, width: 1280, height: 35 };
+  const ctrlCenter = biliEnv.doc.createElement('div');
+  ctrlCenter.className = 'bpx-player-control-bottom-center';
+  ctrlCenter._rect = { left: 200, top: 785, right: 960, bottom: 820, width: 760, height: 35 };
+  ctrlBottom.appendChild(ctrlCenter);
+  ctrlEntity.appendChild(ctrlBottom);
+  ctrlWrap.appendChild(ctrlEntity);
+  videoArea.appendChild(biliVideo);
+  videoArea.appendChild(ctrlWrap);
+
+  const sendingBar = biliEnv.doc.createElement('div');
+  sendingBar.className = 'bpx-player-sending-bar';
+  sendingBar._rect = { left: 40, top: 820, right: 1320, bottom: 866, width: 1280, height: 46 };
+  biliPlayer.appendChild(videoArea);
+  biliPlayer.appendChild(sendingBar);
+  biliEnv.doc.body.appendChild(biliPlayer);
+
+  const biliSession = {
+    video: biliVideo,
+    shell: biliPlayer,
+    isConnected: () => true,
+    isVisible: () => true,
+    beginHoldSpeed() {},
+    armHoldSpeed() { biliCalls.push('holdSpeed'); },
+    endHoldSpeed() {},
+    resetTemporarySpeed() {},
+    playPause() { biliCalls.push('playPause'); },
+    webFullscreenAction() { biliCalls.push('webFullscreen'); return true; }
+  };
+  const biliHotkeys = new HotkeyManager(biliCtx, biliActions, () => biliSession);
+  biliHotkeys.start();
+
+  for (const target of [ctrlWrap, ctrlBottom, ctrlCenter, sendingBar]) {
+    const down = { type: 'pointerdown', button: 0, clientX: 600, clientY: 800, target };
+    target.dispatchEvent(down);
+    assert.equal(down.defaultPrevented, false);
+    target.dispatchEvent({ type: 'pointerup', button: 0, clientX: 600, clientY: 800, target });
+  }
+  await new Promise(r => setTimeout(r, 260));
+  assert.deepEqual(biliCalls, []);
+
+  // Middle click on below-video sending bar (outside video rect) must NOT trigger webFullscreen
+  const midSending = { type: 'pointerdown', button: 1, clientX: 600, clientY: 840, target: sendingBar };
+  sendingBar.dispatchEvent(midSending);
+  assert.equal(midSending.defaultPrevented, false);
+  assert.deepEqual(biliCalls, []);
+
+  biliHotkeys.stop();
+});

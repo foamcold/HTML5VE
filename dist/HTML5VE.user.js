@@ -2,7 +2,7 @@
 // @name             HTML5视频增强
 // @name:en          HTML5 Video Enhancement
 // @namespace        https://greasyfork.org/users/1015451
-// @version          5.0.0
+// @version          5.0.1
 // @description      面向全站点的 HTML5 视频增强：截图、画中画、缓存、网页全屏、静音切换、默认播放速度与按站点倍速/音量记忆、每个功能可绑定多个键盘按键或鼠标左右中侧键（含长按/短按两套独立设置）、可自定义快进与音量跨度、可突破 100% 的音量上限（最高 300%）、0-9 数字键跳转、自定义进度比例、快捷键搜索翻页、跨框架扩展，并保留主流视频网站专项适配（含 YouTube / TikTok）。
 // @description:en   Global HTML5 video enhancer: screenshots, picture-in-picture, caching, web fullscreen, mute toggle, default playback speed with per-site speed & volume memory, multiple keyboard or mouse shortcuts per action (separate tap and hold bindings), customizable seek/volume intervals and a volume ceiling above 100% (up to 300%), configurable 0-9 digit seeking targets, searchable paginated shortcut settings, cross-iframe support, and site-specific adapters including YouTube and TikTok.
 // @author           foamcold
@@ -5238,6 +5238,29 @@ const mod_input_mouse = (() => {
   const CLICK_DRAG_TOLERANCE = 24;
   const STRONG_CONTROL_SEL =
     'input, progress, textarea, select, button, label, summary, option, fieldset, a[href], area[href], [contenteditable]:not([contenteditable="false"]), [aria-haspopup], [aria-valuenow], [aria-valuemin], [aria-expanded]';
+  const CONTROL_BAR_SEL = [
+    '.ytp-chrome-bottom',
+    '.ytp-chrome-top',
+    '.ytp-chrome-controls',
+    '.ytp-progress-bar-container',
+    '.bpx-player-control-wrap',
+    '.bpx-player-control-entity',
+    '.bpx-player-control-top',
+    '.bpx-player-control-bottom',
+    '.bpx-player-sending-area',
+    '.bpx-player-sending-bar',
+    '.vjs-control-bar',
+    '.dplayer-controller',
+    '.art-bottom',
+    '.xgplayer-controls',
+    '.plyr__controls',
+    '.jw-controlbar',
+    '.fp-controls',
+    '.fluid_controls_container',
+    '.txp_bottom',
+    'media-control-bar',
+    '.vds-controls-group'
+  ].join(', ');
   const SEMANTIC_CONTROL_SEL = `${STRONG_CONTROL_SEL}, [role], [tabindex]`;
   const JS_HANDLER_RE = /^on(?:mouse|pointer|touch|click)/i;
   const DATASET_CTRL_RE = /^(?:btn|button|slider|progress|volume|danmaku|toolbar|tooltip|menu|skipAd|adSkip)|(?:Btn|Button|Slider|ControlBtn)$/i;
@@ -5537,6 +5560,7 @@ const mod_input_mouse = (() => {
       if (!surface || !node || this.isPictureLayer(node, surface)) return false;
       const r = rectOf(node);
       if (!r || r.width < surface.width * 0.5) return false;
+      if (r.top >= surface.bottom - 1 || r.bottom <= surface.top + 1) return false;
       return r.top >= surface.top + surface.height * 0.55 || r.bottom <= surface.top + surface.height * 0.45;
     }
 
@@ -5597,6 +5621,7 @@ const mod_input_mouse = (() => {
         }
         if (node === shell || node === body || node === docEl) break;
         if (matches(node, STRONG_CONTROL_SEL)) return true;
+        if (!allowControlBar && matches(node, CONTROL_BAR_SEL)) return true;
         if (isOverlayInteractiveNode(node, { win: this.ctx.win, video, shell })) return true;
       }
 
@@ -5644,13 +5669,10 @@ const mod_input_mouse = (() => {
     }
 
     allowsOnControls(key, button = -1) {
+
+      if (button === 0) return false;
       const id = this.hotkeys.actions.getActionIdForKey(key, 'tap') || this.hotkeys.actions.getActionIdForKey(key, 'hold');
-      if (id && this.hotkeys.actions.definitions.get(id)?.allowOnControls) return true;
-      if (button === 0) {
-        const dblId = this.hotkeys.actions.getActionIdForKey(mouseDblKeyId(0), 'tap');
-        if (dblId && this.hotkeys.actions.definitions.get(dblId)?.allowOnControls) return true;
-      }
-      return false;
+      return !!(id && this.hotkeys.actions.definitions.get(id)?.allowOnControls);
     }
 
     shouldTakeOverLeftHold(button, res) {
