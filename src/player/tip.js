@@ -169,6 +169,14 @@ const GENERIC_BAR_SELECTOR = [
   '[class*="controls-bar" i]',
   '[class*="control-wrap" i]',
   '[class*="control-bottom" i]',
+  '[class*="ctrl-bar" i]',
+  '[class*="ctrl_bar" i]',
+  '[class*="operate-bar" i]',
+  '[class*="video-bar" i]',
+  '[class*="bar-bottom" i]',
+  '[class*="controller" i]',
+  '[class*="toolbar" i]',
+  '[class*="footer-bar" i]',
   '[class*="progress-bar" i]',
   '[class*="progress_bar" i]',
   '[class*="progress-wrap" i]',
@@ -181,6 +189,8 @@ const GENERIC_BAR_SELECTOR = [
   '[class*="player-footer" i]',
   '[class*="player-controls-bottom" i]'
 ].join(', ');
+
+const FLOATING_CONTROL_SELECTOR = 'button, a, [role="button"], [role="slider"], input[type="range"]';
 
 const SHORTS_BOTTOM_SELECTOR =
   'yt-progress-bar, yt-progress-bar-line, .ytPlayerProgressBarHost, ytd-reel-player-overlay-renderer #progress-bar, ytd-reel-player-overlay-renderer .overlay-bottom, reel-player-overlay-renderer #progress-bar, .metapanel-container, yt-reel-metapanel-view-model';
@@ -426,7 +436,12 @@ const resolveVisibleBarBounds = (win, el, stateStop, areaRect, doc, styleCache, 
 
     const nodeChildren = getElementChildren(node);
     const nodeBgRaw = readStyle(win, node, 'backgroundColor', 'background-color', styleCache);
-    const painted = hasOwnVisualPaint(win, node, styleCache) || (nodeChildren.length === 0 && nodeBgRaw === '');
+    const nodeTag = String(node.tagName || '').toUpperCase();
+    const nodeRole = node.getAttribute?.('role');
+    const isInteractiveCtrl = nodeTag === 'A' || nodeRole === 'button' || nodeRole === 'slider' ||
+      (nr.width >= 10 && nr.height >= 10 && nr.width <= 160 && nr.height <= 96 &&
+        String(readStyle(win, node, 'cursor', 'cursor', styleCache)).toLowerCase() === 'pointer');
+    const painted = hasOwnVisualPaint(win, node, styleCache) || isInteractiveCtrl || (nodeChildren.length === 0 && nodeBgRaw === '');
 
     if (painted && top >= bandTop && top < areaRect.bottom - 2 && bottom <= areaRect.bottom + 14) {
       minLeft = Math.min(minLeft, left);
@@ -727,7 +742,12 @@ export class TipManager {
     if (cached && cached.host === host && cached.shell === shell && now - cached.ts < CANDIDATE_CACHE_TTL_MS && (cached.nodes.length > 0 || cached.shortsNodes.length > 0)) {
       const alive = cached.nodes.filter(n => n && n.isConnected !== false);
       if (alive.length === cached.nodes.length) {
-        return { nodes: alive, shortsNodes: cached.shortsNodes.filter(n => n && n.isConnected !== false), stateStop: cached.stateStop };
+        return {
+          nodes: alive,
+          shortsNodes: cached.shortsNodes.filter(n => n && n.isConnected !== false),
+          stateStop: cached.stateStop,
+          scopes: cached.scopes || this.collectControlScopes(host, video, shell, rectCache)
+        };
       }
     }
 
@@ -741,21 +761,26 @@ export class TipManager {
       seen.add(el);
       nodes.push(el);
     };
+    const minBarWidth = Math.min(120, areaRect.width * 0.25);
+    const hasWideCandidate = () => nodes.some(el => {
+      const r = readRect(el, rectCache);
+      return !r || r.width >= minBarWidth;
+    });
 
     // Pass 1: fast exact player selectors
     for (const scope of scopes) {
       for (const el of this.queryScopeNodes(scope, KNOWN_BAR_SELECTOR)) addNode(el);
     }
 
-    // Pass 2: generic [class*="..."] selectors only if Pass 1 found nothing
-    if (!nodes.length) {
+    // Pass 2: generic [class*="..."] selectors if Pass 1 found no wide bar (e.g. only a small volume range slider)
+    if (!hasWideCandidate()) {
       for (const scope of scopes) {
         for (const el of this.queryScopeNodes(scope, GENERIC_BAR_SELECTOR)) addNode(el);
       }
     }
 
     // Pass 3: lightweight shallow BFS heuristic bottom bar discovery (obfuscated/hashed class names)
-    if (!nodes.length) {
+    if (!hasWideCandidate()) {
       this.collectHeuristicBars(scopes, areaRect, seen, rectCache, addNode);
     }
 
@@ -773,22 +798,22 @@ export class TipManager {
       }
     }
 
-    this.barCache = { host, shell, stateStop, nodes, shortsNodes, ts: now };
-    return { nodes, shortsNodes, stateStop };
+    this.barCache = { host, shell, stateStop, scopes, nodes, shortsNodes, ts: now };
+    return { nodes, shortsNodes, stateStop, scopes };
   }
 
-  // Shallow BFS (depth <= 4) from player scopes so huge subtrees (danmaku/comments/captions) are never traversed.
+  // Shallow BFS (depth <= 5) from player scopes so huge subtrees (danmaku/comments/captions) are never traversed.
   collectHeuristicBars(scopes, areaRect, seen, rectCache, addNode) {
     const minW = Math.max(80, areaRect.width * 0.45);
     const maxH = Math.min(130, areaRect.height * 0.36);
     const bandTop = areaRect.top + areaRect.height * 0.62;
-    const INTERACTIVE_LEAF = 'button, [role="button"], [role="slider"], input[type="range"], svg';
+    const INTERACTIVE_LEAF = 'button, a, [role="button"], [role="slider"], input[type="range"], svg';
     const queue = [];
     for (const scope of scopes) {
       for (const ch of getElementChildren(scope)) queue.push({ el: ch, depth: 1 });
     }
     let checked = 0;
-    while (queue.length && checked < 100) {
+    while (queue.length && checked < 140) {
       const { el, depth } = queue.shift();
       if (!el || el.nodeType !== 1 || seen.has(el)) continue;
       if (el.classList?.contains?.('h5-video-tip-stack')) continue;
@@ -806,13 +831,93 @@ export class TipManager {
           continue;
         }
       }
-      if (depth < 4) {
+      if (depth < 5) {
         const kids = getElementChildren(el);
         if (kids.length > 0 && kids.length <= 40) {
           for (const ch of kids) queue.push({ el: ch, depth: depth + 1 });
         }
       }
     }
+  }
+
+  // Returns the bounding band of the currently visible bottom control bar (if any),
+  // used to prevent left-clicks on transparent/pointer-events-none control bar gaps from leaking to playPause.
+  getVisibleControlBarBand(video, shell, styleCache = null, rectCache = null) {
+    if (!video && !shell) return null;
+    const sc = styleCache || new Map();
+    const rc = rectCache || new Map();
+    const host = video ? this.resolveHost(video, shell, rc) : shell;
+    if (!host) return null;
+    const areaRect = this.getReferenceRect(host, video, shell, rc);
+    if (!areaRect || areaRect.height <= 0 || areaRect.width <= 0) return null;
+
+    const { nodes, stateStop, scopes } = this.collectCandidateBars(host, video, shell, areaRect, rc);
+    const minBarWidth = Math.min(120, areaRect.width * 0.25);
+    const maxBarHeight = Math.min(160, areaRect.height * 0.32);
+
+    let bandTop = Infinity;
+    let bandBottom = -Infinity;
+    let bandLeft = Infinity;
+    let bandRight = -Infinity;
+    let found = false;
+
+    for (const el of nodes) {
+      const r = resolveVisibleBarBounds(this.ctx.win, el, stateStop, areaRect, this.ctx.doc, sc, rc);
+      if (!r || r.width < minBarWidth || r.height <= 0 || r.width < r.height * 1.5) continue;
+      const overlapX = Math.min(r.right, areaRect.right) - Math.max(r.left, areaRect.left);
+      if (overlapX < minBarWidth * 0.6) continue;
+      if (r.top < areaRect.top + areaRect.height * 0.55 || r.top >= areaRect.bottom - 2 || r.bottom > areaRect.bottom + 14 || r.bottom < areaRect.bottom - 72) continue;
+      const barHeight = areaRect.bottom - r.top;
+      if (barHeight > 0 && barHeight <= maxBarHeight) {
+        bandTop = Math.min(bandTop, r.top);
+        bandBottom = Math.max(bandBottom, r.bottom, areaRect.bottom);
+        bandLeft = Math.min(bandLeft, r.left);
+        bandRight = Math.max(bandRight, r.right);
+        found = true;
+      }
+    }
+
+    // Fallback for players with floating bottom buttons/controls and no wide wrapper bar
+    if (!found) {
+      const floorTop = areaRect.bottom - Math.min(110, areaRect.height * 0.28);
+      const seenCtrl = new Set();
+      let ctrlCount = 0;
+      let minL = Infinity;
+      let minT = Infinity;
+      let maxR = -Infinity;
+      let maxB = -Infinity;
+      for (const scope of scopes || [host]) {
+        for (const el of this.queryScopeNodes(scope, FLOATING_CONTROL_SELECTOR)) {
+          if (!el || seenCtrl.has(el) || seenCtrl.size >= 40) continue;
+          seenCtrl.add(el);
+          const info = getEffectiveVisibleRect(this.ctx.win, el, stateStop, this.ctx.doc, sc, rc);
+          const r = info?.box;
+          if (!r || r.height <= 1 || r.height > 72 || r.width > areaRect.width * 0.6) continue;
+          if (r.top < floorTop || r.top >= areaRect.bottom - 2 || r.bottom > areaRect.bottom + 12) continue;
+          ctrlCount++;
+          minL = Math.min(minL, r.left);
+          minT = Math.min(minT, r.top);
+          maxR = Math.max(maxR, r.right);
+          maxB = Math.max(maxB, r.bottom);
+        }
+      }
+      if (ctrlCount >= 2 && (maxR - minL) >= Math.min(180, areaRect.width * 0.35)) {
+        bandTop = minT;
+        bandBottom = Math.max(maxB, areaRect.bottom);
+        bandLeft = minL;
+        bandRight = maxR;
+        found = true;
+      }
+    }
+
+    if (!found) return null;
+    const spanWide = (bandRight - bandLeft) >= areaRect.width * 0.5;
+    return {
+      top: bandTop,
+      bottom: bandBottom,
+      left: spanWide ? areaRect.left : Math.max(areaRect.left, bandLeft - 8),
+      right: spanWide ? areaRect.right : Math.min(areaRect.right, bandRight + 8)
+    };
   }
 
   computeBottomOffset(host, video, shell, styleCache = null, rectCache = null) {

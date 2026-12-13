@@ -1379,6 +1379,14 @@ const mod_player_tip = (() => {
     '[class*="controls-bar" i]',
     '[class*="control-wrap" i]',
     '[class*="control-bottom" i]',
+    '[class*="ctrl-bar" i]',
+    '[class*="ctrl_bar" i]',
+    '[class*="operate-bar" i]',
+    '[class*="video-bar" i]',
+    '[class*="bar-bottom" i]',
+    '[class*="controller" i]',
+    '[class*="toolbar" i]',
+    '[class*="footer-bar" i]',
     '[class*="progress-bar" i]',
     '[class*="progress_bar" i]',
     '[class*="progress-wrap" i]',
@@ -1391,6 +1399,8 @@ const mod_player_tip = (() => {
     '[class*="player-footer" i]',
     '[class*="player-controls-bottom" i]'
   ].join(', ');
+
+  const FLOATING_CONTROL_SELECTOR = 'button, a, [role="button"], [role="slider"], input[type="range"]';
 
   const SHORTS_BOTTOM_SELECTOR =
     'yt-progress-bar, yt-progress-bar-line, .ytPlayerProgressBarHost, ytd-reel-player-overlay-renderer #progress-bar, ytd-reel-player-overlay-renderer .overlay-bottom, reel-player-overlay-renderer #progress-bar, .metapanel-container, yt-reel-metapanel-view-model';
@@ -1633,7 +1643,12 @@ const mod_player_tip = (() => {
 
       const nodeChildren = getElementChildren(node);
       const nodeBgRaw = readStyle(win, node, 'backgroundColor', 'background-color', styleCache);
-      const painted = hasOwnVisualPaint(win, node, styleCache) || (nodeChildren.length === 0 && nodeBgRaw === '');
+      const nodeTag = String(node.tagName || '').toUpperCase();
+      const nodeRole = node.getAttribute?.('role');
+      const isInteractiveCtrl = nodeTag === 'A' || nodeRole === 'button' || nodeRole === 'slider' ||
+        (nr.width >= 10 && nr.height >= 10 && nr.width <= 160 && nr.height <= 96 &&
+          String(readStyle(win, node, 'cursor', 'cursor', styleCache)).toLowerCase() === 'pointer');
+      const painted = hasOwnVisualPaint(win, node, styleCache) || isInteractiveCtrl || (nodeChildren.length === 0 && nodeBgRaw === '');
 
       if (painted && top >= bandTop && top < areaRect.bottom - 2 && bottom <= areaRect.bottom + 14) {
         minLeft = Math.min(minLeft, left);
@@ -1930,7 +1945,12 @@ const mod_player_tip = (() => {
       if (cached && cached.host === host && cached.shell === shell && now - cached.ts < CANDIDATE_CACHE_TTL_MS && (cached.nodes.length > 0 || cached.shortsNodes.length > 0)) {
         const alive = cached.nodes.filter(n => n && n.isConnected !== false);
         if (alive.length === cached.nodes.length) {
-          return { nodes: alive, shortsNodes: cached.shortsNodes.filter(n => n && n.isConnected !== false), stateStop: cached.stateStop };
+          return {
+            nodes: alive,
+            shortsNodes: cached.shortsNodes.filter(n => n && n.isConnected !== false),
+            stateStop: cached.stateStop,
+            scopes: cached.scopes || this.collectControlScopes(host, video, shell, rectCache)
+          };
         }
       }
 
@@ -1944,18 +1964,23 @@ const mod_player_tip = (() => {
         seen.add(el);
         nodes.push(el);
       };
+      const minBarWidth = Math.min(120, areaRect.width * 0.25);
+      const hasWideCandidate = () => nodes.some(el => {
+        const r = readRect(el, rectCache);
+        return !r || r.width >= minBarWidth;
+      });
 
       for (const scope of scopes) {
         for (const el of this.queryScopeNodes(scope, KNOWN_BAR_SELECTOR)) addNode(el);
       }
 
-      if (!nodes.length) {
+      if (!hasWideCandidate()) {
         for (const scope of scopes) {
           for (const el of this.queryScopeNodes(scope, GENERIC_BAR_SELECTOR)) addNode(el);
         }
       }
 
-      if (!nodes.length) {
+      if (!hasWideCandidate()) {
         this.collectHeuristicBars(scopes, areaRect, seen, rectCache, addNode);
       }
 
@@ -1972,21 +1997,21 @@ const mod_player_tip = (() => {
         }
       }
 
-      this.barCache = { host, shell, stateStop, nodes, shortsNodes, ts: now };
-      return { nodes, shortsNodes, stateStop };
+      this.barCache = { host, shell, stateStop, scopes, nodes, shortsNodes, ts: now };
+      return { nodes, shortsNodes, stateStop, scopes };
     }
 
     collectHeuristicBars(scopes, areaRect, seen, rectCache, addNode) {
       const minW = Math.max(80, areaRect.width * 0.45);
       const maxH = Math.min(130, areaRect.height * 0.36);
       const bandTop = areaRect.top + areaRect.height * 0.62;
-      const INTERACTIVE_LEAF = 'button, [role="button"], [role="slider"], input[type="range"], svg';
+      const INTERACTIVE_LEAF = 'button, a, [role="button"], [role="slider"], input[type="range"], svg';
       const queue = [];
       for (const scope of scopes) {
         for (const ch of getElementChildren(scope)) queue.push({ el: ch, depth: 1 });
       }
       let checked = 0;
-      while (queue.length && checked < 100) {
+      while (queue.length && checked < 140) {
         const { el, depth } = queue.shift();
         if (!el || el.nodeType !== 1 || seen.has(el)) continue;
         if (el.classList?.contains?.('h5-video-tip-stack')) continue;
@@ -2004,13 +2029,90 @@ const mod_player_tip = (() => {
             continue;
           }
         }
-        if (depth < 4) {
+        if (depth < 5) {
           const kids = getElementChildren(el);
           if (kids.length > 0 && kids.length <= 40) {
             for (const ch of kids) queue.push({ el: ch, depth: depth + 1 });
           }
         }
       }
+    }
+
+    getVisibleControlBarBand(video, shell, styleCache = null, rectCache = null) {
+      if (!video && !shell) return null;
+      const sc = styleCache || new Map();
+      const rc = rectCache || new Map();
+      const host = video ? this.resolveHost(video, shell, rc) : shell;
+      if (!host) return null;
+      const areaRect = this.getReferenceRect(host, video, shell, rc);
+      if (!areaRect || areaRect.height <= 0 || areaRect.width <= 0) return null;
+
+      const { nodes, stateStop, scopes } = this.collectCandidateBars(host, video, shell, areaRect, rc);
+      const minBarWidth = Math.min(120, areaRect.width * 0.25);
+      const maxBarHeight = Math.min(160, areaRect.height * 0.32);
+
+      let bandTop = Infinity;
+      let bandBottom = -Infinity;
+      let bandLeft = Infinity;
+      let bandRight = -Infinity;
+      let found = false;
+
+      for (const el of nodes) {
+        const r = resolveVisibleBarBounds(this.ctx.win, el, stateStop, areaRect, this.ctx.doc, sc, rc);
+        if (!r || r.width < minBarWidth || r.height <= 0 || r.width < r.height * 1.5) continue;
+        const overlapX = Math.min(r.right, areaRect.right) - Math.max(r.left, areaRect.left);
+        if (overlapX < minBarWidth * 0.6) continue;
+        if (r.top < areaRect.top + areaRect.height * 0.55 || r.top >= areaRect.bottom - 2 || r.bottom > areaRect.bottom + 14 || r.bottom < areaRect.bottom - 72) continue;
+        const barHeight = areaRect.bottom - r.top;
+        if (barHeight > 0 && barHeight <= maxBarHeight) {
+          bandTop = Math.min(bandTop, r.top);
+          bandBottom = Math.max(bandBottom, r.bottom, areaRect.bottom);
+          bandLeft = Math.min(bandLeft, r.left);
+          bandRight = Math.max(bandRight, r.right);
+          found = true;
+        }
+      }
+
+      if (!found) {
+        const floorTop = areaRect.bottom - Math.min(110, areaRect.height * 0.28);
+        const seenCtrl = new Set();
+        let ctrlCount = 0;
+        let minL = Infinity;
+        let minT = Infinity;
+        let maxR = -Infinity;
+        let maxB = -Infinity;
+        for (const scope of scopes || [host]) {
+          for (const el of this.queryScopeNodes(scope, FLOATING_CONTROL_SELECTOR)) {
+            if (!el || seenCtrl.has(el) || seenCtrl.size >= 40) continue;
+            seenCtrl.add(el);
+            const info = getEffectiveVisibleRect(this.ctx.win, el, stateStop, this.ctx.doc, sc, rc);
+            const r = info?.box;
+            if (!r || r.height <= 1 || r.height > 72 || r.width > areaRect.width * 0.6) continue;
+            if (r.top < floorTop || r.top >= areaRect.bottom - 2 || r.bottom > areaRect.bottom + 12) continue;
+            ctrlCount++;
+            minL = Math.min(minL, r.left);
+            minT = Math.min(minT, r.top);
+            maxR = Math.max(maxR, r.right);
+            maxB = Math.max(maxB, r.bottom);
+          }
+        }
+        if (ctrlCount >= 2 && (maxR - minL) >= Math.min(180, areaRect.width * 0.35)) {
+          bandTop = minT;
+          bandBottom = Math.max(maxB, areaRect.bottom);
+          bandLeft = minL;
+          bandRight = maxR;
+          found = true;
+        }
+      }
+
+      if (!found) return null;
+      const spanWide = (bandRight - bandLeft) >= areaRect.width * 0.5;
+      return {
+        top: bandTop,
+        bottom: bandBottom,
+        left: spanWide ? areaRect.left : Math.max(areaRect.left, bandLeft - 8),
+        right: spanWide ? areaRect.right : Math.min(areaRect.right, bandRight + 8)
+      };
     }
 
     computeBottomOffset(host, video, shell, styleCache = null, rectCache = null) {
@@ -5251,6 +5353,7 @@ const mod_input_mouse = (() => {
     '.bpx-player-sending-bar',
     '.vjs-control-bar',
     '.dplayer-controller',
+    '.dplayer-controller-mask',
     '.art-bottom',
     '.xgplayer-controls',
     '.plyr__controls',
@@ -5258,6 +5361,11 @@ const mod_input_mouse = (() => {
     '.fp-controls',
     '.fluid_controls_container',
     '.txp_bottom',
+    '.txp_progress',
+    '.kui-dashboard-0',
+    '.bar-bottom',
+    '.operate-bar',
+    '.video-bar',
     'media-control-bar',
     '.vds-controls-group'
   ].join(', ');
@@ -5602,6 +5710,19 @@ const mod_input_mouse = (() => {
       return y >= r.bottom - Math.min(64, r.height * 0.25);
     }
 
+    isInVisibleControlBarZone(ev, session, rect) {
+      if (!ev || !session?.video || !rect) return false;
+      const x = Number(ev.clientX);
+      const y = Number(ev.clientY);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+
+      if (y > rect.bottom + 1) return true;
+
+      if (y < rect.top + rect.height * 0.65) return false;
+      const band = session.tip?.getVisibleControlBarBand?.(session.video, session.shell);
+      return !!(band && x >= band.left - 2 && x <= band.right + 2 && y >= band.top - 2 && y <= band.bottom + 4);
+    }
+
     isControlTarget(ev, snapshot, { allowControlBar = false } = {}) {
       if (this.isLinkTarget(ev) && !this.shouldOverrideLink(ev)) return true;
       const path = this.getPath(ev);
@@ -5625,20 +5746,21 @@ const mod_input_mouse = (() => {
         if (isOverlayInteractiveNode(node, { win: this.ctx.win, video, shell })) return true;
       }
 
+      const inBarZone = () => !allowControlBar && this.isInVisibleControlBarZone(ev, session, rect);
       for (const node of path) {
-        if (isMedia(node)) return this.isOnNativeControls(ev, node);
+        if (isMedia(node)) return this.isOnNativeControls(ev, node) || inBarZone();
         if (node === body || node === docEl) break;
-        if (matches(node, GESTURE_SURFACE_SELECTOR)) return false;
+        if (matches(node, GESTURE_SURFACE_SELECTOR)) return inBarZone();
         if (String(node.tagName || '').toUpperCase() === 'CANVAS' && this.isPictureLayer(node, rect) && !this.hasSemanticMarker(node, false)) {
-          return false;
+          return inBarZone();
         }
-        if (this.isPictureLayer(node, rect)) return false;
+        if (this.isPictureLayer(node, rect)) return inBarZone();
         if (this.hasSemanticMarker(node, true)) return true;
         if (!this.isMeasurable(node)) continue;
         if (allowControlBar && this.isControlBarLayer(node, rect)) continue;
         if (this.isBorderLayer(node, rect)) return true;
       }
-      return false;
+      return inBarZone();
     }
 
     takeSnapshot(path) {

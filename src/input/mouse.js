@@ -21,6 +21,7 @@ const CONTROL_BAR_SEL = [
   '.bpx-player-sending-bar',
   '.vjs-control-bar',
   '.dplayer-controller',
+  '.dplayer-controller-mask',
   '.art-bottom',
   '.xgplayer-controls',
   '.plyr__controls',
@@ -28,6 +29,11 @@ const CONTROL_BAR_SEL = [
   '.fp-controls',
   '.fluid_controls_container',
   '.txp_bottom',
+  '.txp_progress',
+  '.kui-dashboard-0',
+  '.bar-bottom',
+  '.operate-bar',
+  '.video-bar',
   'media-control-bar',
   '.vds-controls-group'
 ].join(', ');
@@ -379,6 +385,19 @@ export class MouseHotkeyManager {
     return y >= r.bottom - Math.min(64, r.height * 0.25);
   }
 
+  isInVisibleControlBarZone(ev, session, rect) {
+    if (!ev || !session?.video || !rect) return false;
+    const x = Number(ev.clientX);
+    const y = Number(ev.clientY);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+    // Clicks in chrome strips sitting below the <video> surface (e.g. toolbars/danmaku bars inside shell)
+    if (y > rect.bottom + 1) return true;
+    // Fast path: upper 65% of video surface never overlaps a bottom control bar
+    if (y < rect.top + rect.height * 0.65) return false;
+    const band = session.tip?.getVisibleControlBarBand?.(session.video, session.shell);
+    return !!(band && x >= band.left - 2 && x <= band.right + 2 && y >= band.top - 2 && y <= band.bottom + 4);
+  }
+
   isControlTarget(ev, snapshot, { allowControlBar = false } = {}) {
     if (this.isLinkTarget(ev) && !this.shouldOverrideLink(ev)) return true;
     const path = this.getPath(ev);
@@ -405,20 +424,21 @@ export class MouseHotkeyManager {
     }
 
     // Pass 2: geometric & semantic layer checks.
+    const inBarZone = () => !allowControlBar && this.isInVisibleControlBarZone(ev, session, rect);
     for (const node of path) {
-      if (isMedia(node)) return this.isOnNativeControls(ev, node);
+      if (isMedia(node)) return this.isOnNativeControls(ev, node) || inBarZone();
       if (node === body || node === docEl) break;
-      if (matches(node, GESTURE_SURFACE_SELECTOR)) return false;
+      if (matches(node, GESTURE_SURFACE_SELECTOR)) return inBarZone();
       if (String(node.tagName || '').toUpperCase() === 'CANVAS' && this.isPictureLayer(node, rect) && !this.hasSemanticMarker(node, false)) {
-        return false;
+        return inBarZone();
       }
-      if (this.isPictureLayer(node, rect)) return false;
+      if (this.isPictureLayer(node, rect)) return inBarZone();
       if (this.hasSemanticMarker(node, true)) return true;
       if (!this.isMeasurable(node)) continue;
       if (allowControlBar && this.isControlBarLayer(node, rect)) continue;
       if (this.isBorderLayer(node, rect)) return true;
     }
-    return false;
+    return inBarZone();
   }
 
   takeSnapshot(path) {

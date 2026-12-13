@@ -5,6 +5,7 @@ import { CTRL_MASK, SHIFT_MASK, mouseDblKeyId, mouseKeyId } from '../src/core/ke
 import { ActionRegistry } from '../src/input/actions.js';
 import { FrameBridge } from '../src/input/frame-bridge.js';
 import { HotkeyManager } from '../src/input/hotkeys.js';
+import { TipManager } from '../src/player/tip.js';
 import { attachFakeShadow, createEnv } from './helpers/fake-dom.mjs';
 
 const makeKeyEv = (type, init = {}) => ({
@@ -842,4 +843,157 @@ test('mouse-hotkeys: left-click on YouTube/Bilibili control bar background never
   assert.deepEqual(biliCalls, []);
 
   biliHotkeys.stop();
+});
+
+test('mouse-hotkeys: generic & 115-style players block click-through in pointer-events-none control bar gaps, floating buttons & below-video bars', async () => {
+  // 1. 115-style player: small volume <input type="range"> + obfuscated custom bottom bar with <a> buttons;
+  //    clicking a pointer-events:none gap (target=<video>) inside the visible bar band must NOT pause video.
+  const env = createEnv({ href: 'https://115vod.com/?pickcode=abc' });
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  const calls = [];
+
+  const shell = env.doc.createElement('div');
+  shell.id = 'js-video_box';
+  shell._rect = { left: 0, top: 0, right: 1000, bottom: 600, width: 1000, height: 600 };
+  const video = env.doc.createElement('video');
+  video._rect = { left: 0, top: 0, right: 1000, bottom: 560, width: 1000, height: 560 };
+  video.paused = false;
+
+  const customBar = env.doc.createElement('div');
+  customBar.className = 'x115_bottom_chrome';
+  customBar._rect = { left: 0, top: 500, right: 1000, bottom: 560, width: 1000, height: 60 };
+  customBar._computed.backgroundColor = 'rgba(0, 0, 0, 0)';
+  const playLink = env.doc.createElement('a');
+  playLink.setAttribute('rel', 'play');
+  playLink._rect = { left: 16, top: 516, right: 48, bottom: 548, width: 32, height: 32 };
+  playLink._computed.backgroundColor = 'rgba(0, 0, 0, 0)';
+  const volRange = env.doc.createElement('input');
+  volRange.type = 'range';
+  volRange._rect = { left: 80, top: 526, right: 140, bottom: 538, width: 60, height: 12 };
+  const fullLink = env.doc.createElement('a');
+  fullLink.setAttribute('rel', 'web_fullscreen');
+  fullLink._rect = { left: 940, top: 516, right: 980, bottom: 548, width: 40, height: 32 };
+  fullLink._computed.backgroundColor = 'rgba(0, 0, 0, 0)';
+  customBar.appendChild(playLink);
+  customBar.appendChild(volRange);
+  customBar.appendChild(fullLink);
+
+  shell.appendChild(video);
+  shell.appendChild(customBar);
+  env.doc.body.appendChild(shell);
+
+  const tip = new TipManager(ctx);
+  const session = {
+    video,
+    shell,
+    tip,
+    isConnected: () => true,
+    isVisible: () => true,
+    beginHoldSpeed() {},
+    armHoldSpeed() { calls.push('holdSpeed'); },
+    endHoldSpeed() {},
+    resetTemporarySpeed() {},
+    playPause() { calls.push('playPause'); },
+    fullscreenAction() { calls.push('fullscreen'); return true; },
+    webFullscreenAction() { calls.push('webFullscreen'); return true; }
+  };
+  const hotkeys = new HotkeyManager(ctx, actions, () => session);
+  hotkeys.start();
+
+  // Click lands on <video> through a pointer-events:none gap between volume & fullscreen buttons (y=535)
+  // AND in the 12px strip below buttons (y=554) -> must NOT be intercepted!
+  for (const y of [535, 554]) {
+    const gapDown = { type: 'pointerdown', button: 0, clientX: 500, clientY: y, target: video };
+    video.dispatchEvent(gapDown);
+    assert.equal(gapDown.defaultPrevented, false);
+    video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 500, clientY: y, target: video });
+  }
+  // Click in below-video chrome strip inside shell (y=580 > video.bottom=560) -> must NOT be intercepted!
+  const belowDown = { type: 'pointerdown', button: 0, clientX: 500, clientY: 580, target: shell };
+  shell.dispatchEvent(belowDown);
+  assert.equal(belowDown.defaultPrevented, false);
+  shell.dispatchEvent({ type: 'pointerup', button: 0, clientX: 500, clientY: 580, target: shell });
+  await new Promise(r => setTimeout(r, 250));
+  assert.deepEqual(calls, []);
+
+  // Once control bar auto-hides (opacity: 0), clicking y=535 on video works normally again
+  customBar._computed.opacity = '0';
+  tip.invalidateBarCache();
+  const hiddenDown = { type: 'pointerdown', button: 0, clientX: 500, clientY: 535, target: video };
+  video.dispatchEvent(hiddenDown);
+  assert.equal(hiddenDown.defaultPrevented, true);
+  video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 500, clientY: 535, target: video });
+  await new Promise(r => setTimeout(r, 250));
+  assert.deepEqual(calls, ['playPause']);
+
+  // Upper/center video surface still pauses normally while bar is visible
+  calls.length = 0;
+  customBar._computed.opacity = '1';
+  tip.invalidateBarCache();
+  const centerDown = { type: 'pointerdown', button: 0, clientX: 500, clientY: 240, target: video };
+  video.dispatchEvent(centerDown);
+  assert.equal(centerDown.defaultPrevented, true);
+  video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 500, clientY: 240, target: video });
+  await new Promise(r => setTimeout(r, 250));
+  assert.deepEqual(calls, ['playPause']);
+  hotkeys.stop();
+
+  // 2. Site with NO bar wrapper at all (only floating left/right buttons directly inside full-size overlay)
+  const env2 = createEnv({ href: 'https://custom-site.example/watch' });
+  const ctx2 = new RuntimeContext({ win: env2.win, doc: env2.doc, loc: env2.loc, GM: env2.gm });
+  const actions2 = new ActionRegistry(ctx2);
+  const calls2 = [];
+
+  const player2 = env2.doc.createElement('div');
+  player2.className = 'custom-stage';
+  player2._rect = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 };
+  const video2 = env2.doc.createElement('video');
+  video2._rect = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 };
+  video2.paused = false;
+  const fullOverlay = env2.doc.createElement('div');
+  fullOverlay.className = 'full-ui-layer';
+  fullOverlay._rect = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 };
+  const leftBtn = env2.doc.createElement('button');
+  leftBtn._rect = { left: 16, top: 404, right: 52, bottom: 438, width: 36, height: 34 };
+  const rightBtn = env2.doc.createElement('button');
+  rightBtn._rect = { left: 748, top: 404, right: 784, bottom: 438, width: 36, height: 34 };
+  fullOverlay.appendChild(leftBtn);
+  fullOverlay.appendChild(rightBtn);
+  player2.appendChild(video2);
+  player2.appendChild(fullOverlay);
+  env2.doc.body.appendChild(player2);
+
+  const tip2 = new TipManager(ctx2);
+  const session2 = {
+    video: video2,
+    shell: player2,
+    tip: tip2,
+    isConnected: () => true,
+    isVisible: () => true,
+    beginHoldSpeed() {},
+    armHoldSpeed() {},
+    endHoldSpeed() {},
+    resetTemporarySpeed() {},
+    playPause() { calls2.push('playPause'); }
+  };
+  const hotkeys2 = new HotkeyManager(ctx2, actions2, () => session2);
+  hotkeys2.start();
+
+  // Clicking empty middle gap between floating left & right buttons (target=fullOverlay, y=422) must NOT pause!
+  const floatGap = { type: 'pointerdown', button: 0, clientX: 400, clientY: 422, target: fullOverlay };
+  fullOverlay.dispatchEvent(floatGap);
+  assert.equal(floatGap.defaultPrevented, false);
+  fullOverlay.dispatchEvent({ type: 'pointerup', button: 0, clientX: 400, clientY: 422, target: fullOverlay });
+  await new Promise(r => setTimeout(r, 250));
+  assert.deepEqual(calls2, []);
+
+  // Clicking middle of overlay (y=200) still pauses normally
+  const midOverlay = { type: 'pointerdown', button: 0, clientX: 400, clientY: 200, target: fullOverlay };
+  fullOverlay.dispatchEvent(midOverlay);
+  assert.equal(midOverlay.defaultPrevented, true);
+  fullOverlay.dispatchEvent({ type: 'pointerup', button: 0, clientX: 400, clientY: 200, target: fullOverlay });
+  await new Promise(r => setTimeout(r, 250));
+  assert.deepEqual(calls2, ['playPause']);
+  hotkeys2.stop();
 });
