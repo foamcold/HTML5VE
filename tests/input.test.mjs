@@ -31,10 +31,10 @@ test('actions: multi-binding, tap/hold slots, virtual digit fallback, conflict r
   const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
   const actions = new ActionRegistry(ctx);
 
-  // Tap + hold share ArrowRight (39)
+  // Tap + hold share ArrowRight (39); default speed rule is ONLY hold ArrowRight 3x (no default mouse-left hold)
   assert.equal(actions.getActionIdForKey(39, 'tap'), 'seekForward');
   assert.equal(actions.getActionIdForKey(39, 'hold'), 'holdSpeed');
-  assert.equal(actions.getActionIdForKey(mouseKeyId(0), 'hold'), 'holdSpeed');
+  assert.equal(actions.getActionIdForKey(mouseKeyId(0), 'hold'), null);
   assert.equal(actions.getActionIdForKey(mouseKeyId(1), 'tap'), 'webFullscreen');
   assert.equal(actions.getActionIdForKey(mouseDblKeyId(0), 'tap'), 'fullscreen');
   // Hold actions reject double-click mouse binding
@@ -252,9 +252,8 @@ test('mouse-hotkeys: deferred single-click, zero-flicker double-click fullscreen
   assert.equal(midDown.defaultPrevented, true);
   assert.ok(calls.includes('webFullscreen'));
 
-  // 3b. Customizing double-click left to another action (even without left-hold speed) triggers custom action cleanly
+  // 3b. Customizing double-click left to another action triggers custom action cleanly
   assert.equal(actions.removeBinding('fullscreen', mouseDblKeyId(0)), true);
-  assert.equal(actions.removeBinding('holdSpeed', mouseKeyId(0)), true);
   assert.equal(actions.addBinding('screenshot', mouseDblKeyId(0)), true);
   calls.length = 0;
   video.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 210, clientY: 180, target: video });
@@ -666,9 +665,14 @@ test('frame-bridge: announces only after session exists and forwards allowed hot
     canSeekToPercent: () => true,
     isForcedLive: () => false,
     adjustVolume(d) { calls.push(`vol:${d}`); },
+    screenshot() { calls.push('screenshot'); },
+    togglePresetRate(r) { calls.push(`preset:${r}`); },
     togglePip() { calls.push('pip'); },
     resetTemporarySpeed() {}
   };
+  const tap2 = cActions.addSpeedRule({ mode: 'tap', rate: 2, keys: [50] });
+  pActions.addSpeedRule({ mode: 'tap', rate: 2, keys: [50] });
+  assert.ok(tap2);
   cCtx.bus.emit('videochange', cCtx.currentSession);
   assert.equal(pBridge.videoFrameSources.size, 1);
 
@@ -678,6 +682,43 @@ test('frame-bridge: announces only after session exists and forwards allowed hot
   pHotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 38, code: 'ArrowUp' }));
   assert.equal(up.defaultPrevented, true);
   assert.deepEqual(calls, ['vol:0.1']);
+
+  // Screenshot ('P' = 80) and custom speed rule ('2' = 50) forward to child iframe
+  calls.length = 0;
+  const pKey = makeKeyEv('keydown', { keyCode: 80, code: 'KeyP' });
+  pHotkeys.onKeyDown(pKey);
+  pHotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 80, code: 'KeyP' }));
+  assert.equal(pKey.defaultPrevented, true);
+  const twoKey = makeKeyEv('keydown', { keyCode: 50, code: 'Digit2' });
+  pHotkeys.onKeyDown(twoKey);
+  pHotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 50, code: 'Digit2' }));
+  assert.equal(twoKey.defaultPrevented, true);
+  assert.deepEqual(calls, ['screenshot', 'preset:2']);
+
+  // Child screenshot download relay triggers anchor download on top window & sends ack
+  const downloads = [];
+  const origCreate = parentEnv.doc.createElement.bind(parentEnv.doc);
+  parentEnv.doc.createElement = tag => {
+    const el = origCreate(tag);
+    if (tag === 'a') {
+      const origClick = el.click.bind(el);
+      el.click = () => { downloads.push({ href: el.href, download: el.download }); origClick(); };
+    }
+    return el;
+  };
+  let acked = null;
+  childEnv.win.addEventListener('message', ev => {
+    if (ev.data?.id === 'h5ve:download-screenshot-ack') acked = ev.data.reqId;
+  });
+  childEnv.win.top.postMessage({
+    id: 'h5ve:download-screenshot',
+    dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+    filename: 'clip.png',
+    reqId: 'req_1'
+  }, '*');
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].download, 'clip.png');
+  assert.equal(acked, 'req_1');
 
   // Privileged PiP ('I' = 73) is NOT forwarded
   calls.length = 0;
@@ -996,4 +1037,156 @@ test('mouse-hotkeys: generic & 115-style players block click-through in pointer-
   await new Promise(r => setTimeout(r, 250));
   assert.deepEqual(calls2, ['playPause']);
   hotkeys2.stop();
+});
+
+
+test('speed-rules: custom hold & tap rules CRUD, conflict rollback, digit override, multi-rate hold dispatch & persistence', () => {
+  const env = createEnv();
+  env.gm.setValue('longPressRate', 2.5); // Legacy setting should migrate when no v3 speedRules exist
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  actions.loadFromStorage(env.gm);
+
+  // Default: ONLY one rule (hold ArrowRight -> migrated 2.5x; default without legacy is 3x)
+  const initialRules = actions.getSpeedRules();
+  assert.equal(initialRules.length, 1);
+  assert.equal(initialRules[0].id, 'holdSpeed');
+  assert.equal(initialRules[0].mode, 'hold');
+  assert.equal(initialRules[0].rate, 2.5);
+  assert.deepEqual(initialRules[0].keys, [39]);
+
+  // Resetting restores pure default 3x hold ArrowRight
+  actions.resetSpeedRules();
+  assert.equal(actions.getSpeedRule('holdSpeed').rate, 3);
+
+  // Switching default holdSpeed (bound to ArrowRight=39) from hold -> tap conflicts with seekForward (39 tap) and rolls back!
+  assert.equal(actions.updateSpeedRule('holdSpeed', { mode: 'tap' }), false);
+  assert.equal(actions.getLastError()?.type, 'conflict');
+  assert.equal(actions.getSpeedRule('holdSpeed').mode, 'hold');
+
+  // Add custom tap presets for top-row digits 1=1x, 2=2x, 3=3x + custom hold V=2x + hold Mouse Left=4x
+  assert.equal(actions.removeBinding('seekPercent1', 49), true);
+  assert.equal(actions.removeBinding('seekPercent2', 50), true);
+  assert.equal(actions.removeBinding('seekPercent3', 51), true);
+  const r1 = actions.addSpeedRule({ mode: 'tap', rate: 1, keys: [49] });
+  const r2 = actions.addSpeedRule({ mode: 'tap', rate: 2, keys: [50] });
+  const r3 = actions.addSpeedRule({ mode: 'tap', rate: 3, keys: [51] });
+  const rh = actions.addSpeedRule({ mode: 'hold', rate: 2, keys: [86, mouseKeyId(0)] });
+  assert.ok(r1 && r2 && r3 && rh);
+
+  // Hold rules reject double-click left even on mode switch
+  const rTapDbl = actions.addSpeedRule({ mode: 'tap', rate: 1.5, keys: [89] });
+  assert.ok(rTapDbl);
+  assert.equal(actions.removeBinding('fullscreen', mouseDblKeyId(0)), true);
+  assert.equal(actions.addBinding(rTapDbl.id, mouseDblKeyId(0)), true);
+  assert.equal(actions.updateSpeedRule(rTapDbl.id, { mode: 'hold' }), false);
+  assert.equal(actions.getLastError()?.type, 'invalid');
+  assert.equal(actions.removeSpeedRule(rTapDbl.id), true);
+
+  // Save & reload v3 config preserves all speed rules, modes, rates & bindings
+  assert.equal(actions.saveToStorage(env.gm), true);
+  const actions2 = new ActionRegistry(ctx);
+  actions2.loadFromStorage(env.gm);
+  assert.equal(actions2.getSpeedRules().length, 5);
+  assert.equal(actions2.getSpeedRule(r2.id).rate, 2);
+  assert.equal(actions2.getSpeedRule(rh.id).mode, 'hold');
+  assert.deepEqual(actions2.getConfiguredKeys(rh.id), [86, mouseKeyId(0)]);
+
+  // End-to-end HotkeyManager dispatch passes each rule's own rate!
+  const calls = [];
+  const video = env.doc.createElement('video');
+  env.doc.body.appendChild(video);
+  const session = {
+    video,
+    isConnected: () => true,
+    isVisible: () => true,
+    canSeekToPercent: () => true,
+    beginHoldSpeed() { calls.push('beginHold'); },
+    armHoldSpeed(rate) { calls.push(`hold:${rate}`); },
+    endHoldSpeed() { calls.push('endHold'); },
+    togglePresetRate(rate) { calls.push(`tap:${rate}`); },
+    resetTemporarySpeed() {}
+  };
+  const hotkeys = new HotkeyManager(ctx, actions2, () => session);
+  hotkeys.start();
+
+  // Press '2' -> tap:2 (NOT seekPercent2!)
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 50, code: 'Digit2' }));
+  hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 50, code: 'Digit2' }));
+  // Hold 'V' (86) -> hold:2
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 86, code: 'KeyV' }));
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 86, code: 'KeyV', repeat: true }));
+  hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 86, code: 'KeyV' }));
+  // Hold ArrowRight (39) -> hold:3
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 39, code: 'ArrowRight' }));
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 39, code: 'ArrowRight', repeat: true }));
+  hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 39, code: 'ArrowRight' }));
+
+  assert.deepEqual(calls, ['tap:2', 'beginHold', 'hold:2', 'endHold', 'beginHold', 'hold:3', 'endHold']);
+  hotkeys.stop();
+});
+
+
+test('seek-rules: custom progress jump rules CRUD, legacy digit migration, deletion disables fallback & dispatches cleanly', () => {
+  const env = createEnv();
+  env.gm.setValue('digitSeekPercents', [5, 15, 20, 30, 40, 50, 60, 70, 80, 95]);
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  actions.loadFromStorage(env.gm);
+
+  // Legacy digitSeekPercents migrated into seekPercent0..9
+  assert.equal(actions.getSeekRules().length, 10);
+  assert.equal(actions.getSeekRule('seekPercent0').percent, 5);
+  assert.equal(actions.getSeekRule('seekPercent9').percent, 95);
+
+  // Deleting seekPercent1 immediately disables digit-1 virtual fallback
+  assert.equal(actions.isDigitFallbackEnabled(1), true);
+  assert.equal(actions.removeSeekRule('seekPercent1'), true);
+  assert.equal(actions.isDigitFallbackEnabled(1), false);
+  assert.equal(actions.getSeekRules().length, 9);
+
+  // Add a custom seek rule (e.g., G=71 -> 88%) and update an existing rule
+  const custom = actions.addSeekRule({ percent: 88, keys: [71] });
+  assert.ok(custom);
+  assert.equal(custom.percent, 88);
+  assert.equal(actions.getActionIdForKey(71, 'tap'), custom.id);
+  assert.equal(actions.updateSeekRule('seekPercent5', { percent: 55 }), true);
+
+  // Save & reload v3 config preserves seekRules + bindings
+  assert.equal(actions.saveToStorage(env.gm), true);
+  const actions2 = new ActionRegistry(ctx);
+  actions2.loadFromStorage(env.gm);
+  assert.equal(actions2.getSeekRules().length, 10);
+  assert.equal(actions2.getSeekRule('seekPercent1'), null);
+  assert.equal(actions2.getSeekRule('seekPercent5').percent, 55);
+  assert.equal(actions2.getSeekRule(custom.id).percent, 88);
+  assert.deepEqual(actions2.getConfiguredKeys(custom.id), [71]);
+
+  // Dispatch via HotkeyManager
+  const seeks = [];
+  const video = env.doc.createElement('video');
+  env.doc.body.appendChild(video);
+  const session = {
+    video,
+    isConnected: () => true,
+    isVisible: () => true,
+    canSeekToPercent: () => true,
+    seekToPercent(p) { seeks.push(p); return true; },
+    resetTemporarySpeed() {}
+  };
+  const hotkeys = new HotkeyManager(ctx, actions2, () => session);
+  hotkeys.start();
+
+  // Digit 5 uses updated 55%; Digit 1 was deleted so ignored; 'G' triggers custom 88%
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 53, code: 'Digit5' }));
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 49, code: 'Digit1' }));
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 71, code: 'KeyG' }));
+  assert.deepEqual(seeks, [55, 88]);
+
+  // Resetting seek rules restores all 10 defaults (0%-90%)
+  actions2.resetSeekRules();
+  assert.equal(actions2.getSeekRules().length, 10);
+  assert.equal(actions2.getSeekRule('seekPercent1').percent, 10);
+  assert.equal(actions2.getSeekRule('seekPercent5').percent, 50);
+  hotkeys.stop();
 });

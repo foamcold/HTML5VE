@@ -1,13 +1,16 @@
 import { MIN_VISIBLE_AREA, doClick, getDeepActiveElement, goNextByNumberedUrl, viewArea } from '../core/dom.js';
 import { ALT_MASK, CTRL_MASK, META_MASK, SHIFT_MASK, getKeyCode } from '../core/keys.js';
 import { FullPage } from '../player/fullscreen.js';
+import { triggerAnchorDownload } from '../player/screenshot.js';
+import { isSeekRuleId, isSpeedRuleId } from './actions.js';
 
 const FORWARDED = new Set([
   'playPause', 'volumeUp', 'volumeDown', 'mute', 'seekBack', 'seekBackLarge',
   'seekForward', 'seekForwardLarge', 'holdSpeed', 'previousFrame', 'nextFrame',
-  'rotateLeft', 'rotateRight', 'rotateReset', 'resetRate', 'increaseRate', 'decreaseRate'
+  'rotateLeft', 'rotateRight', 'rotateReset', 'resetRate', 'increaseRate', 'decreaseRate',
+  'screenshot'
 ]);
-const isForwarded = id => FORWARDED.has(id) || /^seekPercent[0-9]$/.test(id);
+const isForwarded = id => FORWARDED.has(id) || isSeekRuleId(id) || isSpeedRuleId(id);
 
 export class FrameBridge {
   constructor(ctx) {
@@ -76,12 +79,13 @@ export class FrameBridge {
       const id = def.id;
       if (!isForwarded(id) || !actions.isEnabled(id)) continue;
       const digit = actions.getDigitActionIndex(id);
-      if (digit !== null && !hotkeys.canSeekToPercent(session)) continue;
+      if ((digit !== null || actions.isSeekRuleAction?.(id)) && !hotkeys.canSeekToPercent(session)) continue;
       if ((id.startsWith('seek') || id === 'previousFrame' || id === 'nextFrame') && session.canSeek?.() === false) continue;
-      if (id.endsWith('Rate') && session.isForcedLive?.()) continue;
+      if ((id.endsWith('Rate') || isSpeedRuleId(id)) && session.isForcedLive?.()) continue;
       const keys = new Set([...actions.getActiveKeys(id), ...(digit === null ? [] : actions.getDigitFallbackKeys(digit))]);
       for (const key of keys) {
-        const owner = actions.getActionIdForKey(key);
+        const press = actions.getPressType(id);
+        const owner = actions.getActionIdForKey(key, press);
         if (owner && owner !== id) continue;
         const ev = this.createHotkeyEvent({ type: 'keydown', key });
         if (ev && !hotkeys.shouldSkip(ev)) out.push({ key, action: id });
@@ -186,6 +190,19 @@ export class FrameBridge {
         origin: ev.origin && ev.origin !== 'null' ? ev.origin : '*',
         bindings: Array.isArray(st?.bindings) ? st.bindings.slice(0, 64).filter(b => Number.isInteger(b?.key) && isForwarded(b?.action)) : []
       });
+      return;
+    }
+
+    if (id === 'h5ve:download-screenshot') {
+      if (!this.ctx.isTop) return;
+      const dataUrl = ev.data?.dataUrl;
+      const filename = String(ev.data?.filename || 'screenshot.png').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 80) || 'screenshot.png';
+      if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return;
+      try {
+        triggerAnchorDownload(this.ctx.doc, this.ctx.win, dataUrl, filename);
+        const origin = ev.origin && ev.origin !== 'null' ? ev.origin : '*';
+        ev.source.postMessage({ id: 'h5ve:download-screenshot-ack', reqId: ev.data?.reqId || '' }, origin);
+      } catch {}
       return;
     }
 

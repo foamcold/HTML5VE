@@ -39,14 +39,14 @@ export const createEventTarget = () => {
       listeners.set(type, list.filter(l => !(l.fn === fn && l.cap === cap)));
     },
     dispatchEvent(ev) {
-      if (!ev.target) ev.target = this;
-      if (ev.cancelable === undefined) ev.cancelable = true;
-      if (ev.defaultPrevented === undefined) ev.defaultPrevented = false;
-      ev.preventDefault = ev.preventDefault || function () { if (this.cancelable !== false) this.defaultPrevented = true; };
+      if (!ev.target) { try { ev.target = this; } catch {} }
+      if (ev.cancelable === undefined) { try { ev.cancelable = true; } catch {} }
+      if (ev.defaultPrevented === undefined) { try { ev.defaultPrevented = false; } catch {} }
+      try { ev.preventDefault = ev.preventDefault || function () { if (this.cancelable !== false) this.defaultPrevented = true; }; } catch {}
       let stopped = false;
       let stoppedImm = false;
-      ev.stopPropagation = ev.stopPropagation || (() => { stopped = true; });
-      ev.stopImmediatePropagation = ev.stopImmediatePropagation || (() => { stopped = stoppedImm = true; });
+      try { ev.stopPropagation = ev.stopPropagation || (() => { stopped = true; }); } catch {}
+      try { ev.stopImmediatePropagation = ev.stopImmediatePropagation || (() => { stopped = stoppedImm = true; }); } catch {}
 
       // Build bubbling/capture chain
       const chain = [];
@@ -330,8 +330,15 @@ export const createElement = (doc, tagName) => {
     el.checked = false;
   }
   if (tagName.toLowerCase() === 'canvas') {
-    el.getContext = () => ({ drawImage() {} });
-    el.toBlob = cb => cb({ size: 10 });
+    el.getContext = () => ({
+      save() {},
+      translate() {},
+      rotate() {},
+      restore() {},
+      drawImage() {}
+    });
+    el.toBlob = cb => cb(typeof Blob === 'function' ? new Blob(['png'], { type: 'image/png' }) : { size: 10, type: 'image/png' });
+    el.toDataURL = () => 'data:image/png;base64,iVBORw0KGgo=';
   }
   return el;
 };
@@ -460,8 +467,8 @@ export const createEnv = ({ href = 'https://example.com/watch/1', lang = 'zh-CN'
 
   const observers = [];
   class FakeMutationObserver {
-    constructor(cb) { this.cb = cb; this.disconnected = false; observers.push(this); }
-    observe(target, opts) { this.target = target; this.opts = opts; }
+    constructor(cb) { this.cb = cb; this.disconnected = false; this.targets = []; observers.push(this); }
+    observe(target, opts) { this.target = target; this.targets.push(target); this.opts = opts; }
     disconnect() { this.disconnected = true; }
     trigger(records = []) { if (!this.disconnected) this.cb(records); }
   }

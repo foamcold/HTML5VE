@@ -637,3 +637,302 @@ test('tip: YouTube Shorts vertical player floats above sibling overlay & clears 
   session.tip.clear();
   session.destroy();
 });
+
+
+test('player: rotation persists across YouTube-style mini-window style reset, reparenting, and same-URL session swap', () => {
+  const env = createEnv({ href: 'https://www.youtube.com/watch?v=rot123' });
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const mainFrame = env.doc.createElement('div');
+  mainFrame.id = 'movie_player';
+  mainFrame._rect = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 };
+  mainFrame._computed.overflowY = 'hidden';
+  mainFrame._computed.position = 'static';
+  const video = env.doc.createElement('video');
+  video._rect = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 };
+  mainFrame.appendChild(video);
+  env.doc.body.appendChild(mainFrame);
+
+  const session = new PlayerSession(ctx, video, null);
+  assert.equal(session.rotateVideo(90), 90);
+  assert.equal(video.style.transform, 'scale(0.5625) rotate(90deg)');
+  assert.equal(mainFrame.style.overflow, 'visible');
+
+  // 1. Site shrinks video into floating mini-window & wipes inline transform via cssText/transform=''
+  const miniFrame = env.doc.createElement('div');
+  miniFrame.id = 'miniplayer';
+  miniFrame._rect = { left: 900, top: 500, right: 1220, bottom: 680, width: 320, height: 180 };
+  miniFrame._computed.overflowY = 'hidden';
+  miniFrame._computed.position = 'fixed';
+  env.doc.body.appendChild(miniFrame);
+  miniFrame.appendChild(video);
+  video._rect = { left: 900, top: 500, right: 1220, bottom: 680, width: 320, height: 180 };
+  video.style.transform = '';
+
+  // Trigger MutationObserver watching video attributes
+  const videoObs = env.observers.find(o => o.targets?.includes(video));
+  assert.ok(videoObs, 'VideoRotator should observe rotated video');
+  videoObs.trigger([{ type: 'attributes', target: video, attributeName: 'style' }]);
+
+  assert.equal(session.getRotation(), 90);
+  assert.equal(video.style.transform, 'scale(0.5625) rotate(90deg)');
+  assert.equal(miniFrame.style.overflow, 'visible');
+  assert.equal(mainFrame.style.overflow, ''); // Old frame cleanly restored
+
+  // 2. Same-URL session swap (e.g. mini-window uses a second <video>) preserves rotation automatically
+  session.destroy();
+  const miniVideo = env.doc.createElement('video');
+  miniVideo._rect = { left: 900, top: 500, right: 1220, bottom: 680, width: 320, height: 180 };
+  miniFrame.appendChild(miniVideo);
+  const session2 = new PlayerSession(ctx, miniVideo, null);
+  assert.equal(session2.getRotation(), 90);
+  assert.equal(miniVideo.style.transform, 'scale(0.5625) rotate(90deg)');
+
+  // 3. Navigating to a new video URL clears page rotation memory
+  env.loc.href = 'https://www.youtube.com/watch?v=next456';
+  ctx.checkUrlChange();
+  assert.equal(ctx._pageRotation, null);
+  session2.destroy();
+});
+
+test('player: universal screenshot handles rotation, toDataURL fallback, CORS probe recovery, canvas renderer & clear error tips', async () => {
+  const env = createEnv({ href: 'https://example.com/watch/shot' });
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const shell = env.doc.createElement('div');
+  const video = env.doc.createElement('video');
+  video.videoWidth = 1280;
+  video.videoHeight = 720;
+  video.currentTime = 75;
+  shell.appendChild(video);
+  env.doc.body.appendChild(shell);
+
+  const downloads = [];
+  const createdCanvases = [];
+  const origCreate = env.doc.createElement.bind(env.doc);
+  let canvasBehavior = 'normal';
+  let probeShouldSucceed = true;
+
+  env.doc.createElement = tag => {
+    const el = origCreate(tag);
+    if (tag === 'a') {
+      const origClick = el.click.bind(el);
+      el.click = () => { downloads.push({ href: el.href, download: el.download }); origClick(); };
+    } else if (tag === 'canvas') {
+      createdCanvases.push(el);
+      if (canvasBehavior === 'nullBlob') {
+        el.toBlob = cb => cb(null);
+      } else if (canvasBehavior === 'taintedPrimary') {
+        const idx = createdCanvases.length;
+        el.toBlob = cb => {
+          if (idx === 1) throw Object.assign(new Error('Tainted canvases may not be exported'), { name: 'SecurityError' });
+          cb({ size: 20, type: 'image/png' });
+        };
+      } else if (canvasBehavior === 'taintedAlways') {
+        el.toBlob = () => { throw Object.assign(new Error('Tainted canvases may not be exported'), { name: 'SecurityError' }); };
+        el.toDataURL = () => { throw Object.assign(new Error('Tainted canvases may not be exported'), { name: 'SecurityError' }); };
+      }
+    } else if (tag === 'video') {
+      el.load = () => {
+        setTimeout(() => {
+          if (!probeShouldSucceed) { el.onerror?.(new Error('CORS blocked')); return; }
+          el.videoWidth = 1280;
+          el.videoHeight = 720;
+          el.readyState = 4;
+          el.onloadedmetadata?.();
+          el.onseeked?.();
+        }, 5);
+      };
+    }
+    return el;
+  };
+
+  const tips = [];
+  const session = new PlayerSession(ctx, video, null);
+  session.showTip = msg => tips.push(msg);
+
+  // 1. Rotated 90° video swaps screenshot canvas dimensions (720x1280) and downloads PNG
+  session.rotateVideo(90);
+  assert.equal(await session.screenshot(), true);
+  assert.equal(createdCanvases[0].width, 720);
+  assert.equal(createdCanvases[0].height, 1280);
+  assert.equal(downloads.length, 1);
+  assert.match(downloads[0].download, /\.png$/);
+  assert.equal(tips.at(-1), ctx.MSG.screenshot);
+  session.rotateVideo(0, { reset: true });
+
+  // 2. toBlob returning null falls back cleanly to toDataURL
+  canvasBehavior = 'nullBlob';
+  assert.equal(await session.screenshot(), true);
+  assert.equal(downloads.length, 2);
+  assert.ok(downloads[1].href.startsWith('data:image/png'));
+
+  // 3. Tainted cross-origin canvas recovers via anonymous CORS probe <video>
+  createdCanvases.length = 0;
+  canvasBehavior = 'taintedPrimary';
+  probeShouldSucceed = true;
+  assert.equal(await session.screenshot(), true);
+  assert.equal(downloads.length, 3);
+  assert.equal(tips.at(-1), ctx.MSG.screenshot);
+
+  // 4. Hard CORS failure & DRM show clear diagnostic tips instead of silent failure
+  canvasBehavior = 'taintedAlways';
+  probeShouldSucceed = false;
+  assert.equal(await session.screenshot(), false);
+  assert.equal(tips.at(-1), ctx.MSG.screenshotCors);
+
+  video.mediaKeys = {};
+  assert.equal(await session.screenshot(), false);
+  assert.equal(tips.at(-1), ctx.MSG.screenshotDrm);
+  video.mediaKeys = null;
+
+  // 5. Fallback visible <canvas> inside shell when <video> has 0x0 frame, and not-ready tip when none exists
+  canvasBehavior = 'normal';
+  video.videoWidth = 0;
+  video.videoHeight = 0;
+  video.readyState = 0;
+  assert.equal(await session.screenshot(), false);
+  assert.equal(tips.at(-1), ctx.MSG.screenshotNotReady);
+
+  const rendererCanvas = origCreate('canvas');
+  rendererCanvas.width = 640;
+  rendererCanvas.height = 360;
+  rendererCanvas._rect = { left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 };
+  shell.appendChild(rendererCanvas);
+  assert.equal(await session.screenshot(), true);
+  assert.equal(downloads.length, 4);
+
+  session.destroy();
+});
+
+test('player: tap speed presets toggle previous rate and stay fully synced with Z/X/C and multiple hold speeds', () => {
+  const env = createEnv({ href: 'https://video.example.com/speed' });
+  env.gm.setValue('defaultRate', 1);
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const video = env.doc.createElement('video');
+  env.doc.body.appendChild(video);
+  const session = new PlayerSession(ctx, video, null);
+
+  // 1. Tap preset 2x -> 2x, tap 2x again -> restores 1x
+  session.togglePresetRate(2);
+  assert.equal(video.playbackRate, 2);
+  session.togglePresetRate(2);
+  assert.equal(video.playbackRate, 1);
+
+  // 2. Tap 2x -> tap 3x -> tap 3x again restores 2x
+  session.togglePresetRate(2);
+  assert.equal(video.playbackRate, 2);
+  session.togglePresetRate(3);
+  assert.equal(video.playbackRate, 3);
+  session.togglePresetRate(3);
+  assert.equal(video.playbackRate, 2);
+
+  // 3. Linkage with Z: at 2x, press Z -> 1x, press Z again -> 2x
+  session.resetOrRestoreRate();
+  assert.equal(video.playbackRate, 1);
+  session.resetOrRestoreRate();
+  assert.equal(video.playbackRate, 2);
+
+  // 4. Linkage with C/X: adjust to 1.5x -> tap 3x -> tap 3x restores 1.5x
+  session.resetOrRestoreRate(); // back to 1.0
+  session.adjustRate(0.5);      // 1.5
+  assert.equal(video.playbackRate, 1.5);
+  session.togglePresetRate(3);  // 3.0 (saves lastRate=1.5)
+  assert.equal(video.playbackRate, 3);
+  session.togglePresetRate(3);  // restores 1.5
+  assert.equal(video.playbackRate, 1.5);
+
+  // 5. Tap preset 1x while at 1.5x -> 1x; BOTH Z and tapping 1x again restore 1.5x
+  session.togglePresetRate(1);
+  assert.equal(video.playbackRate, 1);
+  session.resetOrRestoreRate();
+  assert.equal(video.playbackRate, 1.5);
+  session.togglePresetRate(1);
+  assert.equal(video.playbackRate, 1);
+  session.togglePresetRate(1);
+  assert.equal(video.playbackRate, 1.5);
+
+  // 6. Per-rule hold speeds apply custom target rate and restore active rate on release
+  session.beginHoldSpeed();
+  session.armHoldSpeed(4);
+  assert.equal(video.playbackRate, 4);
+  session.endHoldSpeed();
+  assert.equal(video.playbackRate, 1.5);
+
+  session.destroy();
+});
+
+
+test('player: visually obvious actions stay silent while rate/volume/seek/error tips remain active', async () => {
+  const env = createEnv({ href: 'https://video.example.com/quiet-tips' });
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const video = env.doc.createElement('video');
+  video.duration = 120;
+  env.doc.body.appendChild(video);
+  const session = new PlayerSession(ctx, video, null);
+  const tips = [];
+  session.showTip = msg => tips.push(msg);
+
+  // Visually obvious actions: play/pause, fullscreen, web fullscreen, PiP, rotate, next -> NO toast
+  session.playPause();
+  session.toggleFullscreen();
+  session.exitFullscreenOrWebFullscreen();
+  session.toggleWebFullscreen();
+  session.exitFullscreenOrWebFullscreen();
+  session.togglePip();
+  session.togglePip(); // exit PiP so subsequent rotateVideo succeeds
+  session.rotateVideo(90);
+  session.rotateVideo(0, { reset: true });
+  session.playNext();
+  await new Promise(r => setTimeout(r, 170));
+  assert.deepEqual(tips, []);
+
+  // Non-obvious / numeric / error actions -> DO show tips
+  session.adjustRate(0.5);
+  session.adjustVolume(-0.1);
+  session.toggleMute();
+  session.seek(5);
+  session.seekToPercent(50);
+  env.doc.pictureInPictureElement = video;
+  session.rotateVideo(90); // Blocked by PiP -> error tip
+  env.doc.pictureInPictureElement = null;
+  assert.equal(tips.length, 6);
+
+  session.destroy();
+});
+
+
+test('tip: scales cleanly across mini-window, 2K watch/fullscreen, and 4K viewports', () => {
+  const env = createEnv();
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const shell = env.doc.createElement('div');
+  shell.className = 'video-js';
+  const video = env.doc.createElement('video');
+  shell.appendChild(video);
+  env.doc.body.appendChild(shell);
+  const session = new PlayerSession(ctx, video, null);
+
+  // Mini-window (320x180 on 1280px viewport) -> compact scale < 1
+  env.win.innerWidth = 1280;
+  shell._rect = video._rect = { left: 0, top: 0, right: 320, bottom: 180, width: 320, height: 180 };
+  session.showTip('Mini');
+  const stack = shell.querySelector('.h5-video-tip-stack');
+  const miniScale = Number(stack.style.getPropertyValue('--h5-tip-scale'));
+  assert.ok(miniScale >= 0.88 && miniScale <= 1);
+
+  // 2K fullscreen (2560x1440) -> noticeably larger scale (~1.67)
+  env.win.innerWidth = 2560;
+  env.win.innerHeight = 1440;
+  shell._rect = video._rect = { left: 0, top: 0, right: 2560, bottom: 1440, width: 2560, height: 1440 };
+  session.tip.syncPosition();
+  const qhdScale = Number(stack.style.getPropertyValue('--h5-tip-scale'));
+  assert.ok(qhdScale >= 1.55 && qhdScale <= 1.75);
+
+  // 4K fullscreen (3840x2160) -> capped at 1.85
+  env.win.innerWidth = 3840;
+  env.win.innerHeight = 2160;
+  shell._rect = video._rect = { left: 0, top: 0, right: 3840, bottom: 2160, width: 3840, height: 2160 };
+  session.tip.syncPosition();
+  const uhdScale = Number(stack.style.getPropertyValue('--h5-tip-scale'));
+  assert.ok(uhdScale > qhdScale && uhdScale <= 1.85);
+
+  session.destroy();
+});

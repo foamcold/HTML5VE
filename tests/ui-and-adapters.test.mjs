@@ -330,3 +330,76 @@ test('adapters: YouTube, Bilibili, TikTok (scoped cards, cinema, React fiber vol
     assert.equal(ctx.currentSession, null);
   }
 });
+
+
+test('settings-panel: custom speed rules card adds/updates/deletes rules and stays synced with Shortcuts tab', () => {
+  const env = createEnv();
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  const panel = new SettingsPanel(ctx, actions);
+  panel.open();
+
+  // Initial card renders only the default 3x hold rule (ArrowRight)
+  assert.equal(panel.speedRuleList.querySelectorAll('.h5-sr-row').length, 1);
+
+  // Click "+ Tap Speed" adds a tap 2x rule and syncs to both views
+  const addTapBtn = panel.sidebar.querySelector('#button-speed-rule-add-tap');
+  assert.ok(addTapBtn);
+  addTapBtn.click();
+  assert.equal(actions.getSpeedRules().length, 2);
+  assert.equal(panel.speedRuleList.querySelectorAll('.h5-sr-row').length, 2);
+
+  // Update the new rule's rate to 1.5x and bind digit '2' (50)
+  const newRule = actions.getSpeedRules()[1];
+  panel.updateSpeedRule(newRule.id, { rate: 1.5 });
+  assert.equal(actions.getSpeedRule(newRule.id).rate, 1.5);
+  assert.equal(panel.getActionInfo(newRule.id).label.includes('1.5x'), true);
+
+  // Searchable in Shortcuts tab by target rate
+  assert.equal(panel.setHotkeySearch('1.5x'), true);
+  assert.equal(panel.getFilteredHotkeyEntries().some(e => e.definition.id === newRule.id), true);
+
+  // Delete custom rule removes it cleanly from both views
+  panel.removeSpeedRule(newRule.id);
+  assert.equal(actions.getSpeedRules().length, 1);
+  assert.equal(panel.speedRuleList.querySelectorAll('.h5-sr-row').length, 1);
+});
+
+
+test('settings-panel: custom seek rules card & auto-dismissing floating notification toast', async () => {
+  const env = createEnv();
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  const panel = new SettingsPanel(ctx, actions);
+  panel.open();
+
+  // Initial seek rules card renders 10 default digit rules (0%-90%)
+  assert.equal(panel.seekRuleList.querySelectorAll('.h5-seek-row').length, 10);
+
+  // Add a custom seek rule via button -> triggers floating toast
+  const addSeekBtn = panel.sidebar.querySelector('#button-seek-rule-add');
+  assert.ok(addSeekBtn);
+  addSeekBtn.click();
+  assert.equal(actions.getSeekRules().length, 11);
+  assert.equal(panel.seekRuleList.querySelectorAll('.h5-seek-row').length, 11);
+  assert.equal(panel.hotkeyStatus.classList.contains('h5-panel-toast'), true);
+  assert.equal(panel.hotkeyStatus.classList.contains('is-visible'), true);
+  assert.equal(panel.hotkeyStatus.textContent, ctx.MSG.hotkeySaved);
+
+  // Update & search custom seek rule in Shortcuts tab
+  const created = actions.getSeekRules().at(-1);
+  panel.updateSeekRule(created.id, { percent: 77 });
+  assert.equal(panel.getActionInfo(created.id).label.includes('77%'), true);
+  assert.equal(panel.setHotkeySearch('77%'), true);
+  assert.equal(panel.getFilteredHotkeyEntries().some(e => e.definition.id === created.id), true);
+
+  // Delete custom seek rule
+  panel.removeSeekRule(created.id);
+  assert.equal(actions.getSeekRules().length, 10);
+
+  // Closing sidebar clears the floating toast immediately (never permanently stuck)
+  const closeBtn = panel.sidebar.querySelector('.h5-sidebar-close');
+  closeBtn.click();
+  assert.equal(panel.hotkeyStatus.classList.contains('is-visible'), false);
+  assert.equal(panel.hotkeyStatus.textContent, '');
+});

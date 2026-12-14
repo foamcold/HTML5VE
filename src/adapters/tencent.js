@@ -128,18 +128,13 @@ class TencentFakeSession {
   }
 
   playPause() {
-    if (this.fwd('playPause') || !this.clickControl(PLAY_SELS)) return;
-    setTimeout(() => {
-      const btn = this.queryControl(PLAY_SELS);
-      const lbl = btn ? `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.textContent || ''}` : '';
-      this.showTip(/暂停/.test(lbl) ? this.ctx.MSG.play : this.ctx.MSG.pause);
-    }, 80);
+    if (this.fwd('playPause')) return;
+    this.clickControl(PLAY_SELS);
   }
 
   toggleFullscreen() {
     if (this.fwd('toggleFullscreen')) return;
     if (!this.clickControl(FS_SELS)) this.fullScreen?.toggle();
-    setTimeout(() => this.showTip(this.fullScreen?.isFull() ? this.ctx.MSG.fullscreen : this.ctx.MSG.exitFullscreen), 150);
   }
 
   isWebFullscreen() {
@@ -151,27 +146,23 @@ class TencentFakeSession {
   toggleWebFullscreen() {
     if (this.fwd('toggleWebFullscreen')) return;
     if (!this.clickControl(WEB_FS_SELS)) this.fullPage?.toggle();
-    setTimeout(() => this.showTip(this.isWebFullscreen() ? this.ctx.MSG.webFullscreen : this.ctx.MSG.exitWebFullscreen), 150);
   }
 
   exitFullscreenOrWebFullscreen() {
     if (this.fwd('exitFullscreenOrWebFullscreen')) return;
     if (this.fullScreen?.isFull()) {
       if (!this.clickControl(FS_SELS)) this.fullScreen.exit();
-      this.showTip(this.ctx.MSG.exitFullscreen);
     } else if (this.isWebFullscreen()) {
       if (!this.clickControl(WEB_FS_SELS)) this.fullPage?.exit();
-      this.showTip(this.ctx.MSG.exitWebFullscreen);
     }
   }
 
   togglePip() {
-    if (!this.fwd('togglePip') && this.clickControl('.txp_btn_pip, [aria-label*="画中画"].txp_btn')) this.showTip(this.ctx.MSG.pipEnter);
+    if (!this.fwd('togglePip')) this.clickControl('.txp_btn_pip, [aria-label*="画中画"].txp_btn');
   }
 
   playNext() {
     if (this.fwd('playNext')) return;
-    this.showTip(this.ctx.MSG.nextMV);
     this.clickControl(NEXT_SELS);
   }
 

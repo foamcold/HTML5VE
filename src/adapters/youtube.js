@@ -60,7 +60,7 @@ export const createYoutubeAdapter = ctx => {
     flags: { takeOverLeftHoldOnVideo: true },
 
     getShell(video) {
-      return closest(video, 'ytd-reel-video-renderer, #shorts-player, #player') || null;
+      return closest(video, 'ytd-reel-video-renderer, #shorts-player, #miniplayer, #player') || null;
     },
 
     // YouTube Shorts relies on native left-click / pointerdown on the reel card to toggle pause,
@@ -73,9 +73,13 @@ export const createYoutubeAdapter = ctx => {
     // On YouTube Shorts, multiple preloaded reels exist in DOM; never bind to inactive reel videos
     // or hidden background #movie_player videos left over from SPA navigation from /watch -> /shorts.
     isIgnoredVideo(video) {
-      if (video.closest?.('ytd-video-preview, .ytd-video-preview, #miniplayer') ||
-          video.classList?.contains('ytp-miniplayer-video')) {
+      if (video.closest?.('ytd-video-preview, .ytd-video-preview')) {
         return true;
+      }
+      if (video.closest?.('#miniplayer') || video.classList?.contains('ytp-miniplayer-video')) {
+        const main = ctx.query('#movie_player video');
+        if (main && main !== video && main.isConnected && !main.paused) return true;
+        if (video.paused && !video.currentSrc && !video.src) return true;
       }
       const reel = video.closest?.('ytd-reel-video-renderer');
       if (reel) {

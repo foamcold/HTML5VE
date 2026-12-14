@@ -1,9 +1,90 @@
-import { getDigitPercent, getSetting, normalizeSetting } from '../core/config.js';
+import { getDigitPercents, getSetting, isDigitPercentCustomized, isSettingCustomized, normalizeSetting } from '../core/config.js';
 import { SHIFT_MASK, formatKey, isMouseDblKey, keyId, mouseDblKeyId, mouseKeyId, normalizeKey } from '../core/keys.js';
 
-export const CONFIG_VERSION = 2;
+export const CONFIG_VERSION = 3;
 export const STORAGE_KEY = 'hotkeyConfig';
 export const PREPARE_PRESS_TYPE = 'prepare';
+export const DEFAULT_HOLD_SPEED_ID = 'holdSpeed';
+export const SPEED_RULE_PREFIX = 'speedRule_';
+export const SEEK_RULE_PREFIX = 'seekRule_';
+
+export const isSpeedRuleId = id =>
+  id === DEFAULT_HOLD_SPEED_ID || String(id || '').startsWith(SPEED_RULE_PREFIX);
+
+export const isSeekRuleId = id =>
+  /^seekPercent[0-9]$/.test(String(id || '')) || String(id || '').startsWith(SEEK_RULE_PREFIX);
+
+const parseDefaultDigitIndex = id => {
+  const m = String(id || '').match(/^seekPercent([0-9])$/);
+  return m ? Number(m[1]) : null;
+};
+
+const toPress = v => (v === 'hold' ? 'hold' : 'tap');
+const slotOf = (key, press) => `${key}|${toPress(press)}`;
+const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+const normalizeSpeedRate = (rate, fallback = 3) => normalizeSetting('defaultRate', rate, fallback);
+const normalizeSeekPercent = (percent, fallback = 50) => normalizeSetting('digitPercent', percent, fallback);
+
+export const DEFAULT_SPEED_RULES = Object.freeze([
+  Object.freeze({ id: DEFAULT_HOLD_SPEED_ID, mode: 'hold', rate: 3, defaultKeys: Object.freeze([39]) })
+]);
+
+export const DEFAULT_SEEK_RULES = Object.freeze(
+  Array.from({ length: 10 }, (_, d) =>
+    Object.freeze({ id: `seekPercent${d}`, percent: d * 10, digitIndex: d, defaultKeys: Object.freeze([48 + d, 96 + d]) })
+  )
+);
+
+const createSpeedRuleDefinition = rule => {
+  const mode = toPress(rule.mode);
+  const rate = normalizeSpeedRate(rule.rate, mode === 'hold' ? 3 : 2);
+  const defaultKeys = Array.isArray(rule.defaultKeys) ? rule.defaultKeys.slice() : [];
+  const base = {
+    id: rule.id,
+    pressType: mode,
+    speedRule: { mode, rate },
+    defaultKeys,
+    ...(defaultKeys.length ? { defaultKey: defaultKeys[0] } : {})
+  };
+  if (mode === 'hold') {
+    return {
+      ...base,
+      prepare: (s, ev) => s.beginHoldSpeed?.(ev),
+      handler: (s, ev) => s.armHoldSpeed?.(rate, ev)
+    };
+  }
+  return {
+    ...base,
+    handler: (s, ev) => s.togglePresetRate?.(rate, ev)
+  };
+};
+
+const createSeekRuleDefinition = rule => {
+  const digitIndex = Number.isInteger(rule.digitIndex) ? rule.digitIndex : null;
+  const percent = normalizeSeekPercent(rule.percent, digitIndex !== null ? digitIndex * 10 : 50);
+  const defaultKeys = Array.isArray(rule.defaultKeys) ? rule.defaultKeys.slice() : [];
+  return {
+    id: rule.id,
+    pressType: 'tap',
+    seekRule: { percent },
+    defaultKeys,
+    ...(defaultKeys.length ? { defaultKey: defaultKeys[0] } : {}),
+    ...(digitIndex !== null ? { digitIndex } : {}),
+    handler: session => {
+      if (typeof session?.seekToPercent !== 'function') return false;
+      try {
+        const ok = typeof session.canSeekToPercent === 'function'
+          ? session.canSeekToPercent()
+          : !(session.isForcedLive?.() ?? session.ctx?.config?.isLive) &&
+            Number.isFinite(Number(session.video?.duration)) && Number(session.video?.duration) > 0;
+        if (!ok) return false;
+        return session.seekToPercent(percent) !== false;
+      } catch {
+        return false;
+      }
+    }
+  };
+};
 
 const getSeekSecs = (session, large = false) => {
   const name = large ? 'seekLargeSeconds' : 'seekSeconds';
@@ -26,33 +107,6 @@ const getVolStep = session => {
   return getSetting(session?.ctx?.GM || session?.GM, 'volumeStep');
 };
 
-const getDigitPct = (session, digit) => {
-  const fb = digit * 10;
-  try {
-    const v = session?.getDigitSeekPercent?.(digit);
-    if (v !== undefined && v !== null && v !== '') return normalizeSetting('digitPercent', v, fb);
-  } catch {}
-  try {
-    return getDigitPercent(session?.ctx?.GM || session?.GM, digit) ?? fb;
-  } catch {
-    return fb;
-  }
-};
-
-const makeDigitHandler = digit => session => {
-  if (typeof session?.seekToPercent !== 'function') return false;
-  try {
-    const ok = typeof session.canSeekToPercent === 'function'
-      ? session.canSeekToPercent()
-      : !(session.isForcedLive?.() ?? session.ctx?.config?.isLive) &&
-        Number.isFinite(Number(session.video?.duration)) && Number(session.video?.duration) > 0;
-    if (!ok) return false;
-    return session.seekToPercent(getDigitPct(session, digit)) !== false;
-  } catch {
-    return false;
-  }
-};
-
 export const ACTION_DEFINITIONS = [
   { id: 'resetRate', defaultKey: 90, handler: s => s.resetOrRestoreRate() },
   { id: 'decreaseRate', defaultKey: 88, handler: s => s.adjustRate(-0.1) },
@@ -68,13 +122,6 @@ export const ACTION_DEFINITIONS = [
     repeatable: true,
     pressType: 'tap',
     handler: s => (typeof s.seekForward === 'function' ? s.seekForward() : s.seek(getSeekSecs(s)))
-  },
-  {
-    id: 'holdSpeed',
-    defaultKeys: [39, mouseKeyId(0)],
-    pressType: 'hold',
-    prepare: (s, ev) => s.beginHoldSpeed?.(ev),
-    handler: (s, ev) => s.armHoldSpeed?.(ev)
   },
   { id: 'seekForwardLarge', defaultKey: 39 + SHIFT_MASK, repeatable: true, handler: s => s.seek(getSeekSecs(s, true)) },
   { id: 'previousFrame', defaultKey: 68, handler: s => s.previousFrame() },
@@ -106,19 +153,8 @@ export const ACTION_DEFINITIONS = [
   { id: 'pip', defaultKey: 73, handler: s => s.togglePip() },
   { id: 'screenshot', defaultKey: 80, handler: s => s.screenshot() },
   { id: 'cache', defaultKey: 77 + SHIFT_MASK, handler: s => s.toggleCache() },
-  { id: 'next', defaultKey: 78, handler: s => s.playNext() },
-  ...Array.from({ length: 10 }, (_, d) => ({
-    id: `seekPercent${d}`,
-    defaultKey: 48 + d,
-    defaultKeys: [48 + d, 96 + d],
-    digitIndex: d,
-    handler: makeDigitHandler(d)
-  }))
+  { id: 'next', defaultKey: 78, handler: s => s.playNext() }
 ];
-
-const toPress = v => (v === 'hold' ? 'hold' : 'tap');
-const slotOf = (key, press) => `${key}|${toPress(press)}`;
-const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
 export class ActionRegistry {
   constructor(ctx = {}) {
@@ -130,19 +166,76 @@ export class ActionRegistry {
     this.manualActions = new Map();
     this.userBindings = new Map();
     this.userEnabled = new Map();
+    this.speedRules = new Map();
+    this.seekRules = new Map();
+    this._speedRuleSeq = 1;
+    this._seekRuleSeq = 1;
     this.conflicts = [];
     this.lastError = null;
     this.registerDefaults();
   }
 
+  _syncDefinitionsOrder() {
+    const nextDefs = new Map();
+    for (const def of ACTION_DEFINITIONS) {
+      nextDefs.set(def.id, { ...def, pressType: toPress(def.pressType) });
+      if (def.id === 'increaseRate') {
+        for (const rule of this.speedRules.values()) {
+          nextDefs.set(rule.id, createSpeedRuleDefinition(rule));
+        }
+      }
+    }
+    for (const rule of this.seekRules.values()) {
+      nextDefs.set(rule.id, createSeekRuleDefinition(rule));
+    }
+    this.definitions = nextDefs;
+  }
+
+  _setDefaultSpeedRules() {
+    for (const id of Array.from(this.speedRules.keys())) {
+      this.adapterKeys.delete(id);
+      this.userBindings.delete(id);
+      this.userEnabled.delete(id);
+    }
+    this.speedRules.clear();
+    this._speedRuleSeq = 1;
+    for (const def of DEFAULT_SPEED_RULES) {
+      const rule = { id: def.id, mode: def.mode, rate: def.rate, defaultKeys: [...def.defaultKeys] };
+      this.speedRules.set(rule.id, rule);
+      this.adapterKeys.set(rule.id, new Set(rule.defaultKeys));
+      this.userEnabled.set(rule.id, true);
+    }
+    this._syncDefinitionsOrder();
+  }
+
+  _setDefaultSeekRules() {
+    for (const id of Array.from(this.seekRules.keys())) {
+      this.adapterKeys.delete(id);
+      this.userBindings.delete(id);
+      this.userEnabled.delete(id);
+    }
+    this.seekRules.clear();
+    this._seekRuleSeq = 1;
+    for (const def of DEFAULT_SEEK_RULES) {
+      const rule = { id: def.id, percent: def.percent, digitIndex: def.digitIndex, defaultKeys: [...def.defaultKeys] };
+      this.seekRules.set(rule.id, rule);
+      this.adapterKeys.set(rule.id, new Set(rule.defaultKeys));
+      this.userEnabled.set(rule.id, true);
+    }
+    this._syncDefinitionsOrder();
+  }
+
   registerDefaults() {
     this.manualActions.clear();
+    this.adapterKeys.clear();
+    this.userEnabled.clear();
     for (const def of ACTION_DEFINITIONS) {
-      this.definitions.set(def.id, { ...def, pressType: toPress(def.pressType) });
       const defaults = Array.isArray(def.defaultKeys) ? def.defaultKeys : [def.defaultKey];
       this.adapterKeys.set(def.id, new Set(defaults));
       this.userEnabled.set(def.id, true);
     }
+    this._setDefaultSpeedRules();
+    this._setDefaultSeekRules();
     this.rebuild();
   }
 
@@ -156,6 +249,206 @@ export class ActionRegistry {
   isHoldAction(id) { return this.getPressType(id) === 'hold'; }
   isRepeatable(id) { return !!this.definitions.get(id)?.repeatable; }
   isDigitAction(id) { return Number.isInteger(this.definitions.get(id)?.digitIndex); }
+  isSpeedRuleAction(id) { return this.speedRules.has(id); }
+  isSeekRuleAction(id) { return this.seekRules.has(id); }
+
+  // ---- Speed rules ----
+
+  getSpeedRule(id) {
+    const r = this.speedRules.get(id);
+    if (!r) return null;
+    return {
+      id: r.id,
+      mode: r.mode,
+      rate: r.rate,
+      isDefault: r.id === DEFAULT_HOLD_SPEED_ID,
+      enabled: this.isEnabled(r.id),
+      keys: this.getConfiguredKeys(r.id)
+    };
+  }
+
+  getSpeedRules() {
+    return Array.from(this.speedRules.keys(), id => this.getSpeedRule(id)).filter(Boolean);
+  }
+
+  _allocateSpeedRuleId() {
+    let id = `${SPEED_RULE_PREFIX}${this._speedRuleSeq++}`;
+    while (this.speedRules.has(id) || this.definitions.has(id)) {
+      id = `${SPEED_RULE_PREFIX}${this._speedRuleSeq++}`;
+    }
+    return id;
+  }
+
+  addSpeedRule({ mode = 'tap', rate, keys = [], enabled = true } = {}) {
+    this.lastError = null;
+    const normMode = toPress(mode);
+    const normRate = normalizeSpeedRate(rate, normMode === 'hold' ? 3 : 2);
+    const id = this._allocateSpeedRuleId();
+    const rule = { id, mode: normMode, rate: normRate, defaultKeys: [] };
+
+    const keyList = Array.isArray(keys) ? keys : (keys === null || keys === undefined ? [] : [keys]);
+    const normalizedKeys = [];
+    for (const item of keyList) {
+      if (item === null || item === undefined || item === '') continue;
+      const n = normalizeKey(item);
+      if (n === null || (normMode === 'hold' && isMouseDblKey(n))) {
+        this.lastError = { type: 'invalid', actionId: id, key: item };
+        return null;
+      }
+      if (!normalizedKeys.includes(n)) normalizedKeys.push(n);
+    }
+
+    this.speedRules.set(id, rule);
+    this.adapterKeys.set(id, new Set());
+    this.userBindings.set(id, normalizedKeys);
+    this.userEnabled.set(id, Boolean(enabled));
+    this._syncDefinitionsOrder();
+
+    const ok = this.commit(id, () => {
+      this.speedRules.delete(id);
+      this.adapterKeys.delete(id);
+      this.userBindings.delete(id);
+      this.userEnabled.delete(id);
+      this._syncDefinitionsOrder();
+    });
+    return ok ? this.getSpeedRule(id) : null;
+  }
+
+  updateSpeedRule(id, patch = {}) {
+    const prev = this.speedRules.get(id);
+    if (!prev || !patch || typeof patch !== 'object') return false;
+    this.lastError = null;
+    const nextMode = patch.mode !== undefined ? toPress(patch.mode) : prev.mode;
+    const nextRate = patch.rate !== undefined ? normalizeSpeedRate(patch.rate, prev.rate) : prev.rate;
+    const currentKeys = this.getConfiguredKeys(id);
+    if (nextMode === 'hold') {
+      const bad = currentKeys.find(k => isMouseDblKey(k));
+      if (bad !== undefined) {
+        this.lastError = { type: 'invalid', actionId: id, key: bad };
+        return false;
+      }
+    }
+    const prevCopy = { ...prev, defaultKeys: [...prev.defaultKeys] };
+    prev.mode = nextMode;
+    prev.rate = nextRate;
+    this._syncDefinitionsOrder();
+    return this.commit(id, () => {
+      this.speedRules.set(id, prevCopy);
+      this._syncDefinitionsOrder();
+    });
+  }
+
+  removeSpeedRule(id) {
+    if (!this.speedRules.has(id)) return false;
+    this.lastError = null;
+    this.speedRules.delete(id);
+    this.adapterKeys.delete(id);
+    this.userBindings.delete(id);
+    this.userEnabled.delete(id);
+    this._syncDefinitionsOrder();
+    this.rebuild();
+    return true;
+  }
+
+  resetSpeedRules() {
+    this.lastError = null;
+    this._setDefaultSpeedRules();
+    this.rebuild();
+    return true;
+  }
+
+  // ---- Seek percent rules ----
+
+  getSeekRule(id) {
+    const r = this.seekRules.get(id);
+    if (!r) return null;
+    return {
+      id: r.id,
+      percent: r.percent,
+      digitIndex: Number.isInteger(r.digitIndex) ? r.digitIndex : null,
+      isDefault: Number.isInteger(r.digitIndex),
+      enabled: this.isEnabled(r.id),
+      keys: this.getConfiguredKeys(r.id)
+    };
+  }
+
+  getSeekRules() {
+    return Array.from(this.seekRules.keys(), id => this.getSeekRule(id)).filter(Boolean);
+  }
+
+  _allocateSeekRuleId() {
+    let id = `${SEEK_RULE_PREFIX}${this._seekRuleSeq++}`;
+    while (this.seekRules.has(id) || this.definitions.has(id)) {
+      id = `${SEEK_RULE_PREFIX}${this._seekRuleSeq++}`;
+    }
+    return id;
+  }
+
+  addSeekRule({ percent = 50, keys = [], enabled = true } = {}) {
+    this.lastError = null;
+    const normPercent = normalizeSeekPercent(percent, 50);
+    const id = this._allocateSeekRuleId();
+    const rule = { id, percent: normPercent, digitIndex: null, defaultKeys: [] };
+
+    const keyList = Array.isArray(keys) ? keys : (keys === null || keys === undefined ? [] : [keys]);
+    const normalizedKeys = [];
+    for (const item of keyList) {
+      if (item === null || item === undefined || item === '') continue;
+      const n = normalizeKey(item);
+      if (n === null) {
+        this.lastError = { type: 'invalid', actionId: id, key: item };
+        return null;
+      }
+      if (!normalizedKeys.includes(n)) normalizedKeys.push(n);
+    }
+
+    this.seekRules.set(id, rule);
+    this.adapterKeys.set(id, new Set());
+    this.userBindings.set(id, normalizedKeys);
+    this.userEnabled.set(id, Boolean(enabled));
+    this._syncDefinitionsOrder();
+
+    const ok = this.commit(id, () => {
+      this.seekRules.delete(id);
+      this.adapterKeys.delete(id);
+      this.userBindings.delete(id);
+      this.userEnabled.delete(id);
+      this._syncDefinitionsOrder();
+    });
+    return ok ? this.getSeekRule(id) : null;
+  }
+
+  updateSeekRule(id, patch = {}) {
+    const prev = this.seekRules.get(id);
+    if (!prev || !patch || typeof patch !== 'object') return false;
+    this.lastError = null;
+    const nextPercent = patch.percent !== undefined ? normalizeSeekPercent(patch.percent, prev.percent) : prev.percent;
+    prev.percent = nextPercent;
+    this._syncDefinitionsOrder();
+    this.rebuild();
+    return true;
+  }
+
+  removeSeekRule(id) {
+    if (!this.seekRules.has(id)) return false;
+    this.lastError = null;
+    this.seekRules.delete(id);
+    this.adapterKeys.delete(id);
+    this.userBindings.delete(id);
+    this.userEnabled.delete(id);
+    this._syncDefinitionsOrder();
+    this.rebuild();
+    return true;
+  }
+
+  resetSeekRules() {
+    this.lastError = null;
+    this._setDefaultSeekRules();
+    this.rebuild();
+    return true;
+  }
+
+  // ---- Digit fallback helpers ----
 
   getDigitActionIndex(id) {
     const idx = this.definitions.get(id)?.digitIndex;
@@ -169,7 +462,7 @@ export class ActionRegistry {
 
   isDigitFallbackEnabled(digit) {
     const id = this.getDigitActionId(digit);
-    return !!id && this.isEnabled(id) && !this.hasCustomBinding(id);
+    return !!id && this.seekRules.has(id) && this.isEnabled(id) && !this.hasCustomBinding(id);
   }
 
   getDigitFallbackIndexForKey(key) {
@@ -191,7 +484,9 @@ export class ActionRegistry {
       defaultKey: d.defaultKey,
       pressType: d.pressType,
       ...(Array.isArray(d.defaultKeys) ? { defaultKeys: [...d.defaultKeys] } : {}),
-      ...(Number.isInteger(d.digitIndex) ? { digitIndex: d.digitIndex } : {})
+      ...(Number.isInteger(d.digitIndex) ? { digitIndex: d.digitIndex } : {}),
+      ...(d.speedRule ? { speedRule: { ...d.speedRule } } : {}),
+      ...(d.seekRule ? { seekRule: { ...d.seekRule } } : {})
     }));
   }
 
@@ -202,7 +497,9 @@ export class ActionRegistry {
       defaultKey: d.defaultKey,
       pressType: d.pressType,
       ...(Array.isArray(d.defaultKeys) ? { defaultKeys: [...d.defaultKeys] } : {}),
-      ...(Number.isInteger(d.digitIndex) ? { digitIndex: d.digitIndex } : {})
+      ...(Number.isInteger(d.digitIndex) ? { digitIndex: d.digitIndex } : {}),
+      ...(d.speedRule ? { speedRule: { ...d.speedRule } } : {}),
+      ...(d.seekRule ? { seekRule: { ...d.seekRule } } : {})
     } : null;
   }
 
@@ -445,9 +742,6 @@ export class ActionRegistry {
     const current = hadPrev ? prev : this.getConfiguredKeys(id);
     const base = current.filter(k => k !== n);
     if (base.length === current.length) return false;
-    // Keep an explicit empty array `[]` when the user removes the last shortcut so the action
-    // becomes unassigned instead of snapping back to its default key (which could even conflict
-    // with another action that took over the default key).
     this.userBindings.set(id, base);
     return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
   }
@@ -458,9 +752,26 @@ export class ActionRegistry {
     const hadPrev = this.hasCustomBinding(id);
     const prevBind = this.userBindings.get(id);
     const prevEn = this.isEnabled(id);
+    const prevSpeed = this.speedRules.has(id) ? { ...this.speedRules.get(id), defaultKeys: [...this.speedRules.get(id).defaultKeys] } : null;
+    const prevSeek = this.seekRules.has(id) ? { ...this.seekRules.get(id), defaultKeys: [...this.seekRules.get(id).defaultKeys] } : null;
+
+    if (id === DEFAULT_HOLD_SPEED_ID && prevSpeed) {
+      const def = DEFAULT_SPEED_RULES[0];
+      this.speedRules.set(id, { id: def.id, mode: def.mode, rate: def.rate, defaultKeys: [...def.defaultKeys] });
+      this._syncDefinitionsOrder();
+    }
+    const dIdx = parseDefaultDigitIndex(id);
+    if (dIdx !== null && prevSeek) {
+      const def = DEFAULT_SEEK_RULES[dIdx];
+      this.seekRules.set(id, { id: def.id, percent: def.percent, digitIndex: def.digitIndex, defaultKeys: [...def.defaultKeys] });
+      this._syncDefinitionsOrder();
+    }
     this.userBindings.delete(id);
     this.userEnabled.set(id, true);
     return this.commit(id, () => {
+      if (prevSpeed) this.speedRules.set(id, prevSpeed);
+      if (prevSeek) this.seekRules.set(id, prevSeek);
+      if (prevSpeed || prevSeek) this._syncDefinitionsOrder();
       if (hadPrev) this.userBindings.set(id, prevBind);
       this.userEnabled.set(id, prevEn);
     });
@@ -469,24 +780,115 @@ export class ActionRegistry {
   resetAll() {
     this.manualActions.clear();
     this.userBindings.clear();
+    this._setDefaultSpeedRules();
+    this._setDefaultSeekRules();
     for (const id of this.definitions.keys()) this.userEnabled.set(id, true);
     this.lastError = null;
     this.rebuild();
     return true;
   }
 
-  loadUserConfig(raw) {
+  loadUserConfig(raw, { legacyHoldRate = null, legacyDigitPercents = null } = {}) {
     this.manualActions.clear();
     this.userBindings.clear();
+    this._setDefaultSpeedRules();
+    this._setDefaultSeekRules();
     for (const id of this.definitions.keys()) this.userEnabled.set(id, true);
     this.lastError = null;
     if (typeof raw === 'string') {
       try { raw = JSON.parse(raw); } catch { raw = null; }
     }
+    const applyLegacy = () => {
+      let dirty = false;
+      if (legacyHoldRate !== null) {
+        const defRule = this.speedRules.get(DEFAULT_HOLD_SPEED_ID);
+        if (defRule) {
+          defRule.rate = normalizeSpeedRate(legacyHoldRate, defRule.rate);
+          dirty = true;
+        }
+      }
+      if (Array.isArray(legacyDigitPercents)) {
+        for (let d = 0; d <= 9; d++) {
+          const rule = this.seekRules.get(`seekPercent${d}`);
+          if (rule && legacyDigitPercents[d] !== undefined) {
+            rule.percent = normalizeSeekPercent(legacyDigitPercents[d], rule.percent);
+            dirty = true;
+          }
+        }
+      }
+      if (dirty) this._syncDefinitionsOrder();
+    };
+
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      applyLegacy();
       this.rebuild();
       return false;
     }
+
+    if (Array.isArray(raw.speedRules)) {
+      for (const id of Array.from(this.speedRules.keys())) {
+        this.adapterKeys.delete(id);
+        this.userBindings.delete(id);
+        this.userEnabled.delete(id);
+      }
+      this.speedRules.clear();
+      let maxSeq = 0;
+      for (const item of raw.speedRules) {
+        if (!item || typeof item !== 'object') continue;
+        const rawId = typeof item.id === 'string' && isSpeedRuleId(item.id) ? item.id : null;
+        const id = rawId && !this.speedRules.has(rawId) ? rawId : this._allocateSpeedRuleId();
+        const m = id.match(/^speedRule_(\d+)$/);
+        if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
+        const mode = toPress(item.mode);
+        const rate = normalizeSpeedRate(item.rate, mode === 'hold' ? 3 : 2);
+        const defaultKeys = id === DEFAULT_HOLD_SPEED_ID ? [...DEFAULT_SPEED_RULES[0].defaultKeys] : [];
+        this.speedRules.set(id, { id, mode, rate, defaultKeys });
+        this.adapterKeys.set(id, new Set(defaultKeys));
+        this.userEnabled.set(id, true);
+      }
+      this._speedRuleSeq = Math.max(this._speedRuleSeq, maxSeq + 1);
+      this._syncDefinitionsOrder();
+    } else if (legacyHoldRate !== null) {
+      const defRule = this.speedRules.get(DEFAULT_HOLD_SPEED_ID);
+      if (defRule) {
+        defRule.rate = normalizeSpeedRate(legacyHoldRate, defRule.rate);
+        this._syncDefinitionsOrder();
+      }
+    }
+
+    if (Array.isArray(raw.seekRules)) {
+      for (const id of Array.from(this.seekRules.keys())) {
+        this.adapterKeys.delete(id);
+        this.userBindings.delete(id);
+        this.userEnabled.delete(id);
+      }
+      this.seekRules.clear();
+      let maxSeq = 0;
+      for (const item of raw.seekRules) {
+        if (!item || typeof item !== 'object') continue;
+        const rawId = typeof item.id === 'string' && isSeekRuleId(item.id) ? item.id : null;
+        const id = rawId && !this.seekRules.has(rawId) ? rawId : this._allocateSeekRuleId();
+        const m = id.match(/^seekRule_(\d+)$/);
+        if (m) maxSeq = Math.max(maxSeq, Number(m[1]));
+        const dIdx = parseDefaultDigitIndex(id);
+        const defaultKeys = dIdx !== null ? [...DEFAULT_SEEK_RULES[dIdx].defaultKeys] : [];
+        const percent = normalizeSeekPercent(item.percent, dIdx !== null ? dIdx * 10 : 50);
+        this.seekRules.set(id, { id, percent, digitIndex: dIdx, defaultKeys });
+        this.adapterKeys.set(id, new Set(defaultKeys));
+        this.userEnabled.set(id, true);
+      }
+      this._seekRuleSeq = Math.max(this._seekRuleSeq, maxSeq + 1);
+      this._syncDefinitionsOrder();
+    } else if (Array.isArray(legacyDigitPercents)) {
+      for (let d = 0; d <= 9; d++) {
+        const rule = this.seekRules.get(`seekPercent${d}`);
+        if (rule && legacyDigitPercents[d] !== undefined) {
+          rule.percent = normalizeSeekPercent(legacyDigitPercents[d], rule.percent);
+        }
+      }
+      this._syncDefinitionsOrder();
+    }
+
     const enabled = raw.enabled && typeof raw.enabled === 'object' ? raw.enabled : {};
     const bindings = raw.bindings && typeof raw.bindings === 'object' ? raw.bindings : {};
     for (const id of this.definitions.keys()) {
@@ -519,13 +921,28 @@ export class ActionRegistry {
       if (!keys?.length) bindings[id] = [];
       else bindings[id] = keys.length === 1 ? keys[0] : keys.slice();
     }
-    return { version: CONFIG_VERSION, enabled, bindings };
+    const speedRules = Array.from(this.speedRules.values(), r => ({
+      id: r.id,
+      mode: r.mode,
+      rate: r.rate
+    }));
+    const seekRules = Array.from(this.seekRules.values(), r => ({
+      id: r.id,
+      percent: r.percent
+    }));
+    return { version: CONFIG_VERSION, enabled, bindings, speedRules, seekRules };
   }
 
   loadFromStorage(storage, key = STORAGE_KEY) {
     let raw = null;
     try { raw = storage?.getValue?.(key, null); } catch {}
-    return this.loadUserConfig(raw);
+    const legacyHoldRate = isSettingCustomized(storage, 'longPressRate')
+      ? getSetting(storage, 'longPressRate')
+      : null;
+    const legacyDigitPercents = isDigitPercentCustomized(storage)
+      ? getDigitPercents(storage)
+      : null;
+    return this.loadUserConfig(raw, { legacyHoldRate, legacyDigitPercents });
   }
 
   saveToStorage(storage, key = STORAGE_KEY) {

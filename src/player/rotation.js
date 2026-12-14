@@ -1,12 +1,32 @@
+const sameBox = (a, b) =>
+  !!(a && b && Math.abs(a.width - b.width) <= 1.5 && Math.abs(a.height - b.height) <= 1.5);
+
+const stripSuffix = (value, suffix) => {
+  const cur = String(value || '').trim();
+  const suf = String(suffix || '').trim();
+  if (!cur || !suf) return cur;
+  if (cur === suf) return '';
+  if (cur.endsWith(` ${suf}`)) return cur.slice(0, -(suf.length + 1)).trim();
+  return cur;
+};
+
 export class VideoRotator {
   constructor(ctx, video) {
     this.ctx = ctx;
     this.video = video;
+    this.targetAngle = 0;
     this.applied = null;
+    this._applying = false;
+    this._watchers = [];
+    this._syncHandle = null;
+    this._syncIsRaf = false;
+    this._syncBurst = { ts: 0, count: 0 };
+    this._onLayout = () => this.scheduleSync();
   }
 
   getAngle() {
-    return this.applied?.video === this.video ? this.applied.angle : 0;
+    if (this.applied?.video === this.video) return this.applied.angle;
+    return this.targetAngle;
   }
 
   canRotate() {
@@ -28,9 +48,14 @@ export class VideoRotator {
 
   measure(node) {
     try {
+      const ow = Number(node?.offsetWidth);
+      const oh = Number(node?.offsetHeight);
+      if (Number.isFinite(ow) && Number.isFinite(oh) && ow > 0 && oh > 0) {
+        return { width: ow, height: oh };
+      }
       const r = node?.getBoundingClientRect?.();
       if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height)) return null;
-      return { width: Number(node.offsetWidth) || r.width, height: Number(node.offsetHeight) || r.height };
+      return { width: ow || r.width, height: oh || r.height };
     } catch {
       return null;
     }
@@ -102,29 +127,34 @@ export class VideoRotator {
     };
   }
 
-  restoreState(state) {
+  restoreVideoState(state) {
     const v = state?.video;
     const orig = state?.original;
-    if (v?.style && orig) {
-      if (orig.prop === 'rotate') {
-        v.style.rotate = orig.value;
-        v.style.scale = orig.scale ?? '';
-      } else {
-        v.style.transform = orig.value;
-        if (orig.origin !== undefined) v.style.transformOrigin = orig.origin;
-      }
+    if (!v?.style || !orig) return;
+    if (orig.prop === 'rotate') {
+      v.style.rotate = orig.value;
+      v.style.scale = orig.scale ?? '';
+    } else {
+      v.style.transform = orig.value;
+      if (orig.origin !== undefined) v.style.transformOrigin = orig.origin;
     }
-    const f = state?.frame;
-    if (f?.node?.style) {
-      const st = f.node.style;
-      st.position = f.position;
-      st.overflow = f.overflow;
-      st.overflowClipMargin = f.overflowClipMargin;
-      st.width = f.width;
-      st.height = f.height;
-      st.maxWidth = f.maxWidth;
-      st.maxHeight = f.maxHeight;
-    }
+  }
+
+  restoreFrameState(f) {
+    if (!f?.node?.style) return;
+    const st = f.node.style;
+    st.position = f.position;
+    st.overflow = f.overflow;
+    st.overflowClipMargin = f.overflowClipMargin;
+    st.width = f.width;
+    st.height = f.height;
+    st.maxWidth = f.maxWidth;
+    st.maxHeight = f.maxHeight;
+  }
+
+  restoreState(state) {
+    this.restoreVideoState(state);
+    this.restoreFrameState(state?.frame);
   }
 
   disableTransition() {
@@ -132,54 +162,265 @@ export class VideoRotator {
     if (!st || st.transition === 'none') return;
     const prev = st.transition;
     st.transition = 'none';
-    const restore = () => { st.transition = prev; };
+    const restore = () => {
+      const was = this._applying;
+      this._applying = true;
+      try { st.transition = prev; } finally { this._applying = was; }
+    };
     try {
       const raf = this.ctx.win?.requestAnimationFrame;
       if (raf) raf(() => raf(restore));
-      else setTimeout(restore, 32);
+      else {
+        const t = setTimeout(restore, 32);
+        t?.unref?.();
+      }
     } catch {
       restore();
     }
   }
 
-  apply(angle) {
+  cancelScheduledSync() {
+    if (this._syncHandle === null) return;
+    try {
+      if (this._syncIsRaf) this.ctx.win?.cancelAnimationFrame?.(this._syncHandle);
+      else clearTimeout(this._syncHandle);
+    } catch {}
+    this._syncHandle = null;
+    this._syncIsRaf = false;
+  }
+
+  scheduleSync() {
+    if (!this.targetAngle || this._syncHandle !== null) return;
+    const run = () => {
+      this._syncHandle = null;
+      this._syncIsRaf = false;
+      this.sync();
+    };
+    try {
+      const raf = this.ctx.win?.requestAnimationFrame;
+      if (typeof raf === 'function') {
+        this._syncIsRaf = true;
+        this._syncHandle = raf(run);
+        return;
+      }
+    } catch {}
+    this._syncIsRaf = false;
+    const t = setTimeout(run, 16);
+    t?.unref?.();
+    this._syncHandle = t;
+  }
+
+  stopWatching() {
+    this.cancelScheduledSync();
+    for (const fn of this._watchers.splice(0)) {
+      try { fn(); } catch {}
+    }
+  }
+
+  startWatching() {
+    this.stopWatching();
+    if (!this.targetAngle || !this.video) return;
+    const win = this.ctx.win;
+    const doc = this.ctx.doc;
     const v = this.video;
-    if (!v?.style) return;
-    if (this.applied?.video === v) this.restoreState(this.applied);
-    const snap = this.readVideoStyle();
-    if (angle === 0) {
-      this.applied = { video: v, angle: 0, original: null, frame: null };
-      return;
+    const frame = this.applied?.frame?.node;
+    const MO = win?.MutationObserver || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+    if (MO) {
+      try {
+        const obs = new MO(() => {
+          if (!this._applying && this.targetAngle) this.sync();
+        });
+        obs.observe(v, { attributes: true, attributeFilter: ['style', 'class'] });
+        if (frame && frame !== v) {
+          obs.observe(frame, { attributes: true, attributeFilter: ['style', 'class'] });
+        }
+        this._watchers.push(() => obs.disconnect());
+      } catch {}
     }
-    const quarter = angle % 180 !== 0;
-    const frame = this.findFrame(quarter);
-    const photo = this.readFrameStyle(frame);
-    const scale = quarter ? Math.min(1, this.fitScale(frame)) : 1;
-    const rot = `rotate(${angle}deg)`;
-    if (snap.prop === 'rotate') {
-      v.style.rotate = [snap.value.trim(), rot].filter(Boolean).join(' ');
-      if (scale < 1) v.style.scale = String(+scale.toFixed(4));
-    } else {
-      const kept = snap.value.trim();
-      const parts = [kept && kept !== 'none' ? kept : '', scale < 1 ? `scale(${+scale.toFixed(4)})` : '', rot].filter(Boolean);
-      v.style.transform = parts.join(' ');
-      v.style.transformOrigin = 'center center';
+    const RO = win?.ResizeObserver || (typeof ResizeObserver !== 'undefined' ? ResizeObserver : null);
+    if (RO) {
+      try {
+        const ro = new RO(() => {
+          if (!this._applying && this.targetAngle) this.scheduleSync();
+        });
+        ro.observe(v);
+        if (frame && frame !== v) ro.observe(frame);
+        this._watchers.push(() => ro.disconnect());
+      } catch {}
     }
-    if (scale < 1) this.disableTransition();
-    if (frame?.style) {
-      if (photo.posComputed === 'static') frame.style.position = 'relative';
-      frame.style.overflow = 'visible';
-      if ('overflowClipMargin' in frame.style) frame.style.overflowClipMargin = '200%';
-      if (photo.isVideo && scale < 1) {
-        frame.style.maxWidth = 'none';
-        frame.style.maxHeight = 'none';
+    const bind = (target, type, fn, opts) => {
+      if (!target?.addEventListener) return;
+      try {
+        target.addEventListener(type, fn, opts);
+        this._watchers.push(() => { try { target.removeEventListener(type, fn, opts); } catch {} });
+      } catch {}
+    };
+    bind(win, 'resize', this._onLayout, { passive: true });
+    bind(doc, 'fullscreenchange', this._onLayout);
+    bind(doc, 'webkitfullscreenchange', this._onLayout);
+    bind(v, 'resize', this._onLayout);
+    bind(v, 'loadedmetadata', this._onLayout);
+    bind(v, 'leavepictureinpicture', this._onLayout);
+  }
+
+  needsSync() {
+    const a = this.applied;
+    const v = this.video;
+    if (!a || a.video !== v || !this.targetAngle) return { needed: true, styleTampered: true };
+    const st = v.style || {};
+    const styleTampered = a.original?.prop === 'rotate'
+      ? (st.rotate !== a.writtenRotate || (a.writtenScale ? st.scale !== a.writtenScale : false))
+      : (st.transform !== a.writtenTransform || st.transformOrigin !== 'center center');
+    if (styleTampered) return { needed: true, styleTampered: true };
+
+    if (v.parentElement !== a.parent) return { needed: true, styleTampered: false };
+    const frameNode = a.frame?.node;
+    if (frameNode && frameNode !== v) {
+      if (frameNode.isConnected === false || !frameNode.contains?.(v)) {
+        return { needed: true, styleTampered: false };
+      }
+      if (frameNode.style?.overflow !== 'visible') {
+        return { needed: true, styleTampered: false };
       }
     }
-    this.applied = { video: v, angle, original: snap, frame: photo };
+    const vBox = this.measure(v);
+    if (vBox && !sameBox(vBox, a.videoBox)) return { needed: true, styleTampered: false };
+    if (frameNode && frameNode !== v) {
+      const fBox = this.measure(frameNode);
+      if (fBox && !sameBox(fBox, a.frameBox)) return { needed: true, styleTampered: false };
+    }
+    return { needed: false, styleTampered: false };
+  }
+
+  captureFreshOriginal(applied) {
+    const cur = this.readVideoStyle();
+    if (!applied?.original) return cur;
+    if (cur.prop === 'rotate') {
+      return {
+        prop: 'rotate',
+        value: stripSuffix(cur.value, applied.writtenSuffix),
+        scale: cur.scale === applied.writtenScale ? (applied.original.scale ?? '') : cur.scale
+      };
+    }
+    return {
+      prop: 'transform',
+      value: stripSuffix(cur.value, applied.writtenSuffix),
+      origin: cur.origin === 'center center' ? (applied.original.origin ?? '') : cur.origin,
+      scale: cur.scale
+    };
+  }
+
+  sync() {
+    if (!this.targetAngle || this._applying || !this.video || !this.canRotate()) return false;
+    if (this.video.isConnected === false) return false;
+    const { needed, styleTampered } = this.needsSync();
+    if (!needed) return false;
+
+    const now = Date.now();
+    if (now - this._syncBurst.ts < 200) {
+      if (this._syncBurst.count >= 20) return false;
+      this._syncBurst.count++;
+    } else {
+      this._syncBurst = { ts: now, count: 1 };
+    }
+
+    const prevFrame = this.applied?.frame?.node || null;
+    const freshOrig = styleTampered ? this.captureFreshOriginal(this.applied) : this.applied?.original;
+    this.apply(this.targetAngle, { overrideOriginal: freshOrig });
+    if (this.applied?.frame?.node !== prevFrame) this.startWatching();
+    return true;
+  }
+
+  apply(angle, { overrideOriginal = null } = {}) {
+    const v = this.video;
+    if (!v?.style) return;
+    const normalized = (((Math.round(Number(angle) / 90) * 90) % 360) + 360) % 360;
+    this.targetAngle = normalized;
+    this._applying = true;
+    try {
+      if (this.applied?.video === v) {
+        if (overrideOriginal) this.restoreFrameState(this.applied.frame);
+        else this.restoreState(this.applied);
+      }
+      if (normalized === 0) {
+        this.stopWatching();
+        this.applied = { video: v, angle: 0, original: null, frame: null };
+        return;
+      }
+      const snap = overrideOriginal ? { ...overrideOriginal } : this.readVideoStyle();
+      // Temporarily restore base video transform before measuring if overrideOriginal came from an already-rotated state
+      if (overrideOriginal) {
+        if (snap.prop === 'rotate') {
+          v.style.rotate = snap.value;
+          v.style.scale = snap.scale ?? '';
+        } else {
+          v.style.transform = snap.value;
+          if (snap.origin !== undefined) v.style.transformOrigin = snap.origin;
+        }
+      }
+      const quarter = normalized % 180 !== 0;
+      const frame = this.findFrame(quarter);
+      const photo = this.readFrameStyle(frame);
+      const scale = quarter ? Math.min(1, this.fitScale(frame)) : 1;
+      const rot = `rotate(${normalized}deg)`;
+      const scalePart = scale < 1 ? `scale(${+scale.toFixed(4)})` : '';
+      let writtenTransform = '';
+      let writtenRotate = '';
+      let writtenScale = '';
+      let writtenSuffix = rot;
+      if (snap.prop === 'rotate') {
+        writtenRotate = [snap.value.trim(), rot].filter(Boolean).join(' ');
+        v.style.rotate = writtenRotate;
+        if (scale < 1) {
+          writtenScale = String(+scale.toFixed(4));
+          v.style.scale = writtenScale;
+        }
+      } else {
+        const kept = snap.value.trim();
+        writtenSuffix = [scalePart, rot].filter(Boolean).join(' ');
+        const parts = [kept && kept !== 'none' ? kept : '', writtenSuffix].filter(Boolean);
+        writtenTransform = parts.join(' ');
+        v.style.transform = writtenTransform;
+        v.style.transformOrigin = 'center center';
+      }
+      if (scale < 1 && !overrideOriginal) this.disableTransition();
+      if (frame?.style) {
+        if (photo.posComputed === 'static') frame.style.position = 'relative';
+        frame.style.overflow = 'visible';
+        if ('overflowClipMargin' in frame.style) frame.style.overflowClipMargin = '200%';
+        if (photo.isVideo && scale < 1) {
+          frame.style.maxWidth = 'none';
+          frame.style.maxHeight = 'none';
+        }
+      }
+      this.applied = {
+        video: v,
+        angle: normalized,
+        original: snap,
+        frame: photo,
+        parent: v.parentElement,
+        videoBox: this.measure(v),
+        frameBox: frame && frame !== v ? this.measure(frame) : null,
+        writtenTransform,
+        writtenRotate,
+        writtenScale,
+        writtenSuffix
+      };
+      this.startWatching();
+    } finally {
+      this._applying = false;
+    }
   }
 
   reset() {
-    if (this.applied) this.restoreState(this.applied);
-    this.applied = null;
+    this.stopWatching();
+    this.targetAngle = 0;
+    this._applying = true;
+    try {
+      if (this.applied) this.restoreState(this.applied);
+      this.applied = null;
+    } finally {
+      this._applying = false;
+    }
   }
 }

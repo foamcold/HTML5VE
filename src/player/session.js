@@ -9,8 +9,7 @@ import {
   goNextByNumberedUrl,
   isLinkActivationTarget,
   isVisibleEnough,
-  nodeMetaText,
-  sleep
+  nodeMetaText
 } from '../core/dom.js';
 import { getKeyCode } from '../core/keys.js';
 import { findBuiltInShell, findVisiblePlayTrigger, hasVideoSource, isVideoRendered } from '../core/player-detect.js';
@@ -18,6 +17,7 @@ import { canBoostMediaSource, canUseAudioBoost, getVolumeBoost, hasKnownMediaSou
 import { FullPage, FullScreen } from './fullscreen.js';
 import { SiteMemory } from './memory.js';
 import { VideoRotator } from './rotation.js';
+import { captureVideoScreenshot } from './screenshot.js';
 import { SeekController } from './seek.js';
 import { TipManager } from './tip.js';
 
@@ -44,8 +44,7 @@ export class PlayerSession {
     };
     this.volumeBoost = this.boostedLevel = this.pendingBoostLevel = this.boostNoticeReason = null;
     this.userActivated = this.isLongPressingSpeed = false;
-    this.holdSpeedOriginalRate = this.recalledRate = null;
-    this._tipTimer = 0;
+    this.holdSpeedOriginalRate = this.recalledRate = this.lastRate = null;
 
     this.rateMemory = new SiteMemory(ctx, video, {
       event: 'ratechange',
@@ -64,6 +63,7 @@ export class PlayerSession {
         if (now >= mem.ignoreUntil && now < mem.gestureUntil) {
           mem.restoreUntil = 0;
           mem.userModified = true;
+          if (!sameNum(cur, this.getDefaultRate())) this.recalledRate = cur;
           this.rememberRate(cur);
           return;
         }
@@ -122,6 +122,9 @@ export class PlayerSession {
     this.cleanups.push(this.volumeMemory.bind());
     this.applyRememberedVolume();
     this.cleanups.push(this.tip.trackNativeControls(this.video));
+    if (this.ctx._pageRotation?.angle && this.ctx._pageRotation.href === String(this.ctx.loc?.href || this.ctx._lastHref || '')) {
+      this.rotator.apply(this.ctx._pageRotation.angle);
+    }
     const onMediaReady = () => this.updateShell();
     for (const type of ['loadedmetadata', 'canplay', 'playing']) {
       this.video.addEventListener(type, onMediaReady);
@@ -208,16 +211,50 @@ export class PlayerSession {
 
   adjustRate(delta) {
     if (!this.video || !this.supportsPlaybackRate()) return false;
-    return this.setPlaybackRate(normalizeSetting('defaultRate', this.getCurrentRate() + delta, this.getDefaultRate()), `${this.ctx.MSG.speedRate}%sx`, { persist: true });
+    const def = this.getDefaultRate();
+    const prev = this.getCurrentRate();
+    const next = normalizeSetting('defaultRate', prev + delta, def);
+    if (!sameNum(prev, next)) this.lastRate = prev;
+    if (!sameNum(next, def)) this.recalledRate = next;
+    return this.setPlaybackRate(next, `${this.ctx.MSG.speedRate}%sx`, { persist: true });
   }
 
   resetOrRestoreRate() {
     if (!this.video || !this.supportsPlaybackRate()) return false;
     const def = this.getDefaultRate();
     const cur = this.getCurrentRate();
-    if (!sameNum(cur, def)) this.recalledRate = cur;
-    const target = sameNum(cur, def) ? (this.recalledRate && !sameNum(this.recalledRate, def) ? this.recalledRate : def) : def;
+    if (!sameNum(cur, def)) {
+      this.recalledRate = cur;
+      this.lastRate = cur;
+      return this.setPlaybackRate(def, `${this.ctx.MSG.speedRate}%sx`, { persist: true });
+    }
+    const target = (this.recalledRate && !sameNum(this.recalledRate, def))
+      ? this.recalledRate
+      : ((this.lastRate && !sameNum(this.lastRate, def)) ? this.lastRate : def);
+    if (!sameNum(target, cur)) this.lastRate = cur;
     return this.setPlaybackRate(target, `${this.ctx.MSG.speedRate}%sx`, { persist: true });
+  }
+
+  togglePresetRate(targetRate) {
+    if (!this.video || !this.supportsPlaybackRate()) return false;
+    const def = this.getDefaultRate();
+    const cur = this.getCurrentRate();
+    const wanted = normalizeSetting('defaultRate', targetRate, def);
+    if (sameNum(cur, wanted)) {
+      const fallback = (this.lastRate && !sameNum(this.lastRate, cur))
+        ? this.lastRate
+        : (sameNum(cur, def) && this.recalledRate && !sameNum(this.recalledRate, cur) ? this.recalledRate : cur);
+      if (!sameNum(fallback, cur)) {
+        this.lastRate = cur;
+        if (!sameNum(fallback, def)) this.recalledRate = fallback;
+        return this.setPlaybackRate(fallback, this.ctx.MSG.speedReset || `${this.ctx.MSG.speedRate}%sx`, { persist: true });
+      }
+      return this.setPlaybackRate(cur, `${this.ctx.MSG.speedRate}%sx`, { persist: true });
+    }
+    this.lastRate = cur;
+    if (!sameNum(wanted, def)) this.recalledRate = wanted;
+    else if (!sameNum(cur, def)) this.recalledRate = cur;
+    return this.setPlaybackRate(wanted, `${this.ctx.MSG.speedRate}%sx`, { persist: true });
   }
 
   isInsideShellPath(path) {
@@ -381,6 +418,7 @@ export class PlayerSession {
 
     if (this.shell === nextShell && this.fullPage && this.fullScreen) {
       this.resolveButtons();
+      if (this.rotator.getAngle()) this.rotator.sync();
       return this.shell;
     }
     this.fullPage?.destroy();
@@ -389,6 +427,7 @@ export class PlayerSession {
     this.fullPage = new FullPage(this.ctx, this.shell, () => this.video);
     this.fullScreen = new FullScreen(this.ctx, this.shell || this.video, () => this.video);
     this.resolveButtons();
+    if (this.rotator.getAngle()) this.rotator.sync();
     return this.shell;
   }
 
@@ -423,11 +462,10 @@ export class PlayerSession {
 
   // ---- Playback, Seek, Hold, Rotation, Fullscreen, Tools ----
 
-  playPause({ silent = false } = {}) {
+  playPause() {
     this.seeker.cancel();
     if (this.cache.cached) this.finishCache(true);
     if (this.isLongPressingSpeed) this.endHoldSpeed();
-    clearTimeout(this._tipTimer);
     if (!(this.callControl('play') || this.clickButton('play'))) {
       if (this.video.paused) {
         const triggerPlayBtn = () => {
@@ -454,12 +492,6 @@ export class PlayerSession {
       } else {
         this.video.pause?.();
       }
-    }
-    if (!silent) {
-      this._tipTimer = setTimeout(() => {
-        this._tipTimer = 0;
-        this.showTip(this.video.paused ? this.ctx.MSG.pause : this.ctx.MSG.play);
-      }, 50);
     }
   }
 
@@ -502,11 +534,14 @@ export class PlayerSession {
     return true;
   }
 
-  armHoldSpeed() {
+  armHoldSpeed(rate) {
     if (!this.video || this.isLongPressingSpeed) return false;
     if (!this.supportsPlaybackRate()) return this.seekForward() !== false;
     if (this.holdSpeedOriginalRate === null) this.holdSpeedOriginalRate = this.getCurrentRate();
-    const target = getSetting(this.ctx.GM, 'longPressRate');
+    const num = Number(rate);
+    const target = Number.isFinite(num) && num > 0
+      ? normalizeSetting('defaultRate', num, this.getDefaultRate())
+      : getSetting(this.ctx.GM, 'longPressRate');
     this.isLongPressingSpeed = true;
     try { this.video.playbackRate = target; } catch { this.isLongPressingSpeed = false; return false; }
     let resumed = false;
@@ -536,7 +571,7 @@ export class PlayerSession {
     if (!this.video) return false;
     const angle = this.rotator.rotate(delta, opts);
     if (angle === false) { this.showTip(this.ctx.MSG.rotateUnavailable); return false; }
-    this.showTip(angle === 0 ? this.ctx.MSG.rotateReset : (angle > 180 ? this.ctx.MSG.rotateLeft.replace('%s', String(360 - angle)) : this.ctx.MSG.rotateRight.replace('%s', String(angle))));
+    this.ctx._pageRotation = angle ? { href: String(this.ctx.loc?.href || this.ctx._lastHref || ''), angle } : null;
     return angle;
   }
 
@@ -552,14 +587,12 @@ export class PlayerSession {
   toggleFullscreen() {
     this.updateShell();
     if (!(this.callControl('fullscreen') || this.clickButton('fullscreen'))) this.fullScreen.toggle();
-    setTimeout(() => this.showTip(this.fullScreen.isFull() ? this.ctx.MSG.fullscreen : this.ctx.MSG.exitFullscreen), 100);
   }
 
   toggleWebFullscreen() {
     if (!this.ctx.isTop) return this.ctx.win.top.postMessage({ id: 'h5ve:toggle-iframe-web-fullscreen' }, '*');
     this.updateShell();
     if (!(this.callControl('webFullscreen') || this.clickButton('webFullscreen'))) this.fullPage.toggle();
-    setTimeout(() => this.showTip(this.isWebFullscreen() ? this.ctx.MSG.webFullscreen : this.ctx.MSG.exitWebFullscreen), 150);
   }
 
   fullscreenAction(ev) {
@@ -575,47 +608,25 @@ export class PlayerSession {
   exitFullscreenOrWebFullscreen() {
     if (this.fullScreen?.isFull()) {
       if (!(this.callControl('fullscreen') || this.clickButton('fullscreen'))) this.fullScreen.exit();
-      return this.showTip(this.ctx.MSG.exitFullscreen);
+      return;
     }
     if (!this.ctx.isTop) return this.ctx.win.top.postMessage({ id: 'h5ve:is-iframe-web-fullscreen' }, '*');
     if (this.isWebFullscreen()) {
       if (!(this.callControl('webFullscreen') || this.clickButton('webFullscreen'))) this.fullPage.exit();
-      this.showTip(this.ctx.MSG.exitWebFullscreen);
     }
   }
 
   togglePip() {
     if (!this.video?.requestPictureInPicture) return;
     if (!this.ctx.doc.pictureInPictureElement) {
-      this.video.requestPictureInPicture().then(() => this.showTip(this.ctx.MSG.pipEnter)).catch(err => alert(this.ctx.MSG.cantOpenPIP + err));
+      this.video.requestPictureInPicture().catch(err => alert(this.ctx.MSG.cantOpenPIP + err));
     } else {
-      this.ctx.doc.exitPictureInPicture().then(() => this.showTip(this.ctx.MSG.pipExit)).catch(err => alert(this.ctx.MSG.cantExitPIP + err));
+      this.ctx.doc.exitPictureInPicture().catch(err => alert(this.ctx.MSG.cantExitPIP + err));
     }
   }
 
   screenshot() {
-    if (!this.video) return;
-    try {
-      const c = this.ctx.doc.createElement('canvas');
-      c.width = this.video.videoWidth;
-      c.height = this.video.videoHeight;
-      c.getContext('2d').drawImage(this.video, 0, 0, c.width, c.height);
-      c.toBlob(async blob => {
-        if (!blob) return;
-        const url = URL.createObjectURL(blob);
-        const a = this.ctx.doc.createElement('a');
-        a.onclick = ev => ev.stopPropagation();
-        a.href = url;
-        a.download = `${Date.now().toString(36)}.png`;
-        a.style.display = 'none';
-        (this.ctx.doc.body || this.ctx.doc.documentElement).appendChild(a);
-        a.click();
-        a.remove();
-        this.showTip(this.ctx.MSG.screenshot);
-        await sleep(500);
-        URL.revokeObjectURL(url);
-      });
-    } catch {}
+    return captureVideoScreenshot(this);
   }
 
   checkCacheProgress() {
@@ -659,7 +670,6 @@ export class PlayerSession {
   toggleCache() { this.cache.cached ? this.finishCache() : this.startCache(); }
 
   playNext() {
-    this.showTip(this.ctx.MSG.nextMV);
     if (!this.ctx.isTop) return this.ctx.win.top.postMessage({ id: 'h5ve:play-next' }, '*');
     const scoped = this.ctx.config.flags?.scopedNextControl === true || this.adapter?.flags?.scopedNextControl === true;
     if (this.callControl('next') || scoped || this.clickButton('next')) return;
@@ -706,14 +716,13 @@ export class PlayerSession {
   }
 
   destroy() {
-    clearTimeout(this._tipTimer);
     this.seeker.cancel();
     this.finishCache(true);
     this.resetTemporarySpeed();
     this.rotator.reset();
     this.dropVolumeBoost();
     for (const fn of this.cleanups.splice(0)) { try { fn(); } catch {} }
-    if (this.tip?.activeVideo === this.video) this.tip.stopTracking();
+    if (this.tip?.activeVideo === this.video) this.tip.clear();
     this.fullPage?.destroy();
     if (this.ctx.currentSession === this) this.ctx.currentSession = null;
   }

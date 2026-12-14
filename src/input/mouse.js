@@ -760,6 +760,11 @@ export class MouseHotkeyManager {
         this.abortGesture();
         return;
       }
+      if (ev?.type === 'contextmenu' && this.gesture?.button === 2 &&
+          (this.gesture.tap || this.hotkeys.isHoldArmed?.(this.gesture.token))) {
+        stopEvent(ev);
+        return;
+      }
       const s = this.suppress;
       if (!s) return;
       const now = Date.now();

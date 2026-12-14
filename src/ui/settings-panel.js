@@ -1,11 +1,8 @@
 import {
-  DEFAULT_DIGIT_PERCENTS,
   SPECS,
   clamp,
-  getDigitPercents,
   getSetting,
   normalizeSetting,
-  setDigitPercents,
   setSetting
 } from '../core/config.js';
 import { appendNodes, clearChildren, containsDeep, h, stopEvent } from '../core/dom.js';
@@ -17,6 +14,8 @@ export const HOTKEY_PAGE_SIZES = [5, 10, 15, 20];
 
 const GUARD_EVENTS = ['click', 'auxclick', 'contextmenu', 'dblclick'];
 const DOUBLE_CLICK_CAPTURE_WINDOW = 350;
+const STATUS_TOAST_MS = 2000;
+const STATUS_TOAST_ERROR_MS = 3200;
 
 export class SettingsPanel {
   constructor(ctx, actions) {
@@ -27,6 +26,10 @@ export class SettingsPanel {
     this.pendingOpen = false;
     this.hotkeyTableBody = null;
     this.hotkeyStatus = null;
+    this.speedRuleList = null;
+    this.seekRuleList = null;
+    this._statusTimer = null;
+    this._statusClearTimer = null;
     this.hotkeyPageSize = DEFAULT_HOTKEY_PAGE_SIZE;
     this.hotkeyPage = 1;
     this.hotkeySearchQuery = '';
@@ -63,12 +66,66 @@ export class SettingsPanel {
     this.onCaptureSelectStart = this.onCaptureSelectStart.bind(this);
   }
 
-  getActionInfo(id) { return this.ctx.MSG?.hotkeyActions?.[id] || {}; }
+  getActionInfo(id) {
+    const MSG = this.ctx.MSG || {};
+    const speedRule = this.actions.getSpeedRule?.(id);
+    if (speedRule) {
+      const rate = String(speedRule.rate);
+      if (speedRule.mode === 'hold') {
+        return {
+          label: (MSG.speedRuleHoldActionLabel || 'Hold speed (%sx)').replace('%s', rate),
+          desc: (MSG.speedRuleHoldActionDesc || '').replace('%s', rate)
+        };
+      }
+      return {
+        label: (MSG.speedRuleTapActionLabel || 'Set speed (%sx)').replace('%s', rate),
+        desc: (MSG.speedRuleTapActionDesc || '').replace('%s', rate)
+      };
+    }
+    const seekRule = this.actions.getSeekRule?.(id);
+    if (seekRule) {
+      const pct = String(seekRule.percent);
+      return {
+        label: (MSG.seekRuleActionLabel || 'Seek to %s%').replace('%s', pct),
+        desc: (MSG.seekRuleActionDesc || '').replace('%s', pct)
+      };
+    }
+    return MSG.hotkeyActions?.[id] || {};
+  }
 
-  setHotkeyStatus(msg, error = false) {
-    if (!this.hotkeyStatus) return;
-    this.hotkeyStatus.textContent = msg || '';
-    this.hotkeyStatus.classList.toggle('is-error', !!error);
+  clearHotkeyStatusTimers() {
+    clearTimeout(this._statusTimer);
+    clearTimeout(this._statusClearTimer);
+    this._statusTimer = this._statusClearTimer = null;
+  }
+
+  setHotkeyStatus(msg, error = false, { sticky = false } = {}) {
+    this.clearHotkeyStatusTimers();
+    const el = this.hotkeyStatus;
+    if (!el) return;
+    if (!msg) {
+      el.classList.remove('is-visible', 'is-error');
+      el.textContent = '';
+      return;
+    }
+    el.textContent = msg;
+    el.classList.toggle('is-error', !!error);
+    el.classList.add('is-visible');
+    if (!sticky) {
+      this._statusTimer = setTimeout(() => {
+        this._statusTimer = null;
+        el.classList.remove('is-visible');
+        this._statusClearTimer = setTimeout(() => {
+          this._statusClearTimer = null;
+          if (!el.classList.contains('is-visible')) {
+            el.classList.remove('is-error');
+            el.textContent = '';
+          }
+        }, 200);
+        this._statusClearTimer?.unref?.();
+      }, error ? STATUS_TOAST_ERROR_MS : STATUS_TOAST_MS);
+      this._statusTimer?.unref?.();
+    }
   }
 
   // ---- Search & pagination ----
@@ -225,17 +282,29 @@ export class SettingsPanel {
       addBtn.addEventListener('click', () => this.startCapture(id, recordBtn, cancelBtn, { append: true, addButton: addBtn }));
       appendNodes(keyCell, [addBtn, recordBtn, cancelBtn]);
 
-      const resetBtn = h(doc, 'button', {
-        type: 'button', className: 'h5-btn', text: MSG.hotkeyReset,
-        title: `${MSG.hotkeyReset}: ${info.label || id}`
+      const speedRule = this.actions.getSpeedRule?.(id);
+      const seekRule = this.actions.getSeekRule?.(id);
+      const customRule = (speedRule && !speedRule.isDefault) ? 'speed' : ((seekRule && !seekRule.isDefault) ? 'seek' : null);
+      const opBtn = customRule
+        ? h(doc, 'button', {
+            type: 'button', className: 'h5-btn is-danger', text: MSG.speedRuleDelete || 'Delete',
+            title: `${MSG.speedRuleDelete || 'Delete'}: ${info.label || id}`
+          })
+        : h(doc, 'button', {
+            type: 'button', className: 'h5-btn', text: MSG.hotkeyReset,
+            title: `${MSG.hotkeyReset}: ${info.label || id}`
+          });
+      opBtn.addEventListener('click', () => {
+        if (customRule === 'speed') this.removeSpeedRule(id);
+        else if (customRule === 'seek') this.removeSeekRule(id);
+        else this.resetAction(id);
       });
-      resetBtn.addEventListener('click', () => this.resetAction(id));
 
       return h(doc, 'div', { className: enabled ? 'h5-hk-row' : 'h5-hk-row is-off' }, [
         h(doc, 'div', { className: 'h5-hk-toggle' }, toggle),
         main,
         keyCell,
-        h(doc, 'div', { style: 'text-align:right;' }, resetBtn)
+        h(doc, 'div', { style: 'text-align:right;' }, opBtn)
       ]);
     }).filter(Boolean);
   }
@@ -255,6 +324,169 @@ export class SettingsPanel {
     if (this.hotkeyNextButton) this.hotkeyNextButton.disabled = this.hotkeyPage >= pageCount;
   }
 
+  renderSpeedRules() {
+    if (!this.speedRuleList) return;
+    const doc = this.ctx.doc;
+    const MSG = this.ctx.MSG;
+    const rules = this.actions.getSpeedRules?.() || [];
+    const spec = SPECS.defaultRate;
+    const rows = rules.map(rule => {
+      const id = rule.id;
+      const hold = rule.mode === 'hold';
+      const info = this.getActionInfo(id);
+      const toggle = h(doc, 'input', {
+        type: 'checkbox', className: 'h5-switch', checked: rule.enabled,
+        'aria-label': `${MSG.hotkeyEnabled}: ${info.label || id}`
+      });
+      toggle.addEventListener('change', () => this.toggleAction(id, toggle));
+
+      const optHold = h(doc, 'option', { value: 'hold', text: MSG.speedRuleModeHold || MSG.hotkeyHoldBadge });
+      const optTap = h(doc, 'option', { value: 'tap', text: MSG.speedRuleModeTap || MSG.hotkeyTapBadge });
+      if (hold) optHold.selected = true;
+      else optTap.selected = true;
+      const modeSelect = h(doc, 'select', {
+        className: hold ? 'h5-select h5-sr-mode is-hold' : 'h5-select h5-sr-mode',
+        'aria-label': MSG.speedRuleModeLabel || 'Mode'
+      }, [optHold, optTap]);
+      modeSelect.value = rule.mode;
+      modeSelect.addEventListener('change', () => {
+        this.updateSpeedRule(id, { mode: modeSelect.value }, () => { modeSelect.value = rule.mode; });
+      });
+
+      const rateInput = h(doc, 'input', {
+        type: 'number', className: 'h5-input h5-sr-rate', value: rule.rate,
+        min: String(spec.min), max: String(spec.max), step: String(spec.step),
+        'aria-label': MSG.speedRuleRateLabel || 'Rate'
+      });
+      rateInput.addEventListener('change', () => {
+        const nextRate = normalizeSetting('defaultRate', rateInput.value, rule.rate);
+        rateInput.value = nextRate;
+        this.updateSpeedRule(id, { rate: nextRate }, () => { rateInput.value = rule.rate; });
+      });
+
+      const recordBtn = h(doc, 'button', {
+        type: 'button', className: 'h5-chip is-recording', text: MSG.hotkeyRecording,
+        title: MSG.hotkeyRecording, 'aria-label': `${MSG.hotkeyRecording}: ${info.label || id}`
+      });
+      recordBtn.style.display = 'none';
+      recordBtn.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); });
+
+      const cancelBtn = h(doc, 'button', {
+        type: 'button', className: 'h5-btn is-danger', text: MSG.hotkeyCancel,
+        title: MSG.hotkeyRecordingCancel || MSG.hotkeyCancel
+      });
+      cancelBtn.style.display = 'none';
+      cancelBtn.addEventListener('click', () => this.cancelCapture());
+
+      const keyCell = h(doc, 'div', { className: 'h5-hk-keys' },
+        rule.keys.length
+          ? rule.keys.map(k => this.buildKeyChip(id, k, hold))
+          : [h(doc, 'span', { className: 'h5-hk-desc', text: rule.enabled ? MSG.hotkeyUnassigned : MSG.hotkeyDisabled })]
+      );
+      const addBtn = h(doc, 'button', {
+        type: 'button', className: 'h5-btn', text: '+',
+        title: MSG.hotkeyAddShortcutTitle, 'aria-label': `${MSG.hotkeyAddShortcut}: ${info.label || id}`
+      });
+      addBtn.addEventListener('click', () => this.startCapture(id, recordBtn, cancelBtn, { append: true, addButton: addBtn }));
+      appendNodes(keyCell, [addBtn, recordBtn, cancelBtn]);
+
+      const delBtn = h(doc, 'button', {
+        type: 'button', className: 'h5-btn is-danger', text: MSG.speedRuleDelete || 'Delete',
+        title: `${MSG.speedRuleDelete || 'Delete'}: ${info.label || id}`
+      });
+      delBtn.addEventListener('click', () => this.removeSpeedRule(id));
+
+      return h(doc, 'div', { className: rule.enabled ? 'h5-sr-row' : 'h5-sr-row is-off' }, [
+        h(doc, 'div', { className: 'h5-hk-toggle' }, toggle),
+        modeSelect,
+        h(doc, 'div', { className: 'h5-sr-rate-wrap' }, [rateInput, h(doc, 'span', { className: 'h5-unit', text: 'x' })]),
+        keyCell,
+        h(doc, 'div', { className: 'h5-sr-ops' }, delBtn)
+      ]);
+    });
+    clearChildren(this.speedRuleList);
+    appendNodes(this.speedRuleList, rows.length ? rows : [
+      h(doc, 'div', { className: 'h5-hk-empty', text: MSG.speedRuleEmpty })
+    ]);
+  }
+
+  renderSeekRules() {
+    if (!this.seekRuleList) return;
+    const doc = this.ctx.doc;
+    const MSG = this.ctx.MSG;
+    const rules = this.actions.getSeekRules?.() || [];
+    const spec = SPECS.digitPercent;
+    const rows = rules.map(rule => {
+      const id = rule.id;
+      const info = this.getActionInfo(id);
+      const toggle = h(doc, 'input', {
+        type: 'checkbox', className: 'h5-switch', checked: rule.enabled,
+        'aria-label': `${MSG.hotkeyEnabled}: ${info.label || id}`
+      });
+      toggle.addEventListener('change', () => this.toggleAction(id, toggle));
+
+      const pctInput = h(doc, 'input', {
+        type: 'number', className: 'h5-input h5-sr-percent', value: rule.percent,
+        min: String(spec.min), max: String(spec.max), step: String(spec.step),
+        'aria-label': MSG.seekRulePercentLabel || 'Percent'
+      });
+      pctInput.addEventListener('change', () => {
+        const nextPct = normalizeSetting('digitPercent', pctInput.value, rule.percent);
+        pctInput.value = nextPct;
+        this.updateSeekRule(id, { percent: nextPct }, () => { pctInput.value = rule.percent; });
+      });
+
+      const recordBtn = h(doc, 'button', {
+        type: 'button', className: 'h5-chip is-recording', text: MSG.hotkeyRecording,
+        title: MSG.hotkeyRecording, 'aria-label': `${MSG.hotkeyRecording}: ${info.label || id}`
+      });
+      recordBtn.style.display = 'none';
+      recordBtn.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); });
+
+      const cancelBtn = h(doc, 'button', {
+        type: 'button', className: 'h5-btn is-danger', text: MSG.hotkeyCancel,
+        title: MSG.hotkeyRecordingCancel || MSG.hotkeyCancel
+      });
+      cancelBtn.style.display = 'none';
+      cancelBtn.addEventListener('click', () => this.cancelCapture());
+
+      const keyCell = h(doc, 'div', { className: 'h5-hk-keys' },
+        rule.keys.length
+          ? rule.keys.map(k => this.buildKeyChip(id, k, false))
+          : [h(doc, 'span', { className: 'h5-hk-desc', text: rule.enabled ? MSG.hotkeyUnassigned : MSG.hotkeyDisabled })]
+      );
+      const addBtn = h(doc, 'button', {
+        type: 'button', className: 'h5-btn', text: '+',
+        title: MSG.hotkeyAddShortcutTitle, 'aria-label': `${MSG.hotkeyAddShortcut}: ${info.label || id}`
+      });
+      addBtn.addEventListener('click', () => this.startCapture(id, recordBtn, cancelBtn, { append: true, addButton: addBtn }));
+      appendNodes(keyCell, [addBtn, recordBtn, cancelBtn]);
+
+      const delBtn = h(doc, 'button', {
+        type: 'button', className: 'h5-btn is-danger', text: MSG.speedRuleDelete || 'Delete',
+        title: `${MSG.speedRuleDelete || 'Delete'}: ${info.label || id}`
+      });
+      delBtn.addEventListener('click', () => this.removeSeekRule(id));
+
+      return h(doc, 'div', { className: rule.enabled ? 'h5-sr-row h5-seek-row' : 'h5-sr-row h5-seek-row is-off' }, [
+        h(doc, 'div', { className: 'h5-hk-toggle' }, toggle),
+        h(doc, 'div', { className: 'h5-sr-rate-wrap' }, [pctInput, h(doc, 'span', { className: 'h5-unit', text: '%' })]),
+        keyCell,
+        h(doc, 'div', { className: 'h5-sr-ops' }, delBtn)
+      ]);
+    });
+    clearChildren(this.seekRuleList);
+    appendNodes(this.seekRuleList, rows.length ? rows : [
+      h(doc, 'div', { className: 'h5-hk-empty', text: MSG.seekRuleEmpty })
+    ]);
+  }
+
+  renderAllRuleViews() {
+    this.renderHotkeyRows();
+    this.renderSpeedRules();
+    this.renderSeekRules();
+  }
+
   runMutation(fn, onFail) {
     if (this.captureActionId) {
       onFail?.();
@@ -268,12 +500,62 @@ export class SettingsPanel {
       return;
     }
     this.actions.saveToStorage(this.ctx.GM);
-    this.renderHotkeyRows();
+    this.renderAllRuleViews();
     this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
   }
 
   toggleAction(id, checkbox) {
     this.runMutation(() => this.actions.setEnabled(id, checkbox.checked), () => { checkbox.checked = this.actions.isEnabled(id); });
+  }
+
+  addSpeedRule(mode = 'tap', rate = mode === 'hold' ? 3 : 2) {
+    let created = null;
+    this.runMutation(() => {
+      created = this.actions.addSpeedRule?.({ mode, rate });
+      return !!created;
+    });
+    return created;
+  }
+
+  updateSpeedRule(id, patch, onFail) {
+    this.runMutation(() => this.actions.updateSpeedRule?.(id, patch), onFail);
+  }
+
+  removeSpeedRule(id) {
+    this.runMutation(() => this.actions.removeSpeedRule?.(id));
+  }
+
+  resetSpeedRules() {
+    if (this.captureActionId) this.cancelCapture();
+    this.actions.resetSpeedRules?.();
+    this.actions.saveToStorage(this.ctx.GM);
+    this.renderAllRuleViews();
+    this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
+  }
+
+  addSeekRule(percent = 50) {
+    let created = null;
+    this.runMutation(() => {
+      created = this.actions.addSeekRule?.({ percent });
+      return !!created;
+    });
+    return created;
+  }
+
+  updateSeekRule(id, patch, onFail) {
+    this.runMutation(() => this.actions.updateSeekRule?.(id, patch), onFail);
+  }
+
+  removeSeekRule(id) {
+    this.runMutation(() => this.actions.removeSeekRule?.(id));
+  }
+
+  resetSeekRules() {
+    if (this.captureActionId) this.cancelCapture();
+    this.actions.resetSeekRules?.();
+    this.actions.saveToStorage(this.ctx.GM);
+    this.renderAllRuleViews();
+    this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
   }
 
   removeShortcut(id, key) { this.runMutation(() => this.actions.removeBinding(id, key)); }
@@ -283,7 +565,7 @@ export class SettingsPanel {
     if (this.captureActionId) this.cancelCapture();
     this.actions.resetAll();
     this.actions.saveToStorage(this.ctx.GM);
-    this.renderHotkeyRows();
+    this.renderAllRuleViews();
     this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
   }
 
@@ -315,7 +597,7 @@ export class SettingsPanel {
     this.captureButton = keyBtn;
     this.captureCancelButton = cancelBtn;
     this.captureAddButton = addButton;
-    this.captureRow = keyBtn.closest?.('.h5-hk-row') || null;
+    this.captureRow = keyBtn.closest?.('.h5-hk-row, .h5-sr-row') || null;
     this.capturePrevious = { hadCustom: this.actions.hasCustomBinding(id), keys: this.actions.getConfiguredKeys(id) };
     this.captureChanged = false;
     this.ctx.currentSession?.resetTemporarySpeed?.();
@@ -330,7 +612,7 @@ export class SettingsPanel {
     cancelBtn.style.display = 'inline-flex';
     try { keyBtn.focus?.({ preventScroll: true }); } catch {}
     if (addButton?.style) addButton.style.display = 'none';
-    this.setHotkeyStatus(this.ctx.MSG.hotkeyRecording);
+    this.setHotkeyStatus(this.ctx.MSG.hotkeyRecording, false, { sticky: true });
   }
 
   clearLeftClickCapture() {
@@ -355,7 +637,7 @@ export class SettingsPanel {
     if (this.hotkeySearchInput && this.hotkeySearchInput.value !== this.hotkeySearchQuery) {
       this.hotkeySearchInput.value = this.hotkeySearchQuery;
     }
-    this.renderHotkeyRows();
+    this.renderAllRuleViews();
     if (message) this.setHotkeyStatus(message);
   }
 
@@ -472,7 +754,7 @@ export class SettingsPanel {
       if (this.captureButton) {
         this.captureButton.textContent = this.ctx.MSG.hotkeyRecordingDoubleClick || this.ctx.MSG.hotkeyRecording;
       }
-      this.setHotkeyStatus(this.ctx.MSG.hotkeyLeftClickPending || this.ctx.MSG.hotkeyRecording);
+      this.setHotkeyStatus(this.ctx.MSG.hotkeyLeftClickPending || this.ctx.MSG.hotkeyRecording, false, { sticky: true });
       this.captureLeftClickTimer = setTimeout(() => {
         this.captureLeftClickTimer = null;
         if (!this.captureActionId) return;
@@ -606,31 +888,47 @@ export class SettingsPanel {
       this.boostDiagnostic
     ]);
 
+    this.speedRuleList = h(doc, 'div', { className: 'h5-sr-body', role: 'group' });
+    const addHoldRuleBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-add-hold', className: 'h5-btn', text: MSG.speedRuleAddHold });
+    const addTapRuleBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-add-tap', className: 'h5-btn', text: MSG.speedRuleAddTap });
+    const resetSpeedRulesBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-reset', className: 'h5-btn is-danger', text: MSG.speedRuleReset });
+    addHoldRuleBtn.addEventListener('click', () => this.addSpeedRule('hold', 3));
+    addTapRuleBtn.addEventListener('click', () => this.addSpeedRule('tap', 2));
+    resetSpeedRulesBtn.addEventListener('click', () => this.resetSpeedRules());
+
+    const speedRulesCard = card(MSG.settingsSpeedRules, MSG.settingsSpeedRulesHint, [
+      h(doc, 'div', { className: 'h5-sr-toolbar' }, [
+        h(doc, 'div', { className: 'h5-sr-toolbar-left' }, [addHoldRuleBtn, addTapRuleBtn]),
+        resetSpeedRulesBtn
+      ]),
+      this.speedRuleList
+    ], 'h5-card-body h5-card-body-flush');
+    speedRulesCard.classList.add('h5-card-speed-rules');
+
     const controlsCard = card(MSG.settingsControls, null, [
-      numRow('input-longpress-rate', 'longPressRate', MSG.longPressRateLabel, null, 'x'),
       numRow('input-volume-step', 'volumeStep', MSG.volumeStepLabel, null, '%'),
       numRow('input-seek-seconds', 'seekSeconds', MSG.seekSecondsLabel, null, 's'),
       numRow('input-seek-large-seconds', 'seekLargeSeconds', MSG.seekLargeSecondsLabel, null, 's')
     ]);
 
-    const digitPercents = getDigitPercents(GM);
-    const digitCells = digitPercents.map((val, d) => {
-      const input = h(doc, 'input', {
-        type: 'number', id: `input-digit-seek-${d}`, className: 'h5-input', value: val,
-        min: '0', max: '100', step: '1', 'aria-label': MSG.digitSeekPercentLabel.replace('%s', d)
-      });
-      input.addEventListener('change', () => {
-        const next = normalizeSetting('digitPercent', input.value, DEFAULT_DIGIT_PERCENTS[d]);
-        input.value = next;
-        digitPercents[d] = next;
-        setDigitPercents(GM, digitPercents);
-      });
-      return h(doc, 'div', { className: 'h5-digit-cell' }, [text('span', 'h5-digit-key', String(d)), input]);
-    });
-    const digitCard = card(MSG.settingsDigits, MSG.digitSeekPercentHint, [h(doc, 'div', { className: 'h5-digit-grid' }, digitCells)]);
-    const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, controlsCard, digitCard]);
+    this.seekRuleList = h(doc, 'div', { className: 'h5-sr-body', role: 'group' });
+    const addSeekRuleBtn = h(doc, 'button', { type: 'button', id: 'button-seek-rule-add', className: 'h5-btn', text: MSG.seekRuleAdd });
+    const resetSeekRulesBtn = h(doc, 'button', { type: 'button', id: 'button-seek-rule-reset', className: 'h5-btn is-danger', text: MSG.seekRuleReset });
+    addSeekRuleBtn.addEventListener('click', () => this.addSeekRule(50));
+    resetSeekRulesBtn.addEventListener('click', () => this.resetSeekRules());
 
-    this.hotkeyStatus = h(doc, 'div', { className: 'h5-status', 'aria-live': 'polite' });
+    const seekRulesCard = card(MSG.settingsSeekRules, MSG.settingsSeekRulesHint, [
+      h(doc, 'div', { className: 'h5-sr-toolbar' }, [
+        h(doc, 'div', { className: 'h5-sr-toolbar-left' }, [addSeekRuleBtn]),
+        resetSeekRulesBtn
+      ]),
+      this.seekRuleList
+    ], 'h5-card-body h5-card-body-flush');
+    seekRulesCard.classList.add('h5-card-seek-rules');
+
+    const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, controlsCard, speedRulesCard, seekRulesCard]);
+
+    this.hotkeyStatus = h(doc, 'div', { className: 'h5-panel-toast', role: 'status', 'aria-live': 'polite' });
     this.hotkeySearchInput = h(doc, 'input', {
       type: 'search', id: 'input-hotkey-search', className: 'h5-search',
       placeholder: MSG.hotkeySearchPlaceholder, 'aria-label': MSG.hotkeySearchLabel
@@ -666,7 +964,6 @@ export class SettingsPanel {
         ]),
         resetAllBtn
       ]),
-      this.hotkeyStatus,
       h(doc, 'div', { className: 'h5-hk-head' }, [
         text('span', '', MSG.hotkeyEnabled),
         text('span', '', MSG.hotkeyAction),
@@ -681,7 +978,7 @@ export class SettingsPanel {
     const tabSettings = h(doc, 'button', { type: 'button', className: 'h5-tab active', text: MSG.tabSettings });
     const tabHotkeys = h(doc, 'button', { type: 'button', className: 'h5-tab', text: MSG.tabHotkeys });
     const switchTab = showHotkeys => {
-      if (!showHotkeys && this.captureActionId) this.cancelCapture();
+      if (this.captureActionId) this.cancelCapture();
       tabHotkeys.classList.toggle('active', showHotkeys);
       tabSettings.classList.toggle('active', !showHotkeys);
       panelHotkeys.style.display = showHotkeys ? 'block' : 'none';
@@ -689,6 +986,7 @@ export class SettingsPanel {
     };
     closeBtn.addEventListener('click', () => {
       if (this.captureActionId) this.cancelCapture();
+      this.setHotkeyStatus('');
       this.sidebar.classList.remove('active');
     });
     tabSettings.addEventListener('click', () => switchTab(false));
@@ -700,11 +998,12 @@ export class SettingsPanel {
         closeBtn
       ]),
       h(doc, 'div', { className: 'h5-tabs' }, [h(doc, 'div', { className: 'h5-tabs-inner' }, [tabSettings, tabHotkeys])]),
-      h(doc, 'div', { className: 'h5-sidebar-body' }, [panelSettings, panelHotkeys])
+      h(doc, 'div', { className: 'h5-sidebar-body' }, [panelSettings, panelHotkeys]),
+      this.hotkeyStatus
     ]);
     doc.body.appendChild(this.sidebar);
     switchTab(false);
-    this.renderHotkeyRows();
+    this.renderAllRuleViews();
   }
 
   open() {

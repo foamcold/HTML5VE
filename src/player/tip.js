@@ -46,7 +46,7 @@ const TIP_CSS = `
   display: flex !important;
   flex-direction: column !important;
   align-items: flex-start !important;
-  gap: 6px !important;
+  gap: calc(7px * var(--h5-tip-scale, 1)) !important;
   max-width: calc(100% - ${BASE_LEFT * 2}px) !important;
   margin: 0 !important;
   padding: 0 !important;
@@ -81,17 +81,19 @@ const TIP_CSS = `
   background: rgba(18, 20, 24, 0.88) !important;
   color: #fff !important;
   border: 1px solid rgba(255, 255, 255, 0.14) !important;
-  border-radius: 6px !important;
-  padding: 5px 11px !important;
-  font-size: 12.5px !important;
+  border-radius: calc(8px * var(--h5-tip-scale, 1)) !important;
+  padding: calc(6px * var(--h5-tip-scale, 1)) calc(13px * var(--h5-tip-scale, 1)) !important;
+  font-size: calc(14px * var(--h5-tip-scale, 1)) !important;
   font-weight: 500 !important;
   line-height: 1.35 !important;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
-  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32) !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34) !important;
+  backdrop-filter: blur(8px) !important;
+  -webkit-backdrop-filter: blur(8px) !important;
   opacity: 0 !important;
-  transform: translate3d(0, 8px, 0) !important;
+  transform: translate3d(calc(-26px * var(--h5-tip-scale, 1)), 0, 0) !important;
   will-change: transform, opacity !important;
-  transition: opacity 0.2s cubic-bezier(0.22, 1, 0.36, 1), transform 0.2s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s cubic-bezier(0.22, 1, 0.36, 1) !important;
 }
 .h5-video-tip-item.show {
   opacity: 1 !important;
@@ -99,7 +101,8 @@ const TIP_CSS = `
 }
 .h5-video-tip-item.is-leaving {
   opacity: 0 !important;
-  transform: translate3d(0, -10px, 0) !important;
+  transform: translate3d(calc(-30px * var(--h5-tip-scale, 1)), 0, 0) !important;
+  transition: opacity 0.22s cubic-bezier(0.55, 0, 1, 0.45), transform 0.22s cubic-bezier(0.55, 0, 1, 0.45) !important;
 }
 `;
 
@@ -485,6 +488,18 @@ const intersectWithViewport = (win, doc, rect) => {
   const bottom = Math.max(top, Math.min(rect.bottom, vh));
   if (right - left < 40 || bottom - top < 40) return rect;
   return { left, top, right, bottom, width: right - left, height: bottom - top };
+};
+
+const computeTipScale = (rect, win) => {
+  if (!rect || rect.width <= 0 || rect.height <= 0) return 1;
+  const effW = Math.max(rect.width, rect.height * 1.35);
+  const vw = Number(win?.innerWidth) || 0;
+  const hiResBoost = vw >= 2200 ? 0.12 : (vw >= 1800 ? 0.06 : 0);
+  let scale;
+  if (effW <= 480) scale = 0.88 + (effW / 480) * 0.12;
+  else if (effW <= 900) scale = 1 + ((effW - 480) / 420) * 0.12;
+  else scale = 1.12 + ((effW - 900) / 1660) * 0.43;
+  return +Math.max(0.88, Math.min(1.85, scale + hiResBoost)).toFixed(3);
 };
 
 export class TipManager {
@@ -963,8 +978,9 @@ export class TipManager {
   applyStackPosition(stack, bottom, rectCache = null) {
     if (!stack) return;
     const lift = Math.max(0, bottom - BASE_BOTTOM);
+    const ref = this.getReferenceRect(this.activeHost, this.activeVideo, this.activeShell, rectCache);
+    const scale = computeTipScale(ref, this.ctx.win);
     if (this.activeOverlay) {
-      const ref = this.getReferenceRect(this.activeHost, this.activeVideo, this.activeShell, rectCache);
       const doc = this.ctx.doc;
       const win = this.ctx.win;
       const vh = Number(win?.innerHeight) || Number(doc?.documentElement?.clientHeight) || 0;
@@ -974,10 +990,11 @@ export class TipManager {
         const baseBottomPx = Math.max(BASE_BOTTOM, Math.round(vh - box.bottom + BASE_BOTTOM));
         const maxW = Math.max(120, Math.round(box.width - BASE_LEFT * 2));
         const anchorKey = `fixed:${leftPx}:${baseBottomPx}:${maxW}`;
-        const key = `${anchorKey}:${lift}`;
+        const key = `${anchorKey}:${lift}:${scale}`;
         if (stack === this.activeStack && this.lastPosKey === key) return;
         const anchorChanged = !this.lastPosKey || !this.lastPosKey.startsWith(anchorKey + ':');
         if (anchorChanged) stack.classList?.add?.('h5-tip-no-anim');
+        this.setStyleProp(stack, '--h5-tip-scale', String(scale));
         this.setStyleProp(stack, 'left', `${leftPx}px`);
         this.setStyleProp(stack, 'bottom', `${baseBottomPx}px`);
         this.setStyleProp(stack, 'max-width', `${maxW}px`);
@@ -994,10 +1011,11 @@ export class TipManager {
         return;
       }
     }
-    const key = `abs:${bottom}`;
+    const key = `abs:${bottom}:${scale}`;
     if (stack === this.activeStack && this.lastPosKey === key) return;
     const isInitial = !this.lastPosKey;
     if (isInitial) stack.classList?.add?.('h5-tip-no-anim');
+    this.setStyleProp(stack, '--h5-tip-scale', String(scale));
     this.setStyleProp(stack, 'transform', `translate3d(0, ${-lift}px, 0)`);
     if (stack.dataset) stack.dataset.h5TipBottom = `${bottom}px`;
     else stack.setAttribute?.('data-h5-tip-bottom', `${bottom}px`);
@@ -1152,6 +1170,11 @@ export class TipManager {
     if (this.ctx.doc?.addEventListener) {
       this.ctx.doc.addEventListener('fullscreenchange', onViewportChange);
       this.trackCleanups.push(() => this.ctx.doc.removeEventListener('fullscreenchange', onViewportChange));
+      const onVisibility = () => {
+        if (this.ctx.doc?.visibilityState === 'hidden') this.clear();
+      };
+      this.ctx.doc.addEventListener('visibilitychange', onVisibility);
+      this.trackCleanups.push(() => this.ctx.doc.removeEventListener('visibilitychange', onVisibility));
     }
 
     this.trackTimer = setInterval(() => this.scheduleSync(), TRACK_POLL_MS);
@@ -1258,12 +1281,15 @@ export class TipManager {
     entry.hideTimer?.unref?.();
     this.entries.push(entry);
 
-    // Trigger enter transition without synchronous forced reflow (`offsetHeight`) on rapid hotkeys:
-    // when rAF is available (real browser), add `.show` on next frame; in sync/test envs, apply immediately.
+    // Trigger enter slide-in transition without synchronous forced reflow (`offsetHeight`) on rapid hotkeys:
+    // double-rAF guarantees the initial `-24px` frame is painted before adding `.show` in real browsers.
     const raf = this.ctx.win?.requestAnimationFrame;
     if (typeof raf === 'function') {
       raf(() => {
-        if (!entry.leaving && item.isConnected !== false) item.classList.add('show');
+        if (entry.leaving || item.isConnected === false) return;
+        raf(() => {
+          if (!entry.leaving && item.isConnected !== false) item.classList.add('show');
+        });
       });
     } else {
       item.classList.add('show');

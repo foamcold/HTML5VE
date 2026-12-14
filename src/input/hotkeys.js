@@ -64,6 +64,8 @@ export class HotkeyManager {
   }
 
   getDigitSeekPercent(session, digit) {
+    const rule = this.actions.getSeekRule?.(this.actions.getDigitActionId(digit));
+    if (rule && Number.isFinite(rule.percent)) return rule.percent;
     try {
       const v = session?.getDigitSeekPercent?.(digit);
       if (v !== undefined && v !== null && v !== '') return normalizeSetting('digitPercent', v, digit * 10);
@@ -133,12 +135,19 @@ export class HotkeyManager {
     entry.armed = true;
     entry.session = session;
     try {
-      session.armHoldSpeed?.();
+      const handled = this.actions.handle({ h5veKeyId: entry.key, pressType: 'hold' }, session);
+      if (handled === false && !this.actions.has(entry.key, 'hold')) {
+        session.armHoldSpeed?.();
+      }
       return true;
     } catch {
       entry.armed = false;
       return false;
     }
+  }
+
+  isHoldArmed(token) {
+    return !!(token && this._heldKeys.get(token)?.armed);
   }
 
   finishHoldInput(token) {
@@ -273,16 +282,16 @@ export class HotkeyManager {
       }
       if (!session) {
         const digit = isPlainDigit(event) ? this.actions.getDigitFallbackIndexForKey(code) : null;
-        const fwd = this.actions.getActionIdForKey(key, 'tap') || (digit !== null ? `seekPercent${digit}` : null);
+        const fwd = this.actions.getActionIdForKey(key, 'tap') || this.actions.getActionIdForKey(key, 'hold') || (digit !== null ? `seekPercent${digit}` : null);
         if (fwd && this.ctx.frameBridge?.forwardHotkey(event, 'keydown', fwd)) {
-          this.consumeEvent(event, 'tap');
+          this.consumeEvent(event, this.actions.getActionIdForKey(key, 'tap') ? 'tap' : 'hold');
           stopEvent(event);
         }
         return;
       }
 
       const tapId = this.actions.getActionIdForKey(key, 'tap');
-      const digitActionIdx = this.actions.getDigitActionIndex(tapId);
+      const isSeekRuleTap = this.actions.getDigitActionIndex(tapId) !== null || !!this.actions.isSeekRuleAction?.(tapId);
       const fallbackDigit = !hasAction && isPlainDigit(event) ? this.actions.getDigitFallbackIndexForKey(code) : null;
       const fallbackPct = fallbackDigit !== null ? this.getDigitSeekPercent(session, fallbackDigit) : null;
       const hasPercentFallback = fallbackDigit !== null && fallbackPct !== null && this.canSeekToPercent(session);
@@ -291,7 +300,7 @@ export class HotkeyManager {
       this.mouse?.cancelPendingClick?.();
       releasePlayerControlFocus(this.ctx.doc, session);
 
-      if (digitActionIdx !== null) {
+      if (isSeekRuleTap && !this.actions.getActionIdForKey(key, 'hold')) {
         if (event.repeat) {
           if (this.isOwned(event)) { this.consumeEvent(event, 'tap'); stopEvent(event); }
           return;

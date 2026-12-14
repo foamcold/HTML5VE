@@ -55,6 +55,7 @@ export class RuntimeContext {
     this.currentSession = null;
     this.hotkeyCaptureActive = false;
     this.shadowRoots = new Set();
+    this._pageRotation = null;
     this._lastHref = String(this.loc.href || '');
     this._urlWatching = false;
     this._onUrl = () => this.checkUrlChange();
@@ -161,6 +162,7 @@ export class RuntimeContext {
     if (!href || href === this._lastHref) return false;
     const previous = this._lastHref;
     this._lastHref = href;
+    this._pageRotation = null;
     this.host = this.loc.hostname || '';
     this.path = this.loc.pathname || '';
     this.domain = getMainDomain(this.host);
