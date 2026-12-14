@@ -936,3 +936,160 @@ test('tip: scales cleanly across mini-window, 2K watch/fullscreen, and 4K viewpo
 
   session.destroy();
 });
+
+
+const mp4Box = (type, ...parts) => {
+  const bodyLen = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(8 + bodyLen);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, 8 + bodyLen);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let off = 8;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+};
+
+const mp4FullBox = (type, ver, flags, ...parts) => {
+  const hdr = new Uint8Array(4);
+  hdr[0] = ver;
+  hdr[1] = (flags >> 16) & 0xff;
+  hdr[2] = (flags >> 8) & 0xff;
+  hdr[3] = flags & 0xff;
+  return mp4Box(type, hdr, ...parts);
+};
+
+const u32 = (...nums) => {
+  const b = new Uint8Array(nums.length * 4);
+  const v = new DataView(b.buffer);
+  nums.forEach((n, i) => v.setUint32(i * 4, n));
+  return b;
+};
+
+test('player: cross-origin MP4 without CORS recovers via GM_xmlhttpRequest Range + WebCodecs VideoDecoder', async () => {
+  // Build a real ISO BMFF MP4 with avc1/avcC, stts, ctts, stss, stsc, stsz, co64 (64-bit offsets), and trailing moov
+  const sample0 = new Uint8Array([0, 0, 0, 2, 0x65, 0x88]); // Keyframe 1
+  const sample1 = new Uint8Array([0, 0, 0, 2, 0x41, 0x9a]); // Delta
+  const sample2 = new Uint8Array([0, 0, 0, 2, 0x65, 0x99]); // Keyframe 2
+  const sample3 = new Uint8Array([0, 0, 0, 2, 0x41, 0xaa]); // Delta
+  const ftyp = mp4Box('ftyp', new TextEncoder().encode('isom\x00\x00\x02\x00isommp41'));
+  const mdatPayload = new Uint8Array([...sample0, ...sample1, ...sample2, ...sample3]);
+  const mdat = mp4Box('mdat', mdatPayload);
+  const mdatDataStart = ftyp.length + 8;
+
+  const avcC = mp4Box('avcC', new Uint8Array([1, 0x4d, 0x40, 0x28, 0xff, 0xe1, 0, 0, 0]));
+  const avc1Body = new Uint8Array(78);
+  const avc1View = new DataView(avc1Body.buffer);
+  avc1View.setUint16(24, 1920);
+  avc1View.setUint16(26, 1080);
+  const avc1 = mp4Box('avc1', avc1Body, avcC);
+  const stsd = mp4FullBox('stsd', 0, 0, u32(1), avc1);
+  const stts = mp4FullBox('stts', 0, 0, u32(4, 1000)); // 4 samples @ 1000 ticks (timescale=1000 -> 1s each)
+  const ctts = mp4FullBox('ctts', 0, 0, u32(4, 0));
+  const stss = mp4FullBox('stss', 0, 0, u32(2, 1, 3)); // keyframes at sample 1 and sample 3 (1-based)
+  const stsc = mp4FullBox('stsc', 0, 0, u32(1, 1, 2, 1)); // chunk 1 has 2 samples, chunk 2 has 2 samples
+  const stsz = mp4FullBox('stsz', 0, 0, u32(0, 4, 6, 6, 6, 6));
+  const co64Buf = new Uint8Array(20);
+  const co64View = new DataView(co64Buf.buffer);
+  co64View.setUint32(0, 2);
+  co64View.setUint32(8, mdatDataStart);
+  co64View.setUint32(16, mdatDataStart + 12);
+  const co64 = mp4FullBox('co64', 0, 0, co64Buf);
+
+  const stbl = mp4Box('stbl', stsd, stts, ctts, stss, stsc, stsz, co64);
+  const minf = mp4Box('minf', stbl);
+  const mdhd = mp4FullBox('mdhd', 0, 0, u32(0, 0, 1000, 4000, 0));
+  const hdlr = mp4FullBox('hdlr', 0, 0, u32(0), new TextEncoder().encode('vide'), new Uint8Array(12));
+  const mdia = mp4Box('mdia', mdhd, hdlr, minf);
+  const tkhd = mp4FullBox('tkhd', 0, 3, new Uint8Array(80));
+  const mvhd = mp4FullBox('mvhd', 0, 0, u32(0, 0, 1000, 4000));
+  const trak = mp4Box('trak', tkhd, mdia);
+  const moov = mp4Box('moov', mvhd, trak);
+
+  const mp4File = new Uint8Array(ftyp.length + mdat.length + moov.length);
+  mp4File.set(ftyp, 0);
+  mp4File.set(mdat, ftyp.length);
+  mp4File.set(moov, ftyp.length + mdat.length);
+
+  const env = createEnv({ href: 'https://list.example.test/watch' });
+  const rangeRequests = [];
+  env.gm.xhr = details => {
+    const m = String(details.headers?.Range || '').match(/bytes=(\d+)-(\d+)/);
+    const start = m ? Number(m[1]) : 0;
+    const end = m ? Math.min(mp4File.length - 1, Number(m[2])) : mp4File.length - 1;
+    rangeRequests.push([start, end]);
+    const slice = mp4File.slice(start, end + 1);
+    details.onload({
+      status: 206,
+      response: slice.buffer,
+      responseHeaders: `Content-Range: bytes ${start}-${end}/${mp4File.length}\r\n`
+    });
+  };
+
+  const decodedChunks = [];
+  let configuredCodec = null;
+  env.win.EncodedVideoChunk = class FakeChunk {
+    constructor(init) { Object.assign(this, init); }
+  };
+  env.win.VideoDecoder = class FakeDecoder {
+    static async isConfigSupported(cfg) { return { supported: cfg.codec === 'avc1.4d4028' }; }
+    constructor({ output }) { this.output = output; }
+    configure(cfg) { configuredCodec = cfg.codec; }
+    decode(chunk) {
+      decodedChunks.push({ type: chunk.type, ts: chunk.timestamp, byte0: chunk.data[4] });
+      this.output({ timestamp: chunk.timestamp, displayWidth: 1920, displayHeight: 1080, close() {} });
+    }
+    async flush() {}
+    close() {}
+  };
+
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const video = env.doc.createElement('video');
+  video.src = video.currentSrc = 'https://cdn.other.test/movie.mp4';
+  video.videoWidth = 1920;
+  video.videoHeight = 1080;
+  video.currentTime = 3.1; // Targets sample 3 -> precedes to keyframe sample 2 (0-based)!
+  env.doc.body.appendChild(video);
+
+  const origCreate = env.doc.createElement.bind(env.doc);
+  const downloads = [];
+  let primaryTainted = true;
+  env.doc.createElement = tag => {
+    const el = origCreate(tag);
+    if (tag === 'canvas') {
+      el.toBlob = cb => {
+        if (primaryTainted) {
+          primaryTainted = false;
+          throw Object.assign(new Error('Tainted canvases may not be exported'), { name: 'SecurityError' });
+        }
+        cb(new Blob(['png'], { type: 'image/png' }));
+      };
+    } else if (tag === 'a') {
+      const origClick = el.click.bind(el);
+      el.click = () => { downloads.push(el.download); origClick(); };
+    } else if (tag === 'video') {
+      el.load = () => setTimeout(() => el.onerror?.(new Error('CORS blocked')), 2);
+    }
+    return el;
+  };
+
+  const tips = [];
+  const session = new PlayerSession(ctx, video, null);
+  session.showTip = msg => tips.push(msg);
+
+  // First screenshot locates trailing moov & decodes only keyframe 2 + delta 3
+  assert.equal(await session.screenshot(), true);
+  assert.equal(configuredCodec, 'avc1.4d4028');
+  assert.deepEqual(decodedChunks.map(c => c.type), ['key', 'delta']);
+  assert.equal(downloads.length, 1);
+  assert.equal(tips.at(-1), ctx.MSG.screenshot);
+
+  // Second screenshot on same src reuses cached MP4 index (only 1 Range request for GOP!)
+  const reqsBefore = rangeRequests.length;
+  primaryTainted = true;
+  video.currentTime = 0.2;
+  assert.equal(await session.screenshot(), true);
+  assert.equal(rangeRequests.length - reqsBefore, 1);
+  assert.equal(downloads.length, 2);
+
+  session.destroy();
+});

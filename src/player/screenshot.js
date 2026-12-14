@@ -1,6 +1,9 @@
+import { captureViaGmXhr } from './mp4-capture.js';
+
 const BLOB_REVOKE_MS = 15000;
 const CORS_PROBE_TIMEOUT_MS = 4000;
 const FRAME_RELAY_TIMEOUT_MS = 200;
+const activeShots = new WeakSet();
 
 const isSecurityError = err => {
   if (!err) return false;
@@ -272,79 +275,108 @@ const deliverScreenshot = async (ctx, exported, filename) => {
   return triggerAnchorDownload(ctx.doc, ctx.win, dataUrl, filename);
 };
 
+const drawAndExport = async (doc, source, width, height, angle) => {
+  const canvas = drawToCanvas(doc, source, width, height, angle);
+  return await exportCanvas(canvas);
+};
+
 export const captureVideoScreenshot = async session => {
   const video = session?.video;
   const ctx = session?.ctx;
   if (!video || !ctx) return false;
+  if (activeShots.has(video)) return false;
+  activeShots.add(video);
   const MSG = ctx.MSG || {};
   const angle = Number(session.getRotation?.()) || 0;
 
-  let source = video;
-  let dims = measureSource(video, Number(video.readyState) >= 2);
-  if (!dims) {
-    const canvasFallback = findFallbackCanvas(session.shell, video);
-    if (canvasFallback) {
-      source = canvasFallback;
-      dims = measureSource(canvasFallback, false);
-    }
-  }
-  if (!dims) {
-    session.showTip?.(MSG.screenshotNotReady || MSG.screenshotFailed || 'Screenshot failed');
-    return false;
-  }
-
-  let exported = null;
-  let lastErr = null;
-
-  // Stage 1: Direct 2D canvas draw & export
   try {
-    const canvas = drawToCanvas(ctx.doc, source, dims.width, dims.height, angle);
-    exported = await exportCanvas(canvas);
-  } catch (err) {
-    lastErr = err;
-  }
-
-  // Stage 2: ImageBitmap fallback for non-CORS draw issues (e.g. hardware surface quirks)
-  if (!exported && !isSecurityError(lastErr) && typeof ctx.win?.createImageBitmap === 'function') {
-    try {
-      const bmp = await ctx.win.createImageBitmap(source);
-      try {
-        const canvas = drawToCanvas(ctx.doc, bmp, bmp.width || dims.width, bmp.height || dims.height, angle);
-        exported = await exportCanvas(canvas);
-      } finally {
-        bmp?.close?.();
+    let source = video;
+    let dims = measureSource(video, Number(video.readyState) >= 2);
+    if (!dims) {
+      const canvasFallback = findFallbackCanvas(session.shell, video);
+      if (canvasFallback) {
+        source = canvasFallback;
+        dims = measureSource(canvasFallback, false);
       }
-    } catch (err) {
-      lastErr = err;
     }
-  }
+    if (!dims) {
+      session.showTip?.(MSG.screenshotNotReady || MSG.screenshotFailed || 'Screenshot failed');
+      return false;
+    }
 
-  // Stage 3: Tainted cross-origin video -> retry via anonymous CORS probe <video>
-  if (!exported && source === video && isSecurityError(lastErr)) {
+    let exported = null;
+    let lastErr = null;
+
+    // Stage 1: Direct 2D canvas draw & export
     try {
-      exported = await captureViaCorsProbe(ctx, video, angle);
+      exported = await drawAndExport(ctx.doc, source, dims.width, dims.height, angle);
     } catch (err) {
       lastErr = err;
     }
-  }
 
-  if (!exported) {
-    const tip = video.mediaKeys
-      ? (MSG.screenshotDrm || MSG.screenshotFailed)
-      : (isSecurityError(lastErr) ? (MSG.screenshotCors || MSG.screenshotFailed) : (MSG.screenshotFailed || 'Screenshot failed'));
-    ctx.debug?.('screenshot failed:', lastErr);
-    session.showTip?.(tip);
-    return false;
-  }
+    // Stage 2: ImageBitmap fallback for non-CORS draw issues (e.g. hardware surface quirks)
+    if (!exported && !isSecurityError(lastErr) && typeof ctx.win?.createImageBitmap === 'function') {
+      try {
+        const bmp = await ctx.win.createImageBitmap(source);
+        try {
+          exported = await drawAndExport(ctx.doc, bmp, bmp.width || dims.width, bmp.height || dims.height, angle);
+        } finally {
+          bmp?.close?.();
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
 
-  try {
-    const filename = buildScreenshotFilename(ctx.doc, video);
-    await deliverScreenshot(ctx, exported, filename);
-    session.showTip?.(MSG.screenshot);
-    return true;
-  } catch (err) {
-    ctx.debug?.('screenshot download failed:', err);
-    session.showTip?.(MSG.screenshotFailed || 'Screenshot failed');
-    return false;
+    // Stage 3: Tainted cross-origin video -> retry via anonymous CORS probe <video>
+    if (!exported && source === video && isSecurityError(lastErr)) {
+      try {
+        exported = await captureViaCorsProbe(ctx, video, angle);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
+    // Stage 4: Cross-origin media without CORS headers -> bypass CORS via GM_xmlhttpRequest
+    // (Range + WebCodecs VideoDecoder for MP4s of any size, or small-blob decode fallback).
+    if (!exported && source === video && isSecurityError(lastErr)) {
+      const src = resolveMediaSrc(video);
+      if (isHttpUrl(src) && typeof ctx.GM?.xhr === 'function') {
+        try {
+          exported = await captureViaGmXhr(
+            ctx,
+            video,
+            src,
+            angle,
+            (srcEl, w, h, totalAngle) => drawAndExport(ctx.doc, srcEl, w, h, totalAngle)
+          );
+        } catch (err) {
+          ctx.debug?.('GM_xhr screenshot fallback failed:', err);
+          if (!isSecurityError(lastErr)) lastErr = err;
+        }
+      }
+    }
+
+    if (!exported) {
+      const tip = video.mediaKeys
+        ? (MSG.screenshotDrm || MSG.screenshotFailed)
+        : (isSecurityError(lastErr) ? (MSG.screenshotCors || MSG.screenshotFailed) : (MSG.screenshotFailed || 'Screenshot failed'));
+      ctx.debug?.('screenshot failed:', lastErr);
+      session.showTip?.(tip);
+      return false;
+    }
+
+    try {
+      const filename = buildScreenshotFilename(ctx.doc, video);
+      await deliverScreenshot(ctx, exported, filename);
+      session.showTip?.(MSG.screenshot);
+      return true;
+    } catch (err) {
+      ctx.debug?.('screenshot download failed:', err);
+      session.showTip?.(MSG.screenshotFailed || 'Screenshot failed');
+      return false;
+    }
+  } finally {
+    activeShots.delete(video);
   }
 };
