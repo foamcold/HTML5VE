@@ -19,14 +19,25 @@ const parseDefaultDigitIndex = id => {
   return m ? Number(m[1]) : null;
 };
 
-const toPress = v => (v === 'hold' ? 'hold' : 'tap');
+const toPress = v => (v === 'hold' ? 'hold' : (v === 'dbl' ? 'dbl' : 'tap'));
 const slotOf = (key, press) => `${key}|${toPress(press)}`;
 const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 const normalizeSpeedRate = (rate, fallback = 3) => normalizeSetting('defaultRate', rate, fallback);
 const normalizeSeekPercent = (percent, fallback = 50) => normalizeSetting('digitPercent', percent, fallback);
+const normalizeBindingEntry = (item, fallbackPress = 'tap') => {
+  if (item && typeof item === 'object' && !Array.isArray(item)) {
+    const n = normalizeKey(item.key);
+    if (n === null) return null;
+    const p = item.press === 'hold' || item.press === 'dbl' || item.press === 'tap' ? item.press : toPress(fallbackPress);
+    return { key: n, press: p };
+  }
+  const n = normalizeKey(item);
+  return n === null ? null : { key: n, press: toPress(fallbackPress) };
+};
+const cloneBindings = list => (Array.isArray(list) ? list.map(b => ({ key: b.key, press: b.press })) : []);
 
 export const DEFAULT_SPEED_RULES = Object.freeze([
-  Object.freeze({ id: DEFAULT_HOLD_SPEED_ID, mode: 'hold', rate: 3, defaultKeys: Object.freeze([39]) })
+  Object.freeze({ id: DEFAULT_HOLD_SPEED_ID, mode: 'hold', rate: 3, defaultKeys: Object.freeze([39, mouseKeyId(0)]) })
 ]);
 
 export const DEFAULT_SEEK_RULES = Object.freeze(
@@ -36,26 +47,17 @@ export const DEFAULT_SEEK_RULES = Object.freeze(
 );
 
 const createSpeedRuleDefinition = rule => {
-  const mode = toPress(rule.mode);
-  const rate = normalizeSpeedRate(rule.rate, mode === 'hold' ? 3 : 2);
+  const mode = toPress(rule.id === DEFAULT_HOLD_SPEED_ID ? (rule.mode || 'hold') : rule.mode);
+  const rate = normalizeSpeedRate(rule.rate, rule.id === DEFAULT_HOLD_SPEED_ID ? 3 : 2);
   const defaultKeys = Array.isArray(rule.defaultKeys) ? rule.defaultKeys.slice() : [];
-  const base = {
+  return {
     id: rule.id,
     pressType: mode,
     speedRule: { mode, rate },
     defaultKeys,
-    ...(defaultKeys.length ? { defaultKey: defaultKeys[0] } : {})
-  };
-  if (mode === 'hold') {
-    return {
-      ...base,
-      prepare: (s, ev) => s.beginHoldSpeed?.(ev),
-      handler: (s, ev) => s.armHoldSpeed?.(rate, ev)
-    };
-  }
-  return {
-    ...base,
-    handler: (s, ev) => s.togglePresetRate?.(rate, ev)
+    ...(defaultKeys.length ? { defaultKey: defaultKeys[0] } : {}),
+    prepare: (s, ev) => (ev?.pressType === PREPARE_PRESS_TYPE ? s.beginHoldSpeed?.(ev) : false),
+    handler: (s, ev) => (ev?.pressType === 'hold' ? s.armHoldSpeed?.(rate, ev) : s.togglePresetRate?.(rate, ev))
   };
 };
 
@@ -263,7 +265,8 @@ export class ActionRegistry {
       rate: r.rate,
       isDefault: r.id === DEFAULT_HOLD_SPEED_ID,
       enabled: this.isEnabled(r.id),
-      keys: this.getConfiguredKeys(r.id)
+      keys: this.getConfiguredKeys(r.id),
+      bindings: this.getConfiguredBindings(r.id)
     };
   }
 
@@ -287,20 +290,20 @@ export class ActionRegistry {
     const rule = { id, mode: normMode, rate: normRate, defaultKeys: [] };
 
     const keyList = Array.isArray(keys) ? keys : (keys === null || keys === undefined ? [] : [keys]);
-    const normalizedKeys = [];
+    const normalizedBindings = [];
     for (const item of keyList) {
       if (item === null || item === undefined || item === '') continue;
-      const n = normalizeKey(item);
-      if (n === null || (normMode === 'hold' && isMouseDblKey(n))) {
+      const entry = normalizeBindingEntry(item, normMode);
+      if (!entry || ((entry.press === 'hold' || entry.press === 'dbl') && isMouseDblKey(entry.key))) {
         this.lastError = { type: 'invalid', actionId: id, key: item };
         return null;
       }
-      if (!normalizedKeys.includes(n)) normalizedKeys.push(n);
+      if (!normalizedBindings.some(b => b.key === entry.key && b.press === entry.press)) normalizedBindings.push(entry);
     }
 
     this.speedRules.set(id, rule);
     this.adapterKeys.set(id, new Set());
-    this.userBindings.set(id, normalizedKeys);
+    this.userBindings.set(id, normalizedBindings);
     this.userEnabled.set(id, Boolean(enabled));
     this._syncDefinitionsOrder();
 
@@ -320,20 +323,26 @@ export class ActionRegistry {
     this.lastError = null;
     const nextMode = patch.mode !== undefined ? toPress(patch.mode) : prev.mode;
     const nextRate = patch.rate !== undefined ? normalizeSpeedRate(patch.rate, prev.rate) : prev.rate;
-    const currentKeys = this.getConfiguredKeys(id);
-    if (nextMode === 'hold') {
-      const bad = currentKeys.find(k => isMouseDblKey(k));
-      if (bad !== undefined) {
-        this.lastError = { type: 'invalid', actionId: id, key: bad };
+    const hadCustom = this.hasCustomBinding(id);
+    const prevBindings = hadCustom ? cloneBindings(this.userBindings.get(id)) : null;
+    const currentBindings = this.getConfiguredBindings(id);
+    if (patch.mode !== undefined) {
+      const bad = nextMode === 'hold' ? currentBindings.find(b => isMouseDblKey(b.key)) : null;
+      if (bad) {
+        this.lastError = { type: 'invalid', actionId: id, key: bad.key };
         return false;
       }
     }
     const prevCopy = { ...prev, defaultKeys: [...prev.defaultKeys] };
     prev.mode = nextMode;
     prev.rate = nextRate;
+    if (patch.mode !== undefined && hadCustom) {
+      this.userBindings.set(id, currentBindings.map(b => ({ key: b.key, press: nextMode })));
+    }
     this._syncDefinitionsOrder();
     return this.commit(id, () => {
       this.speedRules.set(id, prevCopy);
+      if (patch.mode !== undefined && hadCustom) this.userBindings.set(id, prevBindings);
       this._syncDefinitionsOrder();
     });
   }
@@ -368,7 +377,8 @@ export class ActionRegistry {
       digitIndex: Number.isInteger(r.digitIndex) ? r.digitIndex : null,
       isDefault: Number.isInteger(r.digitIndex),
       enabled: this.isEnabled(r.id),
-      keys: this.getConfiguredKeys(r.id)
+      keys: this.getConfiguredKeys(r.id),
+      bindings: this.getConfiguredBindings(r.id)
     };
   }
 
@@ -391,20 +401,20 @@ export class ActionRegistry {
     const rule = { id, percent: normPercent, digitIndex: null, defaultKeys: [] };
 
     const keyList = Array.isArray(keys) ? keys : (keys === null || keys === undefined ? [] : [keys]);
-    const normalizedKeys = [];
+    const normalizedBindings = [];
     for (const item of keyList) {
       if (item === null || item === undefined || item === '') continue;
-      const n = normalizeKey(item);
-      if (n === null) {
+      const entry = normalizeBindingEntry(item, 'tap');
+      if (!entry || ((entry.press === 'hold' || entry.press === 'dbl') && isMouseDblKey(entry.key))) {
         this.lastError = { type: 'invalid', actionId: id, key: item };
         return null;
       }
-      if (!normalizedKeys.includes(n)) normalizedKeys.push(n);
+      if (!normalizedBindings.some(b => b.key === entry.key && b.press === entry.press)) normalizedBindings.push(entry);
     }
 
     this.seekRules.set(id, rule);
     this.adapterKeys.set(id, new Set());
-    this.userBindings.set(id, normalizedKeys);
+    this.userBindings.set(id, normalizedBindings);
     this.userEnabled.set(id, Boolean(enabled));
     this._syncDefinitionsOrder();
 
@@ -506,10 +516,15 @@ export class ActionRegistry {
   hasCustomBinding(id) { return this.userBindings.has(id); }
   isEnabled(id) { return this.definitions.has(id) && this.userEnabled.get(id) !== false; }
 
-  getConfiguredKeys(id) {
+  getConfiguredBindings(id) {
     if (!this.definitions.has(id)) return [];
-    if (this.userBindings.has(id)) return this.userBindings.get(id).slice();
-    return Array.from(this.adapterKeys.get(id) || []);
+    if (this.userBindings.has(id)) return cloneBindings(this.userBindings.get(id));
+    const press = this.getPressType(id);
+    return Array.from(this.adapterKeys.get(id) || [], key => ({ key, press }));
+  }
+
+  getConfiguredKeys(id) {
+    return this.getConfiguredBindings(id).map(b => b.key);
   }
 
   getActiveKeys(id) {
@@ -526,20 +541,20 @@ export class ActionRegistry {
     const n = normalizeKey(key);
     if (n === null) return null;
     if (pressType) return this.actionKeys.get(slotOf(n, pressType)) || null;
-    return this.actionKeys.get(slotOf(n, 'tap')) || this.actionKeys.get(slotOf(n, 'hold')) || null;
+    return this.actionKeys.get(slotOf(n, 'tap')) || this.actionKeys.get(slotOf(n, 'hold')) || this.actionKeys.get(slotOf(n, 'dbl')) || null;
   }
 
   has(key, pressType = null) {
     const n = normalizeKey(key);
     if (n === null) return false;
     if (pressType) return this.actionKeys.has(slotOf(n, pressType));
-    return this.actionKeys.has(slotOf(n, 'tap')) || this.actionKeys.has(slotOf(n, 'hold'));
+    return this.actionKeys.has(slotOf(n, 'tap')) || this.actionKeys.has(slotOf(n, 'hold')) || this.actionKeys.has(slotOf(n, 'dbl'));
   }
 
   get(key) {
     const n = normalizeKey(key);
     if (n === null) return undefined;
-    return this.actions.get(slotOf(n, 'tap')) || this.actions.get(slotOf(n, 'hold'));
+    return this.actions.get(slotOf(n, 'tap')) || this.actions.get(slotOf(n, 'hold')) || this.actions.get(slotOf(n, 'dbl'));
   }
 
   rebuild() {
@@ -553,10 +568,10 @@ export class ActionRegistry {
       if (!this.isEnabled(id)) { order++; continue; }
       const custom = this.hasCustomBinding(id);
       if (this.isDigitAction(id) && !custom) { order++; continue; }
-      const keys = custom ? this.userBindings.get(id) : this.adapterKeys.get(id);
-      for (const k of keys || []) {
-        const n = normalizeKey(k);
-        if (n !== null) list.push({ id, key: n, pressType: def.pressType, handler: def.handler, prio: custom ? 2 : 1, order });
+      const bindings = this.getConfiguredBindings(id);
+      for (const b of bindings) {
+        const n = normalizeKey(b.key);
+        if (n !== null) list.push({ id, key: n, pressType: toPress(b.press), handler: def.handler, prio: custom ? 2 : 1, order });
       }
       order++;
     }
@@ -595,7 +610,7 @@ export class ActionRegistry {
     let changed = this.manualActions.delete(n);
     if (includeUser) {
       for (const [id, list] of this.userBindings) {
-        const next = list.filter(k => k !== n);
+        const next = list.filter(b => b.key !== n);
         if (next.length === list.length) continue;
         this.userBindings.set(id, next);
         changed = true;
@@ -613,8 +628,13 @@ export class ActionRegistry {
     if (includeUser && !keepOriginal) {
       let changed = false;
       for (const [id, list] of this.userBindings) {
-        if (!list.includes(f)) continue;
-        this.userBindings.set(id, Array.from(new Set(list.map(k => (k === f ? t : k)))));
+        if (!list.some(b => b.key === f)) continue;
+        const next = [];
+        for (const b of list) {
+          const item = b.key === f ? { key: t, press: b.press } : { key: b.key, press: b.press };
+          if (!next.some(x => x.key === item.key && x.press === item.press)) next.push(item);
+        }
+        this.userBindings.set(id, next);
         changed = true;
       }
       if (changed) { if (rebuild) this.rebuild(); return true; }
@@ -679,68 +699,74 @@ export class ActionRegistry {
     return this.commit(id, () => this.userEnabled.set(id, prev));
   }
 
-  isKeyAllowedForAction(id, key) {
-    return !(this.isHoldAction(id) && isMouseDblKey(key));
+  isKeyAllowedForAction(id, key, press = null) {
+    const p = press ? toPress(press) : this.getPressType(id);
+    return !((p === 'hold' || p === 'dbl') && isMouseDblKey(key));
   }
 
-  normalizeBindingList(input, id = null) {
-    const keys = [];
+  normalizeBindingList(input, id = null, fallbackPress = null) {
+    const fallback = fallbackPress ? toPress(fallbackPress) : (id ? this.getPressType(id) : 'tap');
+    const out = [];
     for (const item of Array.isArray(input) ? input : [input]) {
       if (item === null || item === undefined || item === '') continue;
-      const n = normalizeKey(item);
-      if (n === null || (id && !this.isKeyAllowedForAction(id, n))) return null;
-      if (!keys.includes(n)) keys.push(n);
+      const entry = normalizeBindingEntry(item, fallback);
+      if (!entry || (id && !this.isKeyAllowedForAction(id, entry.key, entry.press))) return null;
+      if (!out.some(b => b.key === entry.key && b.press === entry.press)) out.push(entry);
     }
-    return keys;
+    return out;
   }
 
-  setBinding(id, key) { return this.setBindings(id, key); }
+  setBinding(id, key, press = null) { return this.setBindings(id, key, press); }
 
-  setBindings(id, input) {
+  setBindings(id, input, press = null) {
     if (!this.definitions.has(id)) return false;
     this.lastError = null;
     const resetToDefault = input === null || input === undefined;
     const clearAll = Array.isArray(input) && !input.length;
-    const next = (resetToDefault || clearAll) ? [] : this.normalizeBindingList(input, id);
+    const next = (resetToDefault || clearAll) ? [] : this.normalizeBindingList(input, id, press);
     if (next === null) {
       this.lastError = { type: 'invalid', actionId: id, key: input };
       return false;
     }
     const hadPrev = this.hasCustomBinding(id);
-    const prev = this.userBindings.get(id);
+    const prev = cloneBindings(this.userBindings.get(id));
     if (resetToDefault) this.userBindings.delete(id);
     else this.userBindings.set(id, next);
     return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
   }
 
-  addBinding(id, key) {
+  addBinding(id, input, press = null) {
     if (!this.definitions.has(id)) return false;
     this.lastError = null;
-    const n = normalizeKey(key);
-    if (n === null || !this.isKeyAllowedForAction(id, n)) {
-      this.lastError = { type: 'invalid', actionId: id, key };
+    const fallback = press ? toPress(press) : this.getPressType(id);
+    const entry = normalizeBindingEntry(input, fallback);
+    if (!entry || !this.isKeyAllowedForAction(id, entry.key, entry.press)) {
+      this.lastError = { type: 'invalid', actionId: id, key: input };
       return false;
     }
     const hadPrev = this.hasCustomBinding(id);
-    const prev = this.userBindings.get(id);
-    const base = hadPrev ? prev.slice() : this.getConfiguredKeys(id);
-    if (!base.includes(n)) base.push(n);
+    const prev = cloneBindings(this.userBindings.get(id));
+    const base = hadPrev ? cloneBindings(prev) : this.getConfiguredBindings(id);
+    if (!base.some(b => b.key === entry.key && b.press === entry.press)) base.push(entry);
     this.userBindings.set(id, base);
     return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
   }
 
-  removeBinding(id, key) {
+  removeBinding(id, input, press = null) {
     if (!this.definitions.has(id)) return false;
     this.lastError = null;
-    const n = normalizeKey(key);
-    if (n === null) {
-      this.lastError = { type: 'invalid', actionId: id, key };
+    const explicitPress = press
+      ? toPress(press)
+      : (input && typeof input === 'object' && (input.press === 'hold' || input.press === 'dbl' || input.press === 'tap') ? input.press : null);
+    const keyNum = normalizeKey(input && typeof input === 'object' ? input.key : input);
+    if (keyNum === null) {
+      this.lastError = { type: 'invalid', actionId: id, key: input };
       return false;
     }
     const hadPrev = this.hasCustomBinding(id);
-    const prev = this.userBindings.get(id);
-    const current = hadPrev ? prev : this.getConfiguredKeys(id);
-    const base = current.filter(k => k !== n);
+    const prev = cloneBindings(this.userBindings.get(id));
+    const current = hadPrev ? prev : this.getConfiguredBindings(id);
+    const base = current.filter(b => !(b.key === keyNum && (!explicitPress || b.press === explicitPress)));
     if (base.length === current.length) return false;
     this.userBindings.set(id, base);
     return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
@@ -750,7 +776,7 @@ export class ActionRegistry {
     if (!this.definitions.has(id)) return false;
     this.lastError = null;
     const hadPrev = this.hasCustomBinding(id);
-    const prevBind = this.userBindings.get(id);
+    const prevBind = cloneBindings(this.userBindings.get(id));
     const prevEn = this.isEnabled(id);
     const prevSpeed = this.speedRules.has(id) ? { ...this.speedRules.get(id), defaultKeys: [...this.speedRules.get(id).defaultKeys] } : null;
     const prevSeek = this.seekRules.has(id) ? { ...this.seekRules.get(id), defaultKeys: [...this.seekRules.get(id).defaultKeys] } : null;
@@ -900,12 +926,16 @@ export class ActionRegistry {
         continue;
       }
       const list = Array.isArray(rawVal) ? rawVal : [rawVal];
-      const keys = [];
+      const defPress = this.getPressType(id);
+      const entries = [];
       for (const item of list) {
-        const n = normalizeKey(item);
-        if (n !== null && this.isKeyAllowedForAction(id, n) && !keys.includes(n)) keys.push(n);
+        const entry = normalizeBindingEntry(item, defPress);
+        if (entry && this.isKeyAllowedForAction(id, entry.key, entry.press) &&
+            !entries.some(b => b.key === entry.key && b.press === entry.press)) {
+          entries.push(entry);
+        }
       }
-      if (keys.length) this.userBindings.set(id, keys);
+      if (entries.length) this.userBindings.set(id, entries);
     }
     this.rebuild();
     return true;
@@ -917,9 +947,14 @@ export class ActionRegistry {
     for (const id of this.definitions.keys()) {
       if (!this.isEnabled(id)) enabled[id] = false;
       if (!this.userBindings.has(id)) continue;
-      const keys = this.userBindings.get(id);
-      if (!keys?.length) bindings[id] = [];
-      else bindings[id] = keys.length === 1 ? keys[0] : keys.slice();
+      const defPress = this.getPressType(id);
+      const list = this.userBindings.get(id) || [];
+      if (!list.length) {
+        bindings[id] = [];
+      } else {
+        const serialized = list.map(b => (b.press === defPress ? b.key : { key: b.key, press: b.press }));
+        bindings[id] = serialized.length === 1 ? serialized[0] : serialized;
+      }
     }
     const speedRules = Array.from(this.speedRules.values(), r => ({
       id: r.id,

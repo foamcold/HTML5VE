@@ -2,7 +2,7 @@
 // @name             HTML5视频增强
 // @name:en          HTML5 Video Enhancement
 // @namespace        https://greasyfork.org/users/1015451
-// @version          5.1.1
+// @version          5.2.0
 // @description      面向全站点的 HTML5 视频增强：截图、画中画、缓存、网页全屏、静音切换、默认播放速度与按站点倍速/音量记忆、每个功能可绑定多个键盘按键或鼠标左右中侧键（含长按/短按两套独立设置）、可自定义快进与音量跨度、可突破 100% 的音量上限（最高 300%）、0-9 数字键跳转、自定义进度比例、快捷键搜索翻页、跨框架扩展，并保留主流视频网站专项适配（含 YouTube / TikTok）。
 // @description:en   Global HTML5 video enhancer: screenshots, picture-in-picture, caching, web fullscreen, mute toggle, default playback speed with per-site speed & volume memory, multiple keyboard or mouse shortcuts per action (separate tap and hold bindings), customizable seek/volume intervals and a volume ceiling above 100% (up to 300%), configurable 0-9 digit seeking targets, searchable paginated shortcut settings, cross-iframe support, and site-specific adapters including YouTube and TikTok.
 // @author           foamcold
@@ -23,39 +23,41 @@
 // @exclude          *://*/cdn-cgi/challenge-platform/*
 // ==/UserScript==
 
-// Built from 31 ES modules (mode=readable).
+// Built from 33 ES modules (mode=readable).
 // Module index:
 //   01. core/dom.js
-//   02. adapters/cctv.js
-//   03. adapters/simple.js
-//   04. core/keys.js
-//   05. core/player-detect.js
-//   06. player/fullscreen.js
-//   07. player/tip.js
-//   08. adapters/tencent.js
-//   09. adapters/tiktok.js
-//   10. adapters/x-twitter.js
-//   11. adapters/youtube.js
-//   12. adapters/index.js
-//   13. core/i18n.js
-//   14. core/context.js
-//   15. core/popup-guard.js
-//   16. core/video-registry.js
-//   17. core/config.js
-//   18. input/actions.js
-//   19. player/mp4-capture.js
-//   20. player/screenshot.js
-//   21. input/frame-bridge.js
-//   22. input/mouse.js
-//   23. input/hotkeys.js
-//   24. player/audio-boost.js
-//   25. player/memory.js
-//   26. player/rotation.js
-//   27. player/seek.js
-//   28. player/session.js
-//   29. ui/panel.css.js
-//   30. ui/settings-panel.js
-//   31. main.js
+//   02. adapters/baidu.js
+//   03. adapters/bilibili.js
+//   04. adapters/cctv.js
+//   05. adapters/simple.js
+//   06. core/keys.js
+//   07. core/player-detect.js
+//   08. player/fullscreen.js
+//   09. player/tip.js
+//   10. adapters/tencent.js
+//   11. adapters/tiktok.js
+//   12. adapters/x-twitter.js
+//   13. adapters/youtube.js
+//   14. adapters/index.js
+//   15. core/i18n.js
+//   16. core/context.js
+//   17. core/popup-guard.js
+//   18. core/video-registry.js
+//   19. core/config.js
+//   20. input/actions.js
+//   21. player/mp4-capture.js
+//   22. player/screenshot.js
+//   23. input/frame-bridge.js
+//   24. input/mouse.js
+//   25. input/hotkeys.js
+//   26. player/audio-boost.js
+//   27. player/memory.js
+//   28. player/rotation.js
+//   29. player/seek.js
+//   30. player/session.js
+//   31. ui/panel.css.js
+//   32. ui/settings-panel.js
+//   33. main.js
 
 (function () {
 'use strict';
@@ -273,6 +275,341 @@ const mod_core_dom = (() => {
   return { MIN_VISIBLE_AREA, INTERACTIVE_SELECTOR, LINK_SELECTOR, q, qa, sleep, r1, getMainDomain, getStyle, clearChildren, appendNodes, h, doClick, clickDualButton, polling, climbUp, containsDeep, closest, eventPath, isLinkActivationTarget, getDeepActiveElement, isEditableTarget, isTypingContext, releasePlayerControlFocus, isCloudflareChallengeDocument, viewArea, isVisibleEnough, stopEvent, goNextByNumberedUrl, nodeMetaText };
 })();
 
+// === adapters/baidu.js ===
+const mod_adapters_baidu = (() => {
+  const { closest } = mod_core_dom;
+
+  const BAIDU_PAN_HOST_RE = /(?:^|\.)(?:pan|yun)\.baidu\.com$/i;
+  const BAIDU_AD_CONTAINER_SEL = '.vp-ad-video-container, .vp-video__player--ad-video';
+  const BAIDU_AD_SRC_RE = /\/issue\/netdisk\/vip\/video\//i;
+  const BAIDU_PAN_CSS = `
+    .vp-video .vp-video__player .video-js .vjs-tech[data-h5-angle] { top:0!important; left:0!important }
+  `;
+  const createBaiduAdapter = ctx => ({
+    id: 'baidu-pan',
+    match: () => ctx.domain === 'baidu' && BAIDU_PAN_HOST_RE.test(ctx.host),
+    selectors: {
+      shell: '.vp-file-video-container, .vp-video__player--file-video, .video-js',
+      fullscreen: '.vp-video__control-bar--button[title="全屏"], .vjs-fullscreen-control',
+      play: '.vp-video__control-bar--button.play-toggle, .vjs-play-control',
+      next: '.vp-video__control-bar--button[title="下一集"]:not(.is-disabled)',
+      tipHost: '.vp-file-video-container, .vp-video__player'
+    },
+    isIgnoredVideo(video) {
+      if (!video) return false;
+      if (closest(video, BAIDU_AD_CONTAINER_SEL)) return true;
+      const src = String(video.currentSrc || video.src || '');
+      return BAIDU_AD_SRC_RE.test(src);
+    },
+    setup() {
+      ctx.addStyle(BAIDU_PAN_CSS);
+    }
+  });
+
+  return { createBaiduAdapter };
+})();
+
+// === adapters/bilibili.js ===
+const mod_adapters_bilibili = (() => {
+  const { doClick, polling } = mod_core_dom;
+
+  const BILI_AUTO_WEBFS_KEY = 'autoBilibiliWebFullscreen';
+  const BILI_SCROLL_WEBFS_KEY = 'bilibiliWebFullscreenScroll';
+  const WATCH_PATH_RE = /^\/(?:video|bangumi\/play|list)\//i;
+
+  const BILI_CSS = `
+    html.h5ve-bili-webfs,html.h5ve-bili-preload { overflow-x:hidden!important; overflow-y:auto!important; height:auto!important }
+    body.h5ve-bili-webfs,html.h5ve-bili-preload body { position:static!important; inset:auto!important; width:100%!important; height:auto!important; overflow:visible!important }
+    body.h5ve-bili-webfs #biliMainHeader,body.h5ve-bili-webfs .bili-header,body.h5ve-bili-webfs .custom-navbar,body.h5ve-bili-webfs .fixed-sidenav-storage,body.h5ve-bili-webfs #bilibili-player-placeholder,body.webscreen-fix .custom-navbar,html.h5ve-bili-webfs .custom-navbar,html.h5ve-bili-preload #biliMainHeader,html.h5ve-bili-preload .bili-header,html.h5ve-bili-preload .custom-navbar,html.h5ve-bili-preload .be-settings>.sidebar,html.h5ve-bili-preload .fixed-sidenav-storage,html.h5ve-bili-preload #bilibili-player-placeholder,html.h5ve-bili-preload .bpx-player-sending-area,body.h5ve-bili-webfs .bpx-player-container:not([data-screen="web"]):not([data-screen="full"]) .bpx-player-sending-area { display:none!important }
+    body.h5ve-bili-webfs .be-settings>.sidebar,body.webscreen-fix .be-settings>.sidebar,html.h5ve-bili-webfs .be-settings>.sidebar { z-index:1!important }
+    body.h5ve-bili-webfs.custom-navbar-loading::after,body.webscreen-fix.custom-navbar-loading::after,html.h5ve-bili-webfs body.custom-navbar-loading::after,html.h5ve-bili-preload body.custom-navbar-loading::after { display:none!important; content:none!important }
+    body.h5ve-bili-webfs #app,body.h5ve-bili-webfs .app-v1,html.h5ve-bili-preload #app,html.h5ve-bili-preload .app-v1 { width:100%!important; max-width:none!important; padding:0!important; margin:0!important }
+    body.h5ve-bili-webfs #mirror-vdcon.video-container-v1,body.h5ve-bili-webfs .video-container-v1,html.h5ve-bili-preload #mirror-vdcon.video-container-v1,html.h5ve-bili-preload .video-container-v1 { display:grid!important; grid-template-columns:minmax(16px,1fr) minmax(0,1020px) 360px minmax(16px,1fr)!important; column-gap:30px!important; row-gap:0!important; width:100%!important; max-width:none!important; margin:0!important; padding:0 0 48px 0!important }
+    body.h5ve-bili-webfs .left-container,html.h5ve-bili-preload .left-container { display:contents!important }
+    body.h5ve-bili-webfs .left-container>:not(#playerWrap):not(.player-wrap),html.h5ve-bili-preload .left-container>:not(#playerWrap):not(.player-wrap) { grid-column:2!important; width:100%!important; max-width:100%!important }
+    body.h5ve-bili-webfs .video-container-v1 #playerWrap,body.h5ve-bili-webfs .video-container-v1 .player-wrap,html.h5ve-bili-preload .video-container-v1 #playerWrap,html.h5ve-bili-preload .video-container-v1 .player-wrap { grid-column:1 / -1!important; grid-row:1!important; width:100%!important; height:100vh!important; min-height:100vh!important; max-height:100vh!important; margin:0!important; padding:0!important; position:relative!important; top:0!important; left:0!important; z-index:10!important; background:#000!important }
+    body.h5ve-bili-webfs .video-container-v1 #bilibili-player,html.h5ve-bili-preload .video-container-v1 #bilibili-player { position:relative!important; inset:auto!important; width:100%!important; height:100%!important; z-index:10!important; background:#000!important }
+    body.h5ve-bili-webfs .bpx-player-container:not([data-screen="full"]).bpx-state-no-cursor,body.h5ve-bili-webfs .bpx-player-container:not([data-screen="full"]).bpx-state-no-cursor :is(.bpx-player-video-perch,.bpx-player-video-area,.bpx-player-video-wrap,video) { cursor:auto!important }
+    body.h5ve-bili-webfs .right-container,html.h5ve-bili-preload .right-container { grid-column:3!important; grid-row:2 / span 24!important; width:100%!important; margin:16px 0 0 0!important; padding:0!important; position:relative!important; top:auto!important }
+    body.h5ve-bili-webfs .right-container .right-container-inner,html.h5ve-bili-preload .right-container .right-container-inner { position:static!important; top:auto!important }
+    body.h5ve-bili-webfs #viewbox_report,html.h5ve-bili-preload #viewbox_report { margin-top:16px!important; padding-top:8px!important; height:auto!important }
+    @media (max-width:960px) { body.h5ve-bili-webfs #mirror-vdcon.video-container-v1,body.h5ve-bili-webfs .video-container-v1,html.h5ve-bili-preload #mirror-vdcon.video-container-v1,html.h5ve-bili-preload .video-container-v1 { grid-template-columns:16px minmax(0,1fr) 16px!important; column-gap:0!important } body.h5ve-bili-webfs .left-container>:not(#playerWrap):not(.player-wrap),html.h5ve-bili-preload .left-container>:not(#playerWrap):not(.player-wrap) { grid-column:2!important } body.h5ve-bili-webfs .right-container,html.h5ve-bili-preload .right-container { grid-column:2!important; grid-row:auto!important }  }
+  `;
+  const createBilibiliAdapter = ctx => {
+    const isWatchPage = () => {
+      if (String(ctx.host || '').startsWith('live.')) return false;
+      const p = String(ctx.loc?.pathname || ctx.path || '');
+      return WATCH_PATH_RE.test(p);
+    };
+
+    const isBiliWebFs = () => {
+      const doc = ctx.doc;
+      if (!doc) return false;
+      if (doc.body?.classList?.contains('webscreen-fix')) return true;
+      if (doc.getElementById?.('bilibili-player')?.classList?.contains('mode-webscreen')) return true;
+      return ctx.query?.('.bpx-player-container')?.getAttribute?.('data-screen') === 'web';
+    };
+
+    const isScrollEnabled = () => ctx.GM?.getValue?.(BILI_SCROLL_WEBFS_KEY, true) !== false;
+    let syncWebFs = () => {};
+    let scheduleAutoEnter = () => {};
+
+    return {
+      id: 'bilibili',
+      match: () => ctx.domain === 'bilibili',
+      selectors: {
+        shell: '#bilibili-player',
+        next: '.bpx-player-ctrl-next',
+        webFullscreen: '.bpx-player-ctrl-web',
+        fullscreen: '.bpx-player-ctrl-full',
+        tipHost: '.bpx-player-video-area, .bpx-player-primary-area, #bilibili-player'
+      },
+
+      isWebFullscreen: () => isBiliWebFs(),
+
+      onVideoChange() {
+        syncWebFs();
+        scheduleAutoEnter(false);
+      },
+
+      setup() {
+        if (String(ctx.host || '').startsWith('live.')) ctx.mergeConfig({ isLive: true });
+        const cleanups = [];
+
+        try {
+          const doc = ctx.doc;
+          if (doc?.documentElement && !doc.getElementById?.('h5ve-bili-style')) {
+            const st = doc.createElement('style');
+            st.id = 'h5ve-bili-style';
+            st.textContent = BILI_CSS;
+            (doc.head || doc.documentElement).appendChild(st);
+            cleanups.push(() => { try { st.remove?.(); } catch {} });
+          }
+        } catch {}
+        ctx.addStyle(BILI_CSS);
+        let destroyed = false;
+        let autoTimer = null;
+        let autoObs = null;
+        let triggeredKey = '';
+        let observedNodes = new WeakSet();
+        let wasWebFs = false;
+
+        const setPreload = on => {
+          ctx.doc?.documentElement?.classList?.toggle('h5ve-bili-preload', !!on);
+        };
+
+        const stopAutoWatch = () => {
+          if (autoTimer) {
+            clearTimeout(autoTimer);
+            autoTimer = null;
+          }
+          if (autoObs) {
+            try { autoObs.disconnect(); } catch {}
+            autoObs = null;
+          }
+        };
+
+        const attachStateObservers = () => {
+          const MO = ctx.win?.MutationObserver || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+          if (!MO || destroyed) return;
+          const targets = [
+            ctx.doc?.body,
+            ctx.doc?.getElementById?.('bilibili-player'),
+            ctx.query?.('.bpx-player-container')
+          ].filter(Boolean);
+          for (const el of targets) {
+            if (observedNodes.has(el)) continue;
+            observedNodes.add(el);
+            const obs = new MO(() => { if (!destroyed) syncWebFs(); });
+            try {
+              obs.observe(el, { attributes: true, attributeFilter: ['class', 'data-screen'] });
+              cleanups.push(() => obs.disconnect());
+            } catch {}
+          }
+        };
+
+        const pageKeyOf = () => `${ctx.loc?.pathname || ''}${ctx.loc?.search || ''}`;
+
+        syncWebFs = () => {
+          if (destroyed) return;
+          const doc = ctx.doc;
+          if (!doc) return;
+          attachStateObservers();
+          const webOn = isBiliWebFs();
+          const scrollOn = isScrollEnabled();
+          const active = webOn && scrollOn;
+          if (webOn) {
+            triggeredKey = pageKeyOf();
+            setPreload(false);
+            stopAutoWatch();
+          }
+          doc.documentElement?.classList?.toggle('h5ve-bili-webfs', active);
+          doc.body?.classList?.toggle('h5ve-bili-webfs', active);
+          if (active && !wasWebFs) {
+            try { ctx.win?.scrollTo?.(0, 0); } catch {}
+            try { ctx.win?.dispatchEvent?.(new ctx.win.Event('resize')); } catch {}
+          }
+          wasWebFs = active;
+        };
+
+        scheduleAutoEnter = (force = false) => {
+          if (destroyed) return;
+          if (ctx.GM?.getValue?.(BILI_AUTO_WEBFS_KEY, true) === false || !isWatchPage()) {
+            setPreload(false);
+            stopAutoWatch();
+            return;
+          }
+          const pageKey = pageKeyOf();
+          if (!force && (triggeredKey === pageKey || isBiliWebFs())) {
+            syncWebFs();
+            return;
+          }
+
+          stopAutoWatch();
+          if (!isBiliWebFs() && isScrollEnabled()) setPreload(true);
+
+          let clicks = 0;
+          let lastClickAt = 0;
+          const startAt = Date.now();
+          const MAX_WAIT_MS = 4500;
+
+          const RETRY_GAP_MS = 500;
+
+          const finish = (entered = false) => {
+            triggeredKey = pageKey;
+            setPreload(false);
+            stopAutoWatch();
+            if (entered) syncWebFs();
+          };
+
+          const attempt = () => {
+            if (destroyed || !isWatchPage() || ctx.GM?.getValue?.(BILI_AUTO_WEBFS_KEY, true) === false) {
+              setPreload(false);
+              stopAutoWatch();
+              return false;
+            }
+            const curKey = `${ctx.loc?.pathname || ''}${ctx.loc?.search || ''}`;
+            if (curKey !== pageKey) {
+              setPreload(false);
+              stopAutoWatch();
+              return false;
+            }
+            const doc = ctx.doc;
+            if (doc?.fullscreenElement || doc?.webkitFullscreenElement) {
+              finish(false);
+              return true;
+            }
+            if (isBiliWebFs()) {
+              finish(true);
+              return true;
+            }
+            const now = Date.now();
+            const btn = ctx.query?.('.bpx-player-ctrl-web');
+            const hasBox = !!(btn && (btn.offsetWidth > 0 || btn.getBoundingClientRect?.().width > 0));
+            if (btn && (hasBox || now - startAt >= 120) && clicks < 4 && now - lastClickAt >= RETRY_GAP_MS) {
+              clicks++;
+              lastClickAt = now;
+              try { doClick(doc, btn); } catch {}
+              syncWebFs();
+              if (isBiliWebFs()) {
+                finish(true);
+                return true;
+              }
+            }
+            if (now - startAt >= MAX_WAIT_MS || clicks >= 4) {
+              finish(false);
+              return true;
+            }
+            return false;
+          };
+
+          const schedulePoll = (delay = 40) => {
+            if (autoTimer) clearTimeout(autoTimer);
+            autoTimer = setTimeout(() => {
+              autoTimer = null;
+              if (!attempt()) schedulePoll(clicks > 0 ? 55 : 80);
+            }, delay);
+            autoTimer?.unref?.();
+          };
+
+          const MO = ctx.win?.MutationObserver || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+          if (MO && ctx.doc?.documentElement) {
+            try {
+              autoObs = new MO(() => { attempt(); });
+              autoObs.observe(ctx.doc.documentElement, { childList: true, subtree: true });
+            } catch {}
+          }
+
+          if (!attempt()) schedulePoll(40);
+        };
+
+        syncWebFs();
+        scheduleAutoEnter(false);
+
+        if (ctx.doc?.addEventListener) {
+          const onDomReady = () => { if (!destroyed) syncWebFs(); };
+          ctx.doc.addEventListener('DOMContentLoaded', onDomReady, { once: true });
+          cleanups.push(() => { try { ctx.doc.removeEventListener('DOMContentLoaded', onDomReady); } catch {} });
+
+          const onWebBtnClick = ev => {
+            if (destroyed || !ev?.target?.closest?.('.bpx-player-ctrl-web')) return;
+            setTimeout(() => { if (!destroyed) syncWebFs(); }, 0);
+            setTimeout(() => { if (!destroyed) syncWebFs(); }, 150);
+          };
+          ctx.doc.addEventListener('click', onWebBtnClick, true);
+          cleanups.push(() => { try { ctx.doc.removeEventListener('click', onWebBtnClick, true); } catch {} });
+        }
+        const bpxTimer = polling(ctx.doc, () => { if (!destroyed) syncWebFs(); }, '.bpx-player-container');
+        cleanups.push(() => clearInterval(bpxTimer));
+
+        const offUrl = ctx.bus?.on?.('urlchange', () => {
+          triggeredKey = '';
+          syncWebFs();
+          scheduleAutoEnter(false);
+          setTimeout(() => { if (!destroyed) syncWebFs(); }, 150);
+        });
+        const offToggle = ctx.bus?.on?.('bilibiliAutoWebFullscreen', () => scheduleAutoEnter(true));
+        const offScrollToggle = ctx.bus?.on?.('bilibiliScrollWebFullscreen', () => syncWebFs());
+        if (typeof offUrl === 'function') cleanups.push(offUrl);
+        if (typeof offToggle === 'function') cleanups.push(offToggle);
+        if (typeof offScrollToggle === 'function') cleanups.push(offScrollToggle);
+
+        const onWheelBlock = ev => {
+          if (destroyed || !isScrollEnabled() || !isBiliWebFs()) return;
+          const doc = ctx.doc;
+          if (doc?.fullscreenElement || doc?.webkitFullscreenElement) return;
+          if (ev?.target?.closest?.('.h5-enhanced-sidebar')) return;
+          ev.stopImmediatePropagation?.();
+          ev.stopPropagation?.();
+        };
+        const wheelOpts = { capture: true, passive: true };
+        for (const target of [ctx.win, ctx.doc]) {
+          if (!target?.addEventListener) continue;
+          for (const type of ['wheel', 'mousewheel', 'DOMMouseScroll']) {
+            try {
+              target.addEventListener(type, onWheelBlock, wheelOpts);
+              cleanups.push(() => { try { target.removeEventListener(type, onWheelBlock, wheelOpts); } catch {} });
+            } catch {}
+          }
+        }
+
+        return () => {
+          destroyed = true;
+          setPreload(false);
+          stopAutoWatch();
+          for (const fn of cleanups.splice(0)) {
+            try { fn(); } catch {}
+          }
+          ctx.doc?.documentElement?.classList?.remove('h5ve-bili-webfs');
+          ctx.doc?.body?.classList?.remove('h5ve-bili-webfs');
+        };
+      }
+    };
+  };
+
+  return { createBilibiliAdapter };
+})();
+
 // === adapters/cctv.js ===
 const mod_adapters_cctv = (() => {
   const { clearChildren, r1, sleep } = mod_core_dom;
@@ -400,21 +737,6 @@ const mod_adapters_simple = (() => {
       }
     };
 
-    const bilibili = {
-      id: 'bilibili',
-      match: () => ctx.domain === 'bilibili',
-      selectors: {
-        shell: '#bilibili-player',
-        next: '.bpx-player-ctrl-next',
-        webFullscreen: '.bpx-player-ctrl-web',
-        fullscreen: '.bpx-player-ctrl-full',
-        tipHost: '.bpx-player-video-area, .bpx-player-primary-area, #bilibili-player'
-      },
-      setup() {
-        if (ctx.host.startsWith('live.')) ctx.mergeConfig({ isLive: true });
-      }
-    };
-
     const douyin = {
       id: 'douyin',
       match: () => ctx.domain === 'douyin',
@@ -480,7 +802,7 @@ const mod_adapters_simple = (() => {
       }
     };
 
-    return [youku, bilibili, douyin, vod115, iqiyi];
+    return [youku, douyin, vod115, iqiyi];
   };
 
   return { createSimpleAdapters };
@@ -967,6 +1289,7 @@ const mod_player_fullscreen = (() => {
     .gm-fp-wrapper { display:block!important; position:fixed!important; top:var(--h5-fp-top,0px)!important; left:var(--h5-fp-left,0px)!important; right:auto!important; bottom:auto!important; width:var(--h5-fp-vw,100vw)!important; height:var(--h5-fp-vh,100vh)!important; min-width:var(--h5-fp-vw,100vw)!important; min-height:var(--h5-fp-vh,100vh)!important; max-width:var(--h5-fp-vw,100vw)!important; max-height:var(--h5-fp-vh,100vh)!important; padding:0!important; margin:0!important; background:#000!important; z-index:2147483646!important; overflow:hidden!important; transform:none!important; contain:none!important; aspect-ratio:auto!important; box-sizing:border-box!important; opacity:1!important; visibility:visible!important; pointer-events:auto!important }
     .gm-fp-wrapper .gm-fp-innerBox,.gm-fp-wrapper .gm-fp-fillBox { width:100%!important; height:100%!important; min-width:0!important; min-height:0!important; max-width:100%!important; max-height:100%!important; margin:0!important; padding:0!important; aspect-ratio:auto!important; box-sizing:border-box!important; flex:1 1 auto!important }
     .gm-fp-wrapper .gm-fp-absCover { position:absolute!important; inset:0!important }
+    .gm-fp-wrapper .gm-fp-absCover:not([data-h5-angle]) { transform:none!important }
     .gm-fp-wrapper :is(video.gm-fp-innerBox,video.gm-fp-fillBox,canvas.gm-fp-fillBox,iframe.gm-fp-fillBox,embed.gm-fp-fillBox,object.gm-fp-fillBox) { object-fit:contain!important; background:#000!important }
   `;
 
@@ -3210,19 +3533,46 @@ const mod_adapters_x_twitter = (() => {
 const mod_adapters_youtube = (() => {
   const { closest, doClick, polling } = mod_core_dom;
 
+  const YT_AUTO_WEBFS_KEY = 'autoYoutubeWebFullscreen';
+  const YT_SCROLL_WEBFS_KEY = 'youtubeWebFullscreenScroll';
+  const WATCH_PATH_RE = /^\/(?:watch|live)(?:\/|$)/i;
+
   const YT_CSS = `
-    .gm-fp-body :is(#masthead-container,ytd-masthead,#secondary,#below,ytd-playlist-panel-renderer,#comments,#panels) { display:none!important; opacity:0!important; visibility:hidden!important }
-    .gm-fp-body :is(#page-manager,ytd-app,#columns,#primary) { margin:0!important; padding:0!important; top:0!important }
-    .gm-fp-body :is(ytd-app,#page-manager,ytd-watch-flexy,#player-theater-container,#full-bleed-container) { contain:none!important; transform:none!important; perspective:none!important; filter:none!important; backdrop-filter:none!important }
-    .gm-fp-body ytd-watch-flexy[theater] { --ytd-watch-flexy-player-height:100vh!important; --ytd-watch-flexy-max-player-height:100vh!important; --ytd-watch-flexy-min-player-height:100vh!important; --ytd-watch-flexy-player-width:100vw!important; --ytd-watch-flexy-space-below-player:0px!important }
-    .gm-fp-body :is(#player-theater-container,#full-bleed-container) { position:fixed!important; top:0!important; left:0!important; width:100vw!important; height:100vh!important; max-height:100vh!important; min-height:100vh!important; z-index:2147483644!important; background:#000!important; margin:0!important; padding:0!important }
-    .gm-fp-body :is(#player-theater-container,#full-bleed-container) :is(#player-container-outer,#player-container-inner,#container,#ytd-player,#player,#movie_player,.html5-video-player,.html5-video-container) { width:100%!important; height:100%!important; min-height:100%!important; max-height:100%!important; padding:0!important; margin:0!important; top:0!important; left:0!important }
-    .gm-fp-body :is(#player-theater-container,#full-bleed-container) video.html5-main-video { width:100%!important; height:100%!important; max-width:100%!important; max-height:100%!important; top:0!important; left:0!important; object-fit:contain!important }
-    .gm-fp-body :is(.ytp-chrome-bottom,.ytp-chrome-top) { width:calc(100% - 24px)!important; left:12px!important }
+    html.h5ve-yt-scroll,html.h5ve-yt-preload { overflow-x:clip!important; overflow-y:auto!important }
+    :is(body.gm-fp-body,html.h5ve-yt-preload) :is(.efyt-control-bar,.efyt-control-bar-tooltip,efyt-backdrop) { display:none!important; opacity:0!important; visibility:hidden!important; pointer-events:none!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(#frosted-glass,#skip-navigation) { display:none!important; opacity:0!important; visibility:hidden!important; pointer-events:none!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) ytd-app[player-fullscreen] #masthead-container { display:none!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) ytd-app:not([player-fullscreen]) #masthead-container { position:absolute!important; top:100vh!important; left:0!important; right:0!important; width:100%!important; z-index:2020!important; transform:none!important; opacity:1!important; visibility:visible!important; pointer-events:auto!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(#page-manager,ytd-app) { margin-top:0!important; padding-top:0!important; top:0!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-app,#page-manager,ytd-watch-flexy,ytd-watch-grid,#player-theater-container,#full-bleed-container,#player-full-bleed-container) { contain:none!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-watch-flexy,ytd-watch-grid)[theater] { --ytd-watch-flexy-space-below-player:0px!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container,#full-bleed-container),ytd-watch-grid[theater] #player-full-bleed-container) { position:relative!important; top:0!important; left:0!important; width:100%!important; height:100vh!important; max-height:100vh!important; min-height:100vh!important; z-index:10!important; background:#000!important; margin:0 0 var(--ytd-masthead-height,var(--ytd-toolbar-height,56px)) 0!important; padding:0!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) ytd-watch-flexy[theater] #full-bleed-container>#player-full-bleed-container { width:auto!important; flex:1 1 0%!important; min-width:0!important }
+    body.gm-fp-body:not(.h5ve-yt-scroll) :is(#masthead-container,ytd-masthead,#secondary,#below,ytd-playlist-panel-renderer,#comments,#panels) { display:none!important; opacity:0!important; visibility:hidden!important; pointer-events:none!important }
+    body.gm-fp-body:not(.h5ve-yt-scroll) :is(#page-manager,ytd-app,#columns,#primary) { margin:0!important; padding:0!important; top:0!important }
+    body.gm-fp-body:not(.h5ve-yt-scroll) :is(ytd-app,#page-manager,ytd-watch-flexy,ytd-watch-grid,#player-theater-container,#full-bleed-container,#player-full-bleed-container) { contain:none!important; transform:none!important; perspective:none!important; filter:none!important; backdrop-filter:none!important }
+    body.gm-fp-body:not(.h5ve-yt-scroll) :is(ytd-watch-flexy,ytd-watch-grid)[theater] { --ytd-watch-flexy-player-height:100vh!important; --ytd-watch-flexy-max-player-height:100vh!important; --ytd-watch-flexy-min-player-height:100vh!important; --ytd-watch-flexy-player-width:100vw!important; --ytd-watch-flexy-space-below-player:0px!important }
+    body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container,#full-bleed-container,ytd-watch-grid #player-full-bleed-container) { position:fixed!important; top:0!important; left:0!important; width:100vw!important; height:100vh!important; max-height:100vh!important; min-height:100vh!important; z-index:2147483644!important; background:#000!important; margin:0!important; padding:0!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container,#full-bleed-container),ytd-watch-grid[theater] #player-full-bleed-container) :is(#player-full-bleed-container,#player-container-outer,#player-container-inner,#player-container,#container,#ytd-player,#player,#movie_player,.html5-video-player,.html5-video-container),body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container,#full-bleed-container,ytd-watch-grid #player-full-bleed-container) :is(#player-full-bleed-container,#player-container-outer,#player-container-inner,#player-container,#container,#ytd-player,#player,#movie_player,.html5-video-player,.html5-video-container) { width:100%!important; height:100%!important; min-height:100%!important; max-height:100%!important; padding:0!important; margin:0!important; top:0!important; left:0!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container,#full-bleed-container),ytd-watch-grid[theater] #player-full-bleed-container) #movie_player :is(video.html5-main-video,.ytp-iv-video-content),body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container,#full-bleed-container,ytd-watch-grid #player-full-bleed-container) #movie_player :is(video.html5-main-video,.ytp-iv-video-content) { width:100%!important; height:100%!important; max-width:100%!important; max-height:100%!important; min-width:0!important; min-height:0!important; top:0!important; left:0!important; object-fit:contain!important }
+    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container,#full-bleed-container),ytd-watch-grid[theater] #player-full-bleed-container) #movie_player video.html5-main-video:not([data-h5-angle]),body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container,#full-bleed-container,ytd-watch-grid #player-full-bleed-container) #movie_player video.html5-main-video:not([data-h5-angle]) { transform:none!important }
+    body.gm-fp-body :is(.ytp-chrome-bottom,.ytp-chrome-top) { width:calc(100% - 24px)!important; left:12px!important }
   `;
   const createYoutubeAdapter = ctx => {
     let webFull = false;
+    let scheduleAutoEnter = () => {};
+    let syncRoute = () => {};
     const isShortsPage = () => /^\/shorts(?:\/|$)/.test(ctx.path || ctx.loc?.pathname || '');
+    const isWatchPage = () => !isShortsPage() && WATCH_PATH_RE.test(String(ctx.loc?.pathname || ctx.path || ''));
+    const pageKeyOf = () => {
+      const p = String(ctx.loc?.pathname || ctx.path || '');
+      const s = String(ctx.loc?.search || '');
+      if (p === '/watch' && s) {
+        const m = s.match(/[?&]v=([^&#]+)/);
+        if (m) return `/watch?v=${m[1]}`;
+      }
+      return `${p}${s}`;
+    };
     const getActiveShortsReel = () => ctx.query('ytd-reel-video-renderer[is-active]') || ctx.query('ytd-reel-video-renderer');
     const getPlayer = session => {
       const v = session?.video;
@@ -3239,11 +3589,38 @@ const mod_adapters_youtube = (() => {
     const isShortsSession = session =>
       !!(isShortsPage() || closest(session?.video, 'ytd-reel-video-renderer, #shorts-player, ytd-shorts'));
 
+    const isScrollEnabled = () => ctx.GM?.getValue?.(YT_SCROLL_WEBFS_KEY, true) !== false;
+
+    const setPreload = on => {
+      ctx.doc?.documentElement?.classList?.toggle('h5ve-yt-preload', !!on);
+    };
+
+    const syncScrollClasses = () => {
+      const scrollOn = webFull && isScrollEnabled();
+      (ctx.doc?.body || ctx.doc?.documentElement)?.classList?.toggle('h5ve-yt-scroll', scrollOn);
+      ctx.doc?.documentElement?.classList?.toggle('h5ve-yt-scroll', scrollOn);
+      if (ctx.doc?.documentElement) ctx.doc.documentElement.style.overflow = webFull && !scrollOn ? 'hidden' : '';
+    };
+
+    const applyWebFullscreen = (on, { scrollTop = false } = {}) => {
+      webFull = !!on;
+      ctx.bus.emit('switchWebFullscreen', webFull);
+      (ctx.doc?.body || ctx.doc?.documentElement)?.classList?.toggle('gm-fp-body', webFull);
+      ctx.doc?.documentElement?.classList?.toggle('gm-fp-root', webFull);
+      syncScrollClasses();
+      if (scrollTop) {
+        try { ctx.win?.scrollTo?.(0, 0); } catch {}
+      }
+      try { ctx.win?.dispatchEvent?.(new ctx.win.Event('resize')); } catch {}
+      try { ctx.win?.dispatchEvent?.(new ctx.win.Event('scroll')); } catch {}
+      setTimeout(() => { try { ctx.win?.dispatchEvent?.(new ctx.win.Event('resize')); } catch {} }, 100);
+    };
+
     return {
       id: 'youtube',
       match: () => ctx.domain === 'youtube',
       selectors: {
-        shell: '#shorts-player, #player',
+        shell: '#shorts-player, #player, #full-bleed-container, #player-theater-container, #movie_player',
         play: 'button.ytp-play-button',
         next: 'a.ytp-next-button',
         fullscreen: 'button.ytp-fullscreen-button',
@@ -3251,8 +3628,15 @@ const mod_adapters_youtube = (() => {
       },
       flags: { takeOverLeftHoldOnVideo: true },
 
+      isWebFullscreen: () => webFull,
+
+      onVideoChange() {
+        syncRoute();
+      },
+
       getShell(video) {
-        return closest(video, 'ytd-reel-video-renderer, #shorts-player, #miniplayer, #player') || null;
+        return closest(video, 'ytd-reel-video-renderer, #shorts-player, #miniplayer, #player, #full-bleed-container, #player-theater-container') ||
+          closest(video, '#movie_player') || null;
       },
 
       shouldTakeOverLeftClick(_ev, session) {
@@ -3353,33 +3737,177 @@ const mod_adapters_youtube = (() => {
           return false;
         },
         webFullscreen: () => {
-          webFull = !webFull;
-          ctx.bus.emit('switchWebFullscreen', webFull);
-          (ctx.doc.body || ctx.doc.documentElement).classList.toggle('gm-fp-body', webFull);
-          ctx.doc.documentElement.classList.toggle('gm-fp-root', webFull);
-          ctx.doc.documentElement.style.overflow = webFull ? 'hidden' : '';
-          ctx.win.dispatchEvent(new Event('resize'));
-          setTimeout(() => ctx.win.dispatchEvent(new Event('resize')), 100);
+          const next = !webFull;
+          if (isWatchPage()) ctx.bus?.emit?.('youtubeManualWebFullscreen', next);
+          applyWebFullscreen(next, { scrollTop: next });
         }
       },
 
       setup() {
         const cleanups = [];
+        let destroyed = false;
+        let autoTimer = null;
+        let autoObs = null;
+        let triggeredKey = '';
+        let lastRouteKey = pageKeyOf();
+        let observedFlexy = new WeakSet();
+
+        try {
+          const doc = ctx.doc;
+          if (doc?.documentElement && !doc.getElementById?.('h5ve-yt-style')) {
+            const st = doc.createElement('style');
+            st.id = 'h5ve-yt-style';
+            st.textContent = YT_CSS;
+            (doc.head || doc.documentElement).appendChild(st);
+            cleanups.push(() => { try { st.remove?.(); } catch {} });
+          }
+        } catch {}
         ctx.addStyle(YT_CSS);
+
+        const stopAutoWatch = () => {
+          if (autoTimer) {
+            clearTimeout(autoTimer);
+            autoTimer = null;
+          }
+          if (autoObs) {
+            try { autoObs.disconnect(); } catch {}
+            autoObs = null;
+          }
+        };
+
+        const attachTheaterObserver = () => {
+          const flexy = ctx.query?.('ytd-watch-flexy, ytd-watch-grid');
+          if (!flexy || observedFlexy.has(flexy) || destroyed) return;
+          observedFlexy.add(flexy);
+          const MO = ctx.win?.MutationObserver || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+          if (!MO) return;
+          const obs = new MO(list => {
+            if (destroyed) return;
+            if (list.some(m => m.attributeName === 'theater') && !flexy.hasAttribute('theater') && webFull) {
+              if (isWatchPage()) triggeredKey = pageKeyOf();
+              setPreload(false);
+              stopAutoWatch();
+              applyWebFullscreen(false);
+            }
+          });
+          try {
+            obs.observe(flexy, { attributes: true, attributeFilter: ['theater'] });
+            cleanups.push(() => obs.disconnect());
+          } catch {}
+        };
+
+        const offManual = ctx.bus.on('youtubeManualWebFullscreen', next => {
+          if (isWatchPage()) triggeredKey = pageKeyOf();
+          if (!next) {
+            setPreload(false);
+            stopAutoWatch();
+          }
+        });
+        cleanups.push(offManual);
+
         const offSwitch = ctx.bus.on('switchWebFullscreen', entering => {
-          const flexy = ctx.query('ytd-watch-flexy');
+          attachTheaterObserver();
+          const flexy = ctx.query('ytd-watch-flexy, ytd-watch-grid');
           const btn = ctx.query('button.ytp-size-button');
           if (flexy && btn && entering && !flexy.hasAttribute('theater')) btn.click();
         });
+
+        scheduleAutoEnter = (force = false) => {
+          if (destroyed) return;
+          if (ctx.GM?.getValue?.(YT_AUTO_WEBFS_KEY, true) === false || !isWatchPage()) {
+            setPreload(false);
+            stopAutoWatch();
+            return;
+          }
+          attachTheaterObserver();
+          const pageKey = pageKeyOf();
+          const curFlexy = ctx.query?.('ytd-watch-flexy, ytd-watch-grid');
+          if (!force && (triggeredKey === pageKey || (webFull && curFlexy?.hasAttribute?.('theater')))) {
+            setPreload(false);
+            return;
+          }
+
+          stopAutoWatch();
+          if (!webFull && isScrollEnabled()) setPreload(true);
+
+          let clicks = 0;
+          let lastClickAt = 0;
+          const startAt = Date.now();
+          const MAX_WAIT_MS = 6000;
+          const RETRY_GAP_MS = 600;
+
+          const finish = (entered = false) => {
+            triggeredKey = pageKey;
+            setPreload(false);
+            stopAutoWatch();
+            if (entered && !webFull) applyWebFullscreen(true, { scrollTop: true });
+          };
+
+          const attempt = () => {
+            if (destroyed || !isWatchPage() || ctx.GM?.getValue?.(YT_AUTO_WEBFS_KEY, true) === false) {
+              setPreload(false);
+              stopAutoWatch();
+              return false;
+            }
+            if (pageKeyOf() !== pageKey) {
+              setPreload(false);
+              stopAutoWatch();
+              return false;
+            }
+            const doc = ctx.doc;
+            if (doc?.fullscreenElement || doc?.webkitFullscreenElement) {
+              finish(false);
+              return true;
+            }
+            attachTheaterObserver();
+            const flexy = ctx.query?.('ytd-watch-flexy, ytd-watch-grid');
+            if (flexy?.hasAttribute?.('theater')) {
+              finish(true);
+              return true;
+            }
+            const now = Date.now();
+            const btn = ctx.query?.('button.ytp-size-button');
+            const hasBox = !!(btn && (btn.offsetWidth > 0 || btn.getBoundingClientRect?.().width > 0));
+            if (flexy && btn && (hasBox || now - startAt >= 150) && clicks < 4 && now - lastClickAt >= RETRY_GAP_MS) {
+              clicks++;
+              lastClickAt = now;
+              try { btn.click(); } catch {}
+              if (flexy.hasAttribute('theater')) {
+                finish(true);
+                return true;
+              }
+            }
+            if (now - startAt >= MAX_WAIT_MS || clicks >= 4) {
+              finish(false);
+              return true;
+            }
+            return false;
+          };
+
+          const schedulePoll = (delay = 40) => {
+            if (autoTimer) clearTimeout(autoTimer);
+            autoTimer = setTimeout(() => {
+              autoTimer = null;
+              if (!attempt()) schedulePoll(clicks > 0 ? 60 : 80);
+            }, delay);
+            autoTimer?.unref?.();
+          };
+
+          const MO = ctx.win?.MutationObserver || (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+          if (MO && ctx.doc?.documentElement) {
+            try {
+              autoObs = new MO(() => { attempt(); });
+              autoObs.observe(ctx.doc.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['theater'] });
+            } catch {}
+          }
+
+          if (!attempt()) schedulePoll(40);
+        };
 
         const onReelChange = () => {
           ctx.checkUrlChange?.();
           ctx.bus.emit('resolveVideoSession');
         };
-        if (ctx.win?.addEventListener) {
-          ctx.win.addEventListener('yt-navigate-finish', onReelChange, true);
-          cleanups.push(() => ctx.win.removeEventListener('yt-navigate-finish', onReelChange, true));
-        }
         let reelObs = null;
         let reelTimer = 0;
         const attachReelObserver = () => {
@@ -3396,23 +3924,57 @@ const mod_adapters_youtube = (() => {
           cleanups.push(() => { clearTimeout(reelTimer); reelObs?.disconnect?.(); reelObs = null; });
           return true;
         };
-        const offShortsUrl = ctx.bus.on('urlchange', () => { if (isShortsPage()) attachReelObserver(); });
-        cleanups.push(offShortsUrl);
+
+        syncRoute = () => {
+          if (destroyed) return;
+          const curKey = pageKeyOf();
+          if (curKey !== lastRouteKey) {
+            lastRouteKey = curKey;
+            triggeredKey = '';
+          }
+          if (!isWatchPage()) {
+            setPreload(false);
+            stopAutoWatch();
+            if (webFull) applyWebFullscreen(false);
+            if (isShortsPage()) attachReelObserver();
+            return;
+          }
+          scheduleAutoEnter(false);
+        };
+
+        if (ctx.win?.addEventListener) {
+          const onYtNav = () => {
+            onReelChange();
+            syncRoute();
+          };
+          ctx.win.addEventListener('yt-navigate-finish', onYtNav, true);
+          cleanups.push(() => ctx.win.removeEventListener('yt-navigate-finish', onYtNav, true));
+        }
+        const offUrl = ctx.bus.on('urlchange', syncRoute);
+        const offToggle = ctx.bus.on('youtubeAutoWebFullscreen', () => scheduleAutoEnter(true));
+        const offScrollToggle = ctx.bus.on('youtubeScrollWebFullscreen', () => {
+          if (!isScrollEnabled()) setPreload(false);
+          if (webFull) {
+            syncScrollClasses();
+            try { ctx.win?.dispatchEvent?.(new ctx.win.Event('resize')); } catch {}
+          }
+        });
+        cleanups.push(offUrl, offToggle, offScrollToggle);
+
         if (isShortsPage()) attachReelObserver();
-        const timer = polling(ctx.doc, flexy => {
-          const MO = ctx.win.MutationObserver || MutationObserver;
-          const obs = new MO(list => {
-            if (list.some(m => m.attributeName === 'theater') && !flexy.hasAttribute('theater') && webFull) {
-              ctx.currentSession?.toggleWebFullscreen();
-            }
-          });
-          obs.observe(flexy, { attributes: true, attributeFilter: ['theater'] });
-          cleanups.push(() => obs.disconnect());
-        }, 'ytd-watch-flexy');
+        else scheduleAutoEnter(false);
+
+        const timer = polling(ctx.doc, () => { attachTheaterObserver(); }, 'ytd-watch-flexy, ytd-watch-grid');
         return () => {
+          destroyed = true;
+          setPreload(false);
+          stopAutoWatch();
           offSwitch();
           clearInterval(timer);
-          for (const fn of cleanups.splice(0)) fn();
+          for (const fn of cleanups.splice(0)) {
+            try { fn(); } catch {}
+          }
+          if (webFull) applyWebFullscreen(false);
         };
       }
     };
@@ -3423,6 +3985,8 @@ const mod_adapters_youtube = (() => {
 
 // === adapters/index.js ===
 const mod_adapters_index = (() => {
+  const { createBaiduAdapter } = mod_adapters_baidu;
+  const { createBilibiliAdapter } = mod_adapters_bilibili;
   const { createCctvAdapter } = mod_adapters_cctv;
   const { createSimpleAdapters } = mod_adapters_simple;
   const { createTencentAdapter } = mod_adapters_tencent;
@@ -3435,17 +3999,18 @@ const mod_adapters_index = (() => {
       this.ctx = ctx;
       this.actions = actions;
       this.cleanups = [];
-      const [youku, bilibili, douyin, vod115, iqiyi] = createSimpleAdapters(ctx);
+      const [youku, douyin, vod115, iqiyi] = createSimpleAdapters(ctx);
       this.adapters = [
         youku,
         createYoutubeAdapter(ctx),
-        bilibili,
+        createBilibiliAdapter(ctx),
         douyin,
         createTiktokAdapter(ctx),
         createXAdapter(ctx),
         createTencentAdapter(ctx),
         vod115,
         iqiyi,
+        createBaiduAdapter(ctx),
         createCctvAdapter(ctx)
       ];
     }
@@ -3512,30 +4077,28 @@ const mod_core_i18n = (() => {
       rememberVolume: '自动记忆音量',
       rememberRate: '按站点记忆倍速',
       rememberRateHint: '自动记住每个站点上次使用的播放速度，下次打开该站点视频时自动恢复。',
+      autoBilibiliWebFullscreen: '哔哩哔哩自动开启网页全屏',
+      autoBilibiliWebFullscreenHint: '打开 B 站视频页时自动开启网页全屏',
+      bilibiliWebFullscreenScroll: '哔哩哔哩网页全屏下滑看评论',
+      bilibiliWebFullscreenScrollHint: 'B 站网页全屏下将右侧内容移至播放器下方，并支持下滑观看评论区',
+      autoYoutubeWebFullscreen: 'YouTube 自动开启网页全屏',
+      autoYoutubeWebFullscreenHint: '打开 YouTube 视频页时自动进入网页全屏',
+      youtubeWebFullscreenScroll: 'YouTube 网页全屏下滑看评论',
+      youtubeWebFullscreenScrollHint: 'YouTube 网页全屏下将顶部栏移至播放器下方，并支持下滑观看评论区',
       defaultRateLabel: '默认播放速度：',
       defaultRateHint: '未记忆倍速的站点从这个速度开始，Z 键也会切回这个速度。',
       settingsPlayback: '播放',
+      settingsWebFullscreen: '站点网页全屏',
       settingsSpeedRules: '自定义倍速按键',
-      settingsSpeedRulesHint: '支持为任意按键添加“长按临时倍速”或“短按指定倍速”（短按再按一次可恢复上一次倍速，并与 Z/X/C 联动）。',
-      speedRuleAddHold: '+ 长按倍速',
-      speedRuleAddTap: '+ 指定倍速',
-      speedRuleReset: '恢复默认',
-      speedRuleModeHold: '长按',
-      speedRuleModeTap: '短按',
-      speedRuleModeLabel: '触发方式',
+      speedRuleAdd: '+ 添加倍速',
+      seekRuleAdd: '+ 添加跳转',
+      speedRuleLabelPrefix: '倍速',
+      seekRuleLabelPrefix: '跳转至',
       speedRuleRateLabel: '目标倍速',
       speedRuleDelete: '删除',
-      speedRuleEmpty: '暂无倍速规则，点击上方按钮添加。',
-      speedRuleHoldActionLabel: '长按倍速 (%sx)',
-      speedRuleHoldActionDesc: '按住临时切换至 %sx，松开恢复（暂停时自动播放）',
-      speedRuleTapActionLabel: '指定倍速 (%sx)',
-      speedRuleTapActionDesc: '切换至 %sx，再按一次恢复上一次倍速（与 Z/X/C 联动）',
-      settingsSeekRules: '自定义进度跳转按键',
-      settingsSeekRulesHint: '支持为任意按键设置跳转目标进度百分比，默认保留数字键 0–9（0%–90%），可自由增删改键。',
-      seekRuleAdd: '+ 添加进度跳转',
-      seekRuleReset: '恢复默认',
-      seekRulePercentLabel: '目标进度百分比',
-      seekRuleEmpty: '暂无进度跳转规则，点击上方按钮添加。',
+      speedRuleActionLabel: '倍速 (%sx)',
+      speedRuleActionDesc: '短按切换 %sx（再按恢复），长按临时 %sx（松开恢复）',
+      seekRulePercentLabel: '目标进度 (%)',
       seekRuleActionLabel: '跳转进度 (%s%)',
       seekRuleActionDesc: '跳转到视频进度 %s%',
       settingsControls: '按键与快进',
@@ -3605,9 +4168,10 @@ const mod_core_i18n = (() => {
       hotkeyResetAll: '恢复全部默认',
       hotkeyCancel: '取消',
       hotkeyAddShortcut: '添加',
-      hotkeyAddShortcutTitle: '添加一个键盘按键、鼠标按键或双击鼠标左键',
+      hotkeyAddShortcutTitle: '支持任意键盘按键或鼠标按键的短按、双击与长按',
       hotkeyRemoveShortcut: '删除该快捷键',
       hotkeyHoldBadge: '长按',
+      hotkeyDblBadge: '双击',
       hotkeyTapBadge: '短按',
       hotkeyMouseUnsupported: '该鼠标按键不可用，请换一个。',
       hotkeySearchPlaceholder: '搜索快捷键、功能或按键…',
@@ -3620,10 +4184,17 @@ const mod_core_i18n = (() => {
       hotkeyNextPage: '下一页',
       digitSeekPercentLabel: '数字键 %s 跳转百分比：',
       digitSeekPercentHint: '数字键 0–9 的跳转百分比（默认 0%–90%）：',
-      hotkeyHint: '点“+”后按下键盘按键、鼠标左/右/中/侧键，或双击鼠标左键即可绑定；一个功能可绑定多个。带“长按”标记的功能需按住不放，点 × 删除。',
-      hotkeyRecording: '请按下快捷键…',
+      hotkeyHint: '点“+”后短按按键/鼠标可绑定短按，快速连按两次可绑定双击，按住约 0.45 秒不放可绑定长按。同一功能支持多个快捷键，点 × 删除。',
+      hotkeyRecording: '请按键/点击：短按、连按两次设双击，或按住约0.45秒设长按…',
+      hotkeyRecordingTapOrHold: '%s（松开可短按/双击，按住设长按…）',
+      hotkeyRecordingHoldReady: '%s [长按]（松开完成设置）',
+      hotkeyRecordingDblWait: '再按一次 %s 绑定双击，稍候则绑定短按…',
+      hotkeyRecordingDblReady: '%s [双击]（松开完成设置）',
+      hotkeyRecordingDblConflictPending: '%s 短按已被占用，再按一次设双击或按住设长按…',
+      hotkeyRecordingLeftAny: '单击、双击，或按住左键设长按…',
+      hotkeyHoldPromptOnTapConflict: '%s 短按已被占用，再按一次设双击或继续按住设长按…',
       hotkeyRecordingDoubleClick: '再点左键绑定双击…',
-      hotkeyLeftClickPending: '再次点击鼠标左键绑定“双击鼠标左键”，稍候则绑定“鼠标左键”…',
+      hotkeyLeftClickPending: '再点左键绑定“双击鼠标左键”，稍候则绑定单击…',
       hotkeyRecordingCancel: '点击取消本行快捷键设置',
       hotkeyRelease: '松开按键完成设置',
       hotkeyCaptureInProgress: '请先完成当前快捷键设置，或点击取消。',
@@ -3673,30 +4244,27 @@ const mod_core_i18n = (() => {
       rememberVolume: 'Remember Volume',
       rememberRate: 'Remember Speed Per Site',
       rememberRateHint: 'Automatically remember the last playback speed for each site and restore it next time.',
+      autoBilibiliWebFullscreen: 'Bilibili Auto Web Fullscreen',
+      autoBilibiliWebFullscreenHint: 'Automatically enter web fullscreen on Bilibili video pages.',
+      bilibiliWebFullscreenScroll: 'Bilibili Web Fullscreen Scrollable Comments',
+      bilibiliWebFullscreenScrollHint: 'Move the right sidebar below the player and unlock scrolling for comments in Bilibili web fullscreen.',
+      autoYoutubeWebFullscreen: 'YouTube Auto Web Fullscreen',
+      autoYoutubeWebFullscreenHint: 'Automatically enter web fullscreen on YouTube watch pages.',
+      youtubeWebFullscreenScroll: 'YouTube Web Fullscreen Scrollable Comments',
+      youtubeWebFullscreenScrollHint: 'Move the top bar below the player and unlock scrolling for comments in YouTube web fullscreen.',
       defaultRateLabel: 'Default playback speed:',
       defaultRateHint: 'Used when a site has no remembered speed, and the Z shortcut switches back to it.',
       settingsPlayback: 'Playback',
-      settingsSpeedRules: 'Custom Speed Shortcuts',
-      settingsSpeedRulesHint: 'Bind any key or mouse button to hold for temporary speed or tap to toggle a target speed (press again to restore previous rate; synced with Z/X/C).',
-      speedRuleAddHold: '+ Hold Speed',
-      speedRuleAddTap: '+ Tap Speed',
-      speedRuleReset: 'Reset',
-      speedRuleModeHold: 'Hold',
-      speedRuleModeTap: 'Tap',
-      speedRuleModeLabel: 'Trigger mode',
+      settingsWebFullscreen: 'Site Web Fullscreen',
+      speedRuleAdd: '+ Add Speed',
+      seekRuleAdd: '+ Add Seek',
+      speedRuleLabelPrefix: 'Speed',
+      seekRuleLabelPrefix: 'Seek to',
       speedRuleRateLabel: 'Target speed',
       speedRuleDelete: 'Delete',
-      speedRuleEmpty: 'No speed rules yet. Click a button above to add one.',
-      speedRuleHoldActionLabel: 'Hold speed (%sx)',
-      speedRuleHoldActionDesc: 'Hold for %sx speed, release to restore (auto-plays if paused)',
-      speedRuleTapActionLabel: 'Set speed (%sx)',
-      speedRuleTapActionDesc: 'Toggle %sx speed; press again to restore previous rate (synced with Z/X/C)',
-      settingsSeekRules: 'Custom Seek Shortcuts',
-      settingsSeekRulesHint: 'Bind any key or mouse button to jump to a target progress percentage. Defaults to digits 0–9 (0%–90%); add, edit, or remove freely.',
-      seekRuleAdd: '+ Add Seek Shortcut',
-      seekRuleReset: 'Reset',
+      speedRuleActionLabel: 'Speed (%sx)',
+      speedRuleActionDesc: 'Tap to toggle %sx (press again to restore); hold for temporary %sx',
       seekRulePercentLabel: 'Target progress (%)',
-      seekRuleEmpty: 'No seek rules yet. Click the button above to add one.',
       seekRuleActionLabel: 'Seek to %s%',
       seekRuleActionDesc: 'Jump to %s% of video duration',
       settingsControls: 'Keys & seeking',
@@ -3766,9 +4334,10 @@ const mod_core_i18n = (() => {
       hotkeyResetAll: 'Reset all defaults',
       hotkeyCancel: 'Cancel',
       hotkeyAddShortcut: 'Add',
-      hotkeyAddShortcutTitle: 'Add a keyboard key, mouse button, or double-click left',
+      hotkeyAddShortcutTitle: 'Bind tap, double-press, or hold for any keyboard key or mouse button',
       hotkeyRemoveShortcut: 'Remove this shortcut',
       hotkeyHoldBadge: 'Hold',
+      hotkeyDblBadge: 'Double',
       hotkeyTapBadge: 'Tap',
       hotkeyMouseUnsupported: 'That mouse button is unavailable. Try another one.',
       hotkeySearchPlaceholder: 'Search shortcuts, actions, or keys…',
@@ -3781,10 +4350,17 @@ const mod_core_i18n = (() => {
       hotkeyNextPage: 'Next',
       digitSeekPercentLabel: 'Digit %s seek percentage:',
       digitSeekPercentHint: 'Digit 0–9 seek percentages (0%–90% by default):',
-      hotkeyHint: 'Click + and press a key, click a mouse button, or double-click left to bind. An action can hold several shortcuts; Hold actions trigger while held. Click × to remove.',
-      hotkeyRecording: 'Press a shortcut…',
+      hotkeyHint: 'Click + then tap for tap, double-press/click for double, or hold ~0.45s for hold on any key or mouse button. Click × to remove.',
+      hotkeyRecording: 'Press/click: tap, double-press, or hold ~0.45s…',
+      hotkeyRecordingTapOrHold: '%s (release for tap/double, keep holding for hold…)',
+      hotkeyRecordingHoldReady: '%s [Hold] (release to save)',
+      hotkeyRecordingDblWait: 'Press %s again for double, or wait for tap…',
+      hotkeyRecordingDblReady: '%s [Double] (release to save)',
+      hotkeyRecordingDblConflictPending: '%s tap is in use; press again for double or hold for hold…',
+      hotkeyRecordingLeftAny: 'Click, double-click, or hold left mouse button…',
+      hotkeyHoldPromptOnTapConflict: '%s tap is in use; press again for double or hold for hold…',
       hotkeyRecordingDoubleClick: 'Click left again for 2×…',
-      hotkeyLeftClickPending: 'Click left again to bind Double-Click Left, or wait for Mouse Left…',
+      hotkeyLeftClickPending: 'Click left again for Double-Click Left, or wait for Single Left…',
       hotkeyRecordingCancel: 'Cancel this shortcut setup',
       hotkeyRelease: 'Release to finish',
       hotkeyCaptureInProgress: 'Finish the current shortcut setup or click Cancel first.',
@@ -4660,13 +5236,24 @@ const mod_input_actions = (() => {
     return m ? Number(m[1]) : null;
   };
 
-  const toPress = v => (v === 'hold' ? 'hold' : 'tap');
+  const toPress = v => (v === 'hold' ? 'hold' : (v === 'dbl' ? 'dbl' : 'tap'));
   const slotOf = (key, press) => `${key}|${toPress(press)}`;
   const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
   const normalizeSpeedRate = (rate, fallback = 3) => normalizeSetting('defaultRate', rate, fallback);
   const normalizeSeekPercent = (percent, fallback = 50) => normalizeSetting('digitPercent', percent, fallback);
+  const normalizeBindingEntry = (item, fallbackPress = 'tap') => {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const n = normalizeKey(item.key);
+      if (n === null) return null;
+      const p = item.press === 'hold' || item.press === 'dbl' || item.press === 'tap' ? item.press : toPress(fallbackPress);
+      return { key: n, press: p };
+    }
+    const n = normalizeKey(item);
+    return n === null ? null : { key: n, press: toPress(fallbackPress) };
+  };
+  const cloneBindings = list => (Array.isArray(list) ? list.map(b => ({ key: b.key, press: b.press })) : []);
   const DEFAULT_SPEED_RULES = Object.freeze([
-    Object.freeze({ id: DEFAULT_HOLD_SPEED_ID, mode: 'hold', rate: 3, defaultKeys: Object.freeze([39]) })
+    Object.freeze({ id: DEFAULT_HOLD_SPEED_ID, mode: 'hold', rate: 3, defaultKeys: Object.freeze([39, mouseKeyId(0)]) })
   ]);
   const DEFAULT_SEEK_RULES = Object.freeze(
     Array.from({ length: 10 }, (_, d) =>
@@ -4675,26 +5262,17 @@ const mod_input_actions = (() => {
   );
 
   const createSpeedRuleDefinition = rule => {
-    const mode = toPress(rule.mode);
-    const rate = normalizeSpeedRate(rule.rate, mode === 'hold' ? 3 : 2);
+    const mode = toPress(rule.id === DEFAULT_HOLD_SPEED_ID ? (rule.mode || 'hold') : rule.mode);
+    const rate = normalizeSpeedRate(rule.rate, rule.id === DEFAULT_HOLD_SPEED_ID ? 3 : 2);
     const defaultKeys = Array.isArray(rule.defaultKeys) ? rule.defaultKeys.slice() : [];
-    const base = {
+    return {
       id: rule.id,
       pressType: mode,
       speedRule: { mode, rate },
       defaultKeys,
-      ...(defaultKeys.length ? { defaultKey: defaultKeys[0] } : {})
-    };
-    if (mode === 'hold') {
-      return {
-        ...base,
-        prepare: (s, ev) => s.beginHoldSpeed?.(ev),
-        handler: (s, ev) => s.armHoldSpeed?.(rate, ev)
-      };
-    }
-    return {
-      ...base,
-      handler: (s, ev) => s.togglePresetRate?.(rate, ev)
+      ...(defaultKeys.length ? { defaultKey: defaultKeys[0] } : {}),
+      prepare: (s, ev) => (ev?.pressType === PREPARE_PRESS_TYPE ? s.beginHoldSpeed?.(ev) : false),
+      handler: (s, ev) => (ev?.pressType === 'hold' ? s.armHoldSpeed?.(rate, ev) : s.togglePresetRate?.(rate, ev))
     };
   };
 
@@ -4898,7 +5476,8 @@ const mod_input_actions = (() => {
         rate: r.rate,
         isDefault: r.id === DEFAULT_HOLD_SPEED_ID,
         enabled: this.isEnabled(r.id),
-        keys: this.getConfiguredKeys(r.id)
+        keys: this.getConfiguredKeys(r.id),
+        bindings: this.getConfiguredBindings(r.id)
       };
     }
 
@@ -4922,20 +5501,20 @@ const mod_input_actions = (() => {
       const rule = { id, mode: normMode, rate: normRate, defaultKeys: [] };
 
       const keyList = Array.isArray(keys) ? keys : (keys === null || keys === undefined ? [] : [keys]);
-      const normalizedKeys = [];
+      const normalizedBindings = [];
       for (const item of keyList) {
         if (item === null || item === undefined || item === '') continue;
-        const n = normalizeKey(item);
-        if (n === null || (normMode === 'hold' && isMouseDblKey(n))) {
+        const entry = normalizeBindingEntry(item, normMode);
+        if (!entry || ((entry.press === 'hold' || entry.press === 'dbl') && isMouseDblKey(entry.key))) {
           this.lastError = { type: 'invalid', actionId: id, key: item };
           return null;
         }
-        if (!normalizedKeys.includes(n)) normalizedKeys.push(n);
+        if (!normalizedBindings.some(b => b.key === entry.key && b.press === entry.press)) normalizedBindings.push(entry);
       }
 
       this.speedRules.set(id, rule);
       this.adapterKeys.set(id, new Set());
-      this.userBindings.set(id, normalizedKeys);
+      this.userBindings.set(id, normalizedBindings);
       this.userEnabled.set(id, Boolean(enabled));
       this._syncDefinitionsOrder();
 
@@ -4955,20 +5534,26 @@ const mod_input_actions = (() => {
       this.lastError = null;
       const nextMode = patch.mode !== undefined ? toPress(patch.mode) : prev.mode;
       const nextRate = patch.rate !== undefined ? normalizeSpeedRate(patch.rate, prev.rate) : prev.rate;
-      const currentKeys = this.getConfiguredKeys(id);
-      if (nextMode === 'hold') {
-        const bad = currentKeys.find(k => isMouseDblKey(k));
-        if (bad !== undefined) {
-          this.lastError = { type: 'invalid', actionId: id, key: bad };
+      const hadCustom = this.hasCustomBinding(id);
+      const prevBindings = hadCustom ? cloneBindings(this.userBindings.get(id)) : null;
+      const currentBindings = this.getConfiguredBindings(id);
+      if (patch.mode !== undefined) {
+        const bad = nextMode === 'hold' ? currentBindings.find(b => isMouseDblKey(b.key)) : null;
+        if (bad) {
+          this.lastError = { type: 'invalid', actionId: id, key: bad.key };
           return false;
         }
       }
       const prevCopy = { ...prev, defaultKeys: [...prev.defaultKeys] };
       prev.mode = nextMode;
       prev.rate = nextRate;
+      if (patch.mode !== undefined && hadCustom) {
+        this.userBindings.set(id, currentBindings.map(b => ({ key: b.key, press: nextMode })));
+      }
       this._syncDefinitionsOrder();
       return this.commit(id, () => {
         this.speedRules.set(id, prevCopy);
+        if (patch.mode !== undefined && hadCustom) this.userBindings.set(id, prevBindings);
         this._syncDefinitionsOrder();
       });
     }
@@ -5001,7 +5586,8 @@ const mod_input_actions = (() => {
         digitIndex: Number.isInteger(r.digitIndex) ? r.digitIndex : null,
         isDefault: Number.isInteger(r.digitIndex),
         enabled: this.isEnabled(r.id),
-        keys: this.getConfiguredKeys(r.id)
+        keys: this.getConfiguredKeys(r.id),
+        bindings: this.getConfiguredBindings(r.id)
       };
     }
 
@@ -5024,20 +5610,20 @@ const mod_input_actions = (() => {
       const rule = { id, percent: normPercent, digitIndex: null, defaultKeys: [] };
 
       const keyList = Array.isArray(keys) ? keys : (keys === null || keys === undefined ? [] : [keys]);
-      const normalizedKeys = [];
+      const normalizedBindings = [];
       for (const item of keyList) {
         if (item === null || item === undefined || item === '') continue;
-        const n = normalizeKey(item);
-        if (n === null) {
+        const entry = normalizeBindingEntry(item, 'tap');
+        if (!entry || ((entry.press === 'hold' || entry.press === 'dbl') && isMouseDblKey(entry.key))) {
           this.lastError = { type: 'invalid', actionId: id, key: item };
           return null;
         }
-        if (!normalizedKeys.includes(n)) normalizedKeys.push(n);
+        if (!normalizedBindings.some(b => b.key === entry.key && b.press === entry.press)) normalizedBindings.push(entry);
       }
 
       this.seekRules.set(id, rule);
       this.adapterKeys.set(id, new Set());
-      this.userBindings.set(id, normalizedKeys);
+      this.userBindings.set(id, normalizedBindings);
       this.userEnabled.set(id, Boolean(enabled));
       this._syncDefinitionsOrder();
 
@@ -5137,10 +5723,15 @@ const mod_input_actions = (() => {
     hasCustomBinding(id) { return this.userBindings.has(id); }
     isEnabled(id) { return this.definitions.has(id) && this.userEnabled.get(id) !== false; }
 
-    getConfiguredKeys(id) {
+    getConfiguredBindings(id) {
       if (!this.definitions.has(id)) return [];
-      if (this.userBindings.has(id)) return this.userBindings.get(id).slice();
-      return Array.from(this.adapterKeys.get(id) || []);
+      if (this.userBindings.has(id)) return cloneBindings(this.userBindings.get(id));
+      const press = this.getPressType(id);
+      return Array.from(this.adapterKeys.get(id) || [], key => ({ key, press }));
+    }
+
+    getConfiguredKeys(id) {
+      return this.getConfiguredBindings(id).map(b => b.key);
     }
 
     getActiveKeys(id) {
@@ -5157,20 +5748,20 @@ const mod_input_actions = (() => {
       const n = normalizeKey(key);
       if (n === null) return null;
       if (pressType) return this.actionKeys.get(slotOf(n, pressType)) || null;
-      return this.actionKeys.get(slotOf(n, 'tap')) || this.actionKeys.get(slotOf(n, 'hold')) || null;
+      return this.actionKeys.get(slotOf(n, 'tap')) || this.actionKeys.get(slotOf(n, 'hold')) || this.actionKeys.get(slotOf(n, 'dbl')) || null;
     }
 
     has(key, pressType = null) {
       const n = normalizeKey(key);
       if (n === null) return false;
       if (pressType) return this.actionKeys.has(slotOf(n, pressType));
-      return this.actionKeys.has(slotOf(n, 'tap')) || this.actionKeys.has(slotOf(n, 'hold'));
+      return this.actionKeys.has(slotOf(n, 'tap')) || this.actionKeys.has(slotOf(n, 'hold')) || this.actionKeys.has(slotOf(n, 'dbl'));
     }
 
     get(key) {
       const n = normalizeKey(key);
       if (n === null) return undefined;
-      return this.actions.get(slotOf(n, 'tap')) || this.actions.get(slotOf(n, 'hold'));
+      return this.actions.get(slotOf(n, 'tap')) || this.actions.get(slotOf(n, 'hold')) || this.actions.get(slotOf(n, 'dbl'));
     }
 
     rebuild() {
@@ -5184,10 +5775,10 @@ const mod_input_actions = (() => {
         if (!this.isEnabled(id)) { order++; continue; }
         const custom = this.hasCustomBinding(id);
         if (this.isDigitAction(id) && !custom) { order++; continue; }
-        const keys = custom ? this.userBindings.get(id) : this.adapterKeys.get(id);
-        for (const k of keys || []) {
-          const n = normalizeKey(k);
-          if (n !== null) list.push({ id, key: n, pressType: def.pressType, handler: def.handler, prio: custom ? 2 : 1, order });
+        const bindings = this.getConfiguredBindings(id);
+        for (const b of bindings) {
+          const n = normalizeKey(b.key);
+          if (n !== null) list.push({ id, key: n, pressType: toPress(b.press), handler: def.handler, prio: custom ? 2 : 1, order });
         }
         order++;
       }
@@ -5226,7 +5817,7 @@ const mod_input_actions = (() => {
       let changed = this.manualActions.delete(n);
       if (includeUser) {
         for (const [id, list] of this.userBindings) {
-          const next = list.filter(k => k !== n);
+          const next = list.filter(b => b.key !== n);
           if (next.length === list.length) continue;
           this.userBindings.set(id, next);
           changed = true;
@@ -5244,8 +5835,13 @@ const mod_input_actions = (() => {
       if (includeUser && !keepOriginal) {
         let changed = false;
         for (const [id, list] of this.userBindings) {
-          if (!list.includes(f)) continue;
-          this.userBindings.set(id, Array.from(new Set(list.map(k => (k === f ? t : k)))));
+          if (!list.some(b => b.key === f)) continue;
+          const next = [];
+          for (const b of list) {
+            const item = b.key === f ? { key: t, press: b.press } : { key: b.key, press: b.press };
+            if (!next.some(x => x.key === item.key && x.press === item.press)) next.push(item);
+          }
+          this.userBindings.set(id, next);
           changed = true;
         }
         if (changed) { if (rebuild) this.rebuild(); return true; }
@@ -5310,68 +5906,74 @@ const mod_input_actions = (() => {
       return this.commit(id, () => this.userEnabled.set(id, prev));
     }
 
-    isKeyAllowedForAction(id, key) {
-      return !(this.isHoldAction(id) && isMouseDblKey(key));
+    isKeyAllowedForAction(id, key, press = null) {
+      const p = press ? toPress(press) : this.getPressType(id);
+      return !((p === 'hold' || p === 'dbl') && isMouseDblKey(key));
     }
 
-    normalizeBindingList(input, id = null) {
-      const keys = [];
+    normalizeBindingList(input, id = null, fallbackPress = null) {
+      const fallback = fallbackPress ? toPress(fallbackPress) : (id ? this.getPressType(id) : 'tap');
+      const out = [];
       for (const item of Array.isArray(input) ? input : [input]) {
         if (item === null || item === undefined || item === '') continue;
-        const n = normalizeKey(item);
-        if (n === null || (id && !this.isKeyAllowedForAction(id, n))) return null;
-        if (!keys.includes(n)) keys.push(n);
+        const entry = normalizeBindingEntry(item, fallback);
+        if (!entry || (id && !this.isKeyAllowedForAction(id, entry.key, entry.press))) return null;
+        if (!out.some(b => b.key === entry.key && b.press === entry.press)) out.push(entry);
       }
-      return keys;
+      return out;
     }
 
-    setBinding(id, key) { return this.setBindings(id, key); }
+    setBinding(id, key, press = null) { return this.setBindings(id, key, press); }
 
-    setBindings(id, input) {
+    setBindings(id, input, press = null) {
       if (!this.definitions.has(id)) return false;
       this.lastError = null;
       const resetToDefault = input === null || input === undefined;
       const clearAll = Array.isArray(input) && !input.length;
-      const next = (resetToDefault || clearAll) ? [] : this.normalizeBindingList(input, id);
+      const next = (resetToDefault || clearAll) ? [] : this.normalizeBindingList(input, id, press);
       if (next === null) {
         this.lastError = { type: 'invalid', actionId: id, key: input };
         return false;
       }
       const hadPrev = this.hasCustomBinding(id);
-      const prev = this.userBindings.get(id);
+      const prev = cloneBindings(this.userBindings.get(id));
       if (resetToDefault) this.userBindings.delete(id);
       else this.userBindings.set(id, next);
       return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
     }
 
-    addBinding(id, key) {
+    addBinding(id, input, press = null) {
       if (!this.definitions.has(id)) return false;
       this.lastError = null;
-      const n = normalizeKey(key);
-      if (n === null || !this.isKeyAllowedForAction(id, n)) {
-        this.lastError = { type: 'invalid', actionId: id, key };
+      const fallback = press ? toPress(press) : this.getPressType(id);
+      const entry = normalizeBindingEntry(input, fallback);
+      if (!entry || !this.isKeyAllowedForAction(id, entry.key, entry.press)) {
+        this.lastError = { type: 'invalid', actionId: id, key: input };
         return false;
       }
       const hadPrev = this.hasCustomBinding(id);
-      const prev = this.userBindings.get(id);
-      const base = hadPrev ? prev.slice() : this.getConfiguredKeys(id);
-      if (!base.includes(n)) base.push(n);
+      const prev = cloneBindings(this.userBindings.get(id));
+      const base = hadPrev ? cloneBindings(prev) : this.getConfiguredBindings(id);
+      if (!base.some(b => b.key === entry.key && b.press === entry.press)) base.push(entry);
       this.userBindings.set(id, base);
       return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
     }
 
-    removeBinding(id, key) {
+    removeBinding(id, input, press = null) {
       if (!this.definitions.has(id)) return false;
       this.lastError = null;
-      const n = normalizeKey(key);
-      if (n === null) {
-        this.lastError = { type: 'invalid', actionId: id, key };
+      const explicitPress = press
+        ? toPress(press)
+        : (input && typeof input === 'object' && (input.press === 'hold' || input.press === 'dbl' || input.press === 'tap') ? input.press : null);
+      const keyNum = normalizeKey(input && typeof input === 'object' ? input.key : input);
+      if (keyNum === null) {
+        this.lastError = { type: 'invalid', actionId: id, key: input };
         return false;
       }
       const hadPrev = this.hasCustomBinding(id);
-      const prev = this.userBindings.get(id);
-      const current = hadPrev ? prev : this.getConfiguredKeys(id);
-      const base = current.filter(k => k !== n);
+      const prev = cloneBindings(this.userBindings.get(id));
+      const current = hadPrev ? prev : this.getConfiguredBindings(id);
+      const base = current.filter(b => !(b.key === keyNum && (!explicitPress || b.press === explicitPress)));
       if (base.length === current.length) return false;
       this.userBindings.set(id, base);
       return this.commit(id, () => (hadPrev ? this.userBindings.set(id, prev) : this.userBindings.delete(id)));
@@ -5381,7 +5983,7 @@ const mod_input_actions = (() => {
       if (!this.definitions.has(id)) return false;
       this.lastError = null;
       const hadPrev = this.hasCustomBinding(id);
-      const prevBind = this.userBindings.get(id);
+      const prevBind = cloneBindings(this.userBindings.get(id));
       const prevEn = this.isEnabled(id);
       const prevSpeed = this.speedRules.has(id) ? { ...this.speedRules.get(id), defaultKeys: [...this.speedRules.get(id).defaultKeys] } : null;
       const prevSeek = this.seekRules.has(id) ? { ...this.seekRules.get(id), defaultKeys: [...this.seekRules.get(id).defaultKeys] } : null;
@@ -5531,12 +6133,16 @@ const mod_input_actions = (() => {
           continue;
         }
         const list = Array.isArray(rawVal) ? rawVal : [rawVal];
-        const keys = [];
+        const defPress = this.getPressType(id);
+        const entries = [];
         for (const item of list) {
-          const n = normalizeKey(item);
-          if (n !== null && this.isKeyAllowedForAction(id, n) && !keys.includes(n)) keys.push(n);
+          const entry = normalizeBindingEntry(item, defPress);
+          if (entry && this.isKeyAllowedForAction(id, entry.key, entry.press) &&
+              !entries.some(b => b.key === entry.key && b.press === entry.press)) {
+            entries.push(entry);
+          }
         }
-        if (keys.length) this.userBindings.set(id, keys);
+        if (entries.length) this.userBindings.set(id, entries);
       }
       this.rebuild();
       return true;
@@ -5548,9 +6154,14 @@ const mod_input_actions = (() => {
       for (const id of this.definitions.keys()) {
         if (!this.isEnabled(id)) enabled[id] = false;
         if (!this.userBindings.has(id)) continue;
-        const keys = this.userBindings.get(id);
-        if (!keys?.length) bindings[id] = [];
-        else bindings[id] = keys.length === 1 ? keys[0] : keys.slice();
+        const defPress = this.getPressType(id);
+        const list = this.userBindings.get(id) || [];
+        if (!list.length) {
+          bindings[id] = [];
+        } else {
+          const serialized = list.map(b => (b.press === defPress ? b.key : { key: b.key, press: b.press }));
+          bindings[id] = serialized.length === 1 ? serialized[0] : serialized;
+        }
       }
       const speedRules = Array.from(this.speedRules.values(), r => ({
         id: r.id,
@@ -7002,6 +7613,9 @@ const mod_input_mouse = (() => {
     '.ytp-chrome-top',
     '.ytp-chrome-controls',
     '.ytp-progress-bar-container',
+    '.efyt-control-bar',
+    '#ytp-efyt-controls',
+    '.ytp-efyt-button',
     '.bpx-player-control-wrap',
     '.bpx-player-control-entity',
     '.bpx-player-control-top',
@@ -7009,6 +7623,7 @@ const mod_input_mouse = (() => {
     '.bpx-player-sending-area',
     '.bpx-player-sending-bar',
     '.vjs-control-bar',
+    '.vp-video__control-bar',
     '.dplayer-controller',
     '.dplayer-controller-mask',
     '.art-bottom',
@@ -7444,13 +8059,21 @@ const mod_input_mouse = (() => {
 
     hasLeftDblBinding() {
       const dbl = mouseDblKeyId(0);
-      return dbl !== null && this.hotkeys.actions.has(dbl, 'tap');
+      const left = mouseKeyId(0);
+      return (dbl !== null && this.hotkeys.actions.has(dbl, 'tap')) ||
+        (left !== null && this.hotkeys.actions.has(left, 'dbl'));
+    }
+
+    hasDblBinding(button, key) {
+      return (key !== null && this.hotkeys.actions.has(key, 'dbl')) || (button === 0 && this.hasLeftDblBinding());
     }
 
     allowsOnControls(key, button = -1) {
 
       if (button === 0) return false;
-      const id = this.hotkeys.actions.getActionIdForKey(key, 'tap') || this.hotkeys.actions.getActionIdForKey(key, 'hold');
+      const id = this.hotkeys.actions.getActionIdForKey(key, 'tap') ||
+        this.hotkeys.actions.getActionIdForKey(key, 'hold') ||
+        this.hotkeys.actions.getActionIdForKey(key, 'dbl');
       return !!(id && this.hotkeys.actions.definitions.get(id)?.allowOnControls);
     }
 
@@ -7462,7 +8085,7 @@ const mod_input_mouse = (() => {
       const button = Number(ev.button);
       const hasTap = this.hotkeys.actions.has(key, 'tap');
       const hasHold = this.hotkeys.actions.has(key, 'hold');
-      const hasDbl = button === 0 && this.hasLeftDblBinding();
+      const hasDbl = this.hasDblBinding(button, key);
       const session = this.getSession(true);
       if (button === 0 && !hasTap) {
         const adapterAllow = this.ctx.activeAdapter?.shouldTakeOverLeftClick?.(ev, session, this.ctx);
@@ -7475,10 +8098,10 @@ const mod_input_mouse = (() => {
 
       const x = Number(ev.clientX);
       const y = Number(ev.clientY);
-      const prev = button === 0 ? this.pendingClick : null;
+      const prev = this.pendingClick?.button === button ? this.pendingClick : null;
       const isDoubleClick = !!(hasDbl && prev && Date.now() - prev.time <= DOUBLE_CLICK_WINDOW &&
         this.isWithinClickDistance(prev.x, prev.y, x, y));
-      if (button === 0) this.cancelPendingClick();
+      this.cancelPendingClick();
 
       const media = this.getPath(ev).find(isMedia);
       const box = media && rectOf(media, true);
@@ -7488,36 +8111,43 @@ const mod_input_mouse = (() => {
         if (!session) return null;
         this.gesture = {
           button, key, token: `mouse:${button}`, tap: false, silent: false, takeOver: true,
-          isDoubleClick: true, syntheticOnly: true, deferredTapKey: null, session,
+          isDoubleClick: true, syntheticOnly: true, deferredTapKey: null, skipDefaultClick: false, session,
           fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y
         };
         this.suppress = null;
         stopEvent(ev);
-        return { handled: true, tap: false, hold: false, session };
+        return { handled: true, tap: false, hold: false, dbl: true, session };
       }
 
-      if (button === 0 && hasDbl && !hasHold) {
+      if (hasDbl && !hasHold) {
         if (!session) return null;
         this.gesture = {
           button, key, token: `mouse:${button}`, tap: false, silent: false, takeOver: true,
-          isDoubleClick: false, syntheticOnly: true, deferredTapKey: hasTap ? key : null, session,
+          isDoubleClick: false, syntheticOnly: true, deferredTapKey: hasTap ? key : null,
+          skipDefaultClick: button !== 0 && !hasTap, session,
           fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y
         };
         this.suppress = null;
         stopEvent(ev);
-        return { handled: true, tap: false, hold: false, session };
+        return { handled: true, tap: false, hold: false, dbl: true, session };
       }
 
-      const res = this.hotkeys.pressInput(key, 'mouse', false, markMouseEvent(ev));
+      const res = this.hotkeys.pressInput(key, 'mouse', false, markMouseEvent(ev), session, { deferTapForDbl: hasDbl });
       if (res?.silent) {
-        this.gesture = { button, key, token: res.token, tap: false, silent: true, takeOver: false, isDoubleClick: false, syntheticOnly: false, deferredTapKey: null, fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y };
+        this.gesture = { button, key, token: res.token, tap: false, silent: true, takeOver: false, isDoubleClick: false, syntheticOnly: false, deferredTapKey: null, skipDefaultClick: false, fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y };
         this.suppress = null;
         stopEvent(ev);
         return res;
       }
       if (!res?.handled) return null;
-      const takeOver = this.shouldTakeOverLeftHold(button, res) || (button === 0 && !hasTap && hasDbl);
-      this.gesture = { button, key, token: res.token, tap: !!res.tap, silent: false, takeOver, isDoubleClick: false, syntheticOnly: false, deferredTapKey: null, session: res.session || null, fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y };
+      const takeOver = this.shouldTakeOverLeftHold(button, res) || (hasDbl && (button !== 0 || !hasTap));
+      this.gesture = {
+        button, key, token: res.token, tap: !!res.tap, silent: false, takeOver,
+        isDoubleClick: false, syntheticOnly: false,
+        deferredTapKey: hasDbl && hasTap ? key : null,
+        skipDefaultClick: hasDbl && button !== 0 && !hasTap,
+        session: res.session || null, fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y
+      };
       this.suppress = null;
       if (button !== 0 || res.tap || takeOver) stopEvent(ev);
       return res;
@@ -7544,11 +8174,18 @@ const mod_input_mouse = (() => {
 
       if (gesture.isDoubleClick) {
         this.cancelPendingClick();
-        const dblKey = mouseDblKeyId(0);
-        if (dblKey !== null && this.hotkeys.actions.has(dblKey, 'tap')) {
+        const leftDblKey = gesture.button === 0 ? mouseDblKeyId(0) : null;
+        if (leftDblKey !== null && this.hotkeys.actions.has(leftDblKey, 'tap')) {
           this._dispatching = true;
           try {
-            this.hotkeys.actions.handle({ h5veKeyId: dblKey, pressType: 'tap' }, session);
+            this.hotkeys.actions.handle({ h5veKeyId: leftDblKey, pressType: 'tap' }, session);
+          } finally {
+            this._dispatching = false;
+          }
+        } else if (gesture.key !== null && this.hotkeys.actions.has(gesture.key, 'dbl')) {
+          this._dispatching = true;
+          try {
+            this.hotkeys.actions.handle({ h5veKeyId: gesture.key, pressType: 'dbl' }, session);
           } finally {
             this._dispatching = false;
           }
@@ -7568,7 +8205,7 @@ const mod_input_mouse = (() => {
         video?.removeEventListener?.('play', onExternalState);
         video?.removeEventListener?.('pause', onExternalState);
       };
-      if (!gesture.deferredTapKey) {
+      if (!gesture.deferredTapKey && !gesture.skipDefaultClick && gesture.button === 0) {
         video?.addEventListener?.('play', onExternalState, { once: true });
         video?.addEventListener?.('pause', onExternalState, { once: true });
       }
@@ -7577,6 +8214,7 @@ const mod_input_mouse = (() => {
         if (this.pendingClick?.timer !== timer) return;
         this.pendingClick = null;
         cleanup();
+        if (gesture.skipDefaultClick) return;
         if (gesture.deferredTapKey) {
           this._dispatching = true;
           try {
@@ -7586,6 +8224,7 @@ const mod_input_mouse = (() => {
           }
           return;
         }
+        if (gesture.button !== 0) return;
 
         if (externallyToggled || (video && !!video.paused !== wasPaused)) return;
         this._dispatching = true;
@@ -7596,7 +8235,7 @@ const mod_input_mouse = (() => {
         }
       }, SINGLE_CLICK_DELAY);
       timer?.unref?.();
-      this.pendingClick = { time: Date.now(), x, y, session, timer, cleanup };
+      this.pendingClick = { button: gesture.button, time: Date.now(), x, y, session, timer, cleanup };
     }
 
     abortGesture() {
@@ -7732,7 +8371,7 @@ const mod_input_mouse = (() => {
           return;
         }
         if (ev?.type === 'contextmenu' && this.gesture?.button === 2 &&
-            (this.gesture.tap || this.hotkeys.isHoldArmed?.(this.gesture.token))) {
+            (this.gesture.tap || this.gesture.takeOver || this.hotkeys.isHoldArmed?.(this.gesture.token))) {
           stopEvent(ev);
           return;
         }
@@ -7772,6 +8411,7 @@ const mod_input_hotkeys = (() => {
   const { MouseHotkeyManager } = mod_input_mouse;
 
   const isPlainDigit = ev => !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey;
+  const DOUBLE_PRESS_WINDOW = 260;
   const getEventToken = ev => {
     if (!ev) return '';
     if (ev.h5veMouse === true) return `mouse:${ev.button}`;
@@ -7788,6 +8428,8 @@ const mod_input_hotkeys = (() => {
       this._consumedKeys = new Map();
       this._heldKeys = new Map();
       this._pendingTaps = new Map();
+      this._pendingDblArms = new Map();
+      this._pendingDbls = new Map();
       this.onKeyDown = this.onKeyDown.bind(this);
       this.onKeyPress = this.onKeyPress.bind(this);
       this.onKeyUp = this.onKeyUp.bind(this);
@@ -7878,7 +8520,7 @@ const mod_input_hotkeys = (() => {
     beginHoldInput(token, key, session) {
       if (!token) return null;
       this.finishHoldInput(token);
-      const entry = { token, key, session: session || null, armed: false, timer: null };
+      const entry = { token, key, session: session || null, armed: false, isSpeedHold: false, timer: null };
       entry.timer = setTimeout(() => {
         entry.timer = null;
         if (this._heldKeys.get(token) === entry) this.armHoldEntry(entry);
@@ -7897,6 +8539,8 @@ const mod_input_hotkeys = (() => {
       if (!session) return false;
       entry.armed = true;
       entry.session = session;
+      this.cancelPendingDblArm(entry.token);
+      this.cancelPendingDbl(entry.key, false);
       try {
         const handled = this.actions.handle({ h5veKeyId: entry.key, pressType: 'hold' }, session);
         if (handled === false && !this.actions.has(entry.key, 'hold')) {
@@ -7918,8 +8562,10 @@ const mod_input_hotkeys = (() => {
       if (!entry) return null;
       clearTimeout(entry.timer);
       this._heldKeys.delete(token);
-      const session = entry.session || this.getSession();
-      try { session?.endHoldSpeed?.(); } catch {}
+      if (entry.isSpeedHold || !this.actions.has(entry.key, 'hold')) {
+        const session = entry.session || this.getSession();
+        try { session?.endHoldSpeed?.(); } catch {}
+      }
       return entry;
     }
 
@@ -7952,10 +8598,45 @@ const mod_input_hotkeys = (() => {
       return entry;
     }
 
-    pressInput(key, source, repeat = false, event = null, resolved = null) {
+    cancelPendingDblArm(token) {
+      return !!(token && this._pendingDblArms.delete(token));
+    }
+
+    cancelPendingDbl(key = null, flushTap = true) {
+      if (key != null) {
+        const entry = this._pendingDbls.get(key);
+        if (!entry) return false;
+        clearTimeout(entry.timer);
+        this._pendingDbls.delete(key);
+        if (flushTap && entry.tapId && entry.session) {
+          this.actions.handle({ h5veKeyId: entry.key, pressType: 'tap' }, entry.session);
+        }
+        return true;
+      }
+      for (const entry of this._pendingDbls.values()) clearTimeout(entry.timer);
+      this._pendingDbls.clear();
+      return true;
+    }
+
+    armPendingDbl(key, tapId, session) {
+      this.cancelPendingDbl(key, false);
+      const entry = { key, tapId, session, timer: null };
+      entry.timer = setTimeout(() => {
+        if (this._pendingDbls.get(key) !== entry) return;
+        this._pendingDbls.delete(key);
+        if (tapId && session) {
+          this.actions.handle({ h5veKeyId: key, pressType: 'tap' }, session);
+        }
+      }, DOUBLE_PRESS_WINDOW);
+      entry.timer?.unref?.();
+      this._pendingDbls.set(key, entry);
+    }
+
+    pressInput(key, source, repeat = false, event = null, resolved = null, { deferTapForDbl = false } = {}) {
       const tapId = this.actions.getActionIdForKey(key, 'tap');
       const holdId = this.actions.getActionIdForKey(key, 'hold');
-      if (!tapId && !holdId) {
+      const dblId = this.actions.getActionIdForKey(key, 'dbl');
+      if (!tapId && !holdId && !dblId) {
         if (source === 'mouse' && event) {
           this.consumeEvent(event, 'tap');
           return { handled: false, tap: false, hold: false, token: getEventToken(event) || `input:${key}`, silent: true };
@@ -7963,17 +8644,31 @@ const mod_input_hotkeys = (() => {
         return { handled: false, tap: false, hold: false };
       }
       this.resetSpeed(key);
+      for (const otherKey of Array.from(this._pendingDbls.keys())) {
+        if (otherKey !== key) this.cancelPendingDbl(otherKey, true);
+      }
 
       const session = resolved || this.getUsableSession(!repeat);
-      if (!session) return { handled: false, tap: !!tapId, hold: !!holdId, missingSession: true };
+      if (!session) return { handled: false, tap: !!tapId, hold: !!holdId, dbl: !!dblId, missingSession: true };
       const token = getEventToken(event) || `input:${key}`;
 
       if (repeat) {
         if (holdId) {
           this.cancelPendingTap(token);
+          this.cancelPendingDblArm(token);
           const entry = this._heldKeys.get(token);
           if (entry) this.armHoldEntry(entry);
           return { handled: true, tap: false, hold: true, session };
+        }
+        if (dblId && this._pendingDblArms.has(token)) {
+          this.cancelPendingDblArm(token);
+          if (!this.actions.isRepeatable(tapId)) {
+            if (event) { this.consumeEvent(event, 'tap'); stopEvent(event); }
+            return { handled: true, tap: !!tapId, hold: false, repeated: true, session };
+          }
+          if (event) this.consumeEvent(event, 'tap');
+          const handled = this.actions.handle({ h5veKeyId: key, pressType: 'tap' }, session) !== false;
+          return { handled, tap: true, hold: false, repeated: true, session };
         }
         if (!this.actions.isRepeatable(tapId)) {
           if (event) { this.consumeEvent(event, 'tap'); stopEvent(event); }
@@ -7984,15 +8679,32 @@ const mod_input_hotkeys = (() => {
         return { handled, tap: true, hold: false, repeated: true, session };
       }
 
-      if (event) this.consumeEvent(event, holdId && !tapId ? 'hold' : 'tap');
+      if (source !== 'mouse' && dblId && this._pendingDbls.has(key)) {
+        this.cancelPendingDbl(key, false);
+        this.cancelPendingDblArm(token);
+        if (event) this.consumeEvent(event, 'dbl');
+        const dblHandled = this.actions.handle({ h5veKeyId: key, pressType: 'dbl' }, session) !== false;
+        if (event) {
+          this.ctx.debug('hotkey captured (dbl):', this.actions.formatKey(key));
+          stopEvent(event);
+        }
+        return { handled: true, tap: false, hold: false, dbl: true, dblHandled, session, token };
+      }
+
+      if (event) this.consumeEvent(event, holdId && !tapId && !dblId ? 'hold' : 'tap');
       if (holdId) {
-        this.beginHoldInput(token, key, session);
-        this.actions.handle({ h5veKeyId: key, pressType: PREPARE_PRESS_TYPE }, session);
+        const entry = this.beginHoldInput(token, key, session);
+        const prepared = this.actions.handle({ h5veKeyId: key, pressType: PREPARE_PRESS_TYPE }, session);
+        if (entry && prepared) entry.isSpeedHold = true;
       }
 
       let pendingTap = false;
       let tapHandled = false;
-      if (tapId && holdId) {
+      if (source !== 'mouse' && dblId) {
+        this._pendingDblArms.set(token, { key, tapId, session });
+      } else if (source === 'mouse' && deferTapForDbl) {
+        pendingTap = !!tapId;
+      } else if (tapId && holdId) {
         this.armPendingTap(token, tapId, key, session);
         pendingTap = true;
       } else if (tapId) {
@@ -8003,16 +8715,22 @@ const mod_input_hotkeys = (() => {
         this.ctx.debug('hotkey captured:', this.actions.formatKey(key));
         if (source !== 'mouse') stopEvent(event);
       }
-      return { handled: true, tap: !!tapId, hold: !!holdId, pendingTap, tapHandled, session, token };
+      return { handled: true, tap: !!tapId, hold: !!holdId, dbl: !!dblId, pendingTap, tapHandled, session, token };
     }
 
     releaseInput(key, _source, event = null) {
       const token = getEventToken(event) || `input:${key}`;
       const pending = this.flushPendingTap(token);
+      const dblArm = this._pendingDblArms.get(token);
+      this._pendingDblArms.delete(token);
       const entry = this.finishHoldInput(token);
       const pressType = this._consumedKeys.get(token) || null;
       for (const t of this.tokenList(event)) this._consumedKeys.delete(t);
       this._consumedKeys.delete(token);
+      if (dblArm && !entry?.armed) {
+        this.armPendingDbl(dblArm.key, dblArm.tapId, dblArm.session);
+        return { handled: true, armed: false, tap: false, dblPending: true, hold: !!entry };
+      }
       if (pending) return { handled: true, armed: false, tap: true, tapHandled: pending.handled !== false, hold: !!entry };
       if (entry) return { handled: true, armed: entry.armed, tap: false, hold: true };
       return { handled: pressType !== null, armed: false, tap: pressType === 'tap', hold: false };
@@ -8059,7 +8777,7 @@ const mod_input_hotkeys = (() => {
         this.mouse?.cancelPendingClick?.();
         releasePlayerControlFocus(this.ctx.doc, session);
 
-        if (isSeekRuleTap && !this.actions.getActionIdForKey(key, 'hold')) {
+        if (isSeekRuleTap && !this.actions.getActionIdForKey(key, 'hold') && !this.actions.getActionIdForKey(key, 'dbl')) {
           if (event.repeat) {
             if (this.isOwned(event)) { this.consumeEvent(event, 'tap'); stopEvent(event); }
             return;
@@ -8104,7 +8822,16 @@ const mod_input_hotkeys = (() => {
         let owned = false;
         for (const token of tokens) {
           if (this._pendingTaps.has(token)) { this.flushPendingTap(token); owned = true; }
-          if (this._heldKeys.has(token)) { this.finishHoldInput(token); owned = true; }
+          const dblArm = this._pendingDblArms.get(token);
+          if (dblArm) {
+            this._pendingDblArms.delete(token);
+            const entry = this.finishHoldInput(token);
+            if (!entry?.armed) this.armPendingDbl(dblArm.key, dblArm.tapId, dblArm.session);
+            owned = true;
+          } else if (this._heldKeys.has(token)) {
+            this.finishHoldInput(token);
+            owned = true;
+          }
           if (this._consumedKeys.has(token)) owned = true;
         }
         for (const token of tokens) this._consumedKeys.delete(token);
@@ -8116,11 +8843,21 @@ const mod_input_hotkeys = (() => {
       if (preservedKey != null && this.actions.getActionIdForKey(preservedKey, 'hold')) return;
       for (const entry of this._pendingTaps.values()) clearTimeout(entry.timer);
       this._pendingTaps.clear();
+      this._pendingDblArms.clear();
+      if (preservedKey == null) {
+        this.cancelPendingDbl(null, false);
+      } else {
+        for (const k of Array.from(this._pendingDbls.keys())) {
+          if (k !== preservedKey) this.cancelPendingDbl(k, true);
+        }
+      }
       const held = Array.from(this._heldKeys.values());
       this._heldKeys.clear();
       for (const entry of held) {
         clearTimeout(entry.timer);
-        try { entry.session?.endHoldSpeed?.(); } catch {}
+        if (entry.isSpeedHold || !this.actions.has(entry.key, 'hold')) {
+          try { entry.session?.endHoldSpeed?.(); } catch {}
+        }
       }
       try { this.getSession()?.resetTemporarySpeed?.(); } catch {}
     }
@@ -8697,9 +9434,11 @@ const mod_player_rotation = (() => {
         }
         if (normalized === 0) {
           this.stopWatching();
+          try { v.removeAttribute?.('data-h5-angle'); } catch {}
           this.applied = { video: v, angle: 0, original: null, frame: null };
           return;
         }
+        try { v.setAttribute?.('data-h5-angle', String(normalized)); } catch {}
         const snap = overrideOriginal ? { ...overrideOriginal } : this.readVideoStyle();
 
         if (overrideOriginal) {
@@ -8770,6 +9509,8 @@ const mod_player_rotation = (() => {
       this.targetAngle = 0;
       this._applying = true;
       try {
+        const v = this.applied?.video || this.video;
+        try { v?.removeAttribute?.('data-h5-angle'); } catch {}
         if (this.applied) this.restoreState(this.applied);
         this.applied = null;
       } finally {
@@ -9601,7 +10342,7 @@ const mod_player_session = (() => {
 // === ui/panel.css.js ===
 const mod_ui_panel_css = (() => {
   const PANEL_CSS = `
-    .h5-enhanced-sidebar { --bg:#fff; --sf:#f6f7f9; --sf2:#eceef2; --bd:#e4e7ec; --bd2:#d3d8e0; --tx:#14161a; --mt:#6b7280; --ac:#2f6bff; --ac2:rgba(47,107,255,0.1); --hd:#b26a00; --hd2:#fff5e6; --dg:#e5484d; --dg2:rgba(229,72,77,0.1); position:fixed; top:0; right:0; width:min(680px,100vw); height:100%; background:var(--bg); box-shadow:-8px 0 32px rgba(15,23,42,0.18); z-index:2147483647; display:flex; flex-direction:column; transform:translateX(102%); transition:transform 0.3s cubic-bezier(0.25,0.8,0.25,1); font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif; color:var(--tx); text-align:left; box-sizing:border-box }
+    .h5-enhanced-sidebar { --bg:#fff; --sf:#f6f7f9; --sf2:#eceef2; --bd:#e4e7ec; --bd2:#d3d8e0; --tx:#14161a; --mt:#6b7280; --ac:#2f6bff; --ac2:rgba(47,107,255,0.1); --hd:#b26a00; --hd2:#fff5e6; --dg:#e5484d; --dg2:rgba(229,72,77,0.1); position:fixed; top:0; right:0; width:min(780px,100vw); height:100%; background:var(--bg); box-shadow:-8px 0 32px rgba(15,23,42,0.18); z-index:2147483647; display:flex; flex-direction:column; transform:translateX(102%); transition:transform 0.3s cubic-bezier(0.25,0.8,0.25,1); font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif; color:var(--tx); text-align:left; box-sizing:border-box }
     .h5-enhanced-sidebar.active { transform:translateX(0) }
     .h5-enhanced-sidebar :is(*,*::before,*::after) { box-sizing:border-box }
     .h5-sidebar-header { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding:16px 20px 14px; border-bottom:1px solid var(--bd); flex:none }
@@ -9651,13 +10392,13 @@ const mod_ui_panel_css = (() => {
     .h5-search-count,.h5-page-size-label { flex:none; font-size:11.5px; color:var(--mt); white-space:nowrap }
     .h5-hk-nav { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 12px; padding:8px 16px; border-bottom:1px solid var(--bd); background:var(--sf) }
     .h5-hk-nav-left,.h5-pager { display:flex; align-items:center; gap:8px; min-width:0 }
-    .h5-hk-head,.h5-hk-row { display:grid; align-items:center; gap:10px; grid-template-columns:42px minmax(200px,1.3fr) minmax(145px,1.05fr) 76px }
+    .h5-hk-head,.h5-hk-row { display:grid; align-items:center; gap:10px; grid-template-columns:42px minmax(185px,1fr) minmax(220px,1.35fr) 76px }
     .h5-hk-head { padding:7px 16px; border-bottom:1px solid var(--bd) }
     .h5-hk-head span { font-size:10.5px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:var(--mt) }
     .h5-hk-head span:nth-child(1) { text-align:center }
     .h5-hk-head span:nth-child(4) { text-align:right }
     .h5-hk-body { padding:4px 8px 8px }
-    .h5-hk-row { padding:8px 8px; border-radius:8px }
+    .h5-hk-row { min-height:76px; padding:8px 8px; border-radius:8px }
     .h5-hk-row:hover { background:var(--sf) }
     .h5-hk-row.is-off :is(.h5-hk-main,.h5-hk-keys) { opacity:0.5 }
     .h5-hk-toggle { display:flex; align-items:center; justify-content:center }
@@ -9665,11 +10406,16 @@ const mod_ui_panel_css = (() => {
     .h5-hk-name-text,.h5-chip-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
     .h5-badge { flex:none; padding:1px 6px; border-radius:999px; font-size:10px; font-weight:700; background:var(--sf2); color:var(--mt) }
     .h5-badge.is-hold { background:var(--hd2); color:var(--hd) }
-    .h5-hk-desc { display:block; margin-top:2px; font-size:11.5px; color:var(--mt); line-height:1.35; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+    .h5-hk-desc { display:block; margin-top:2px; font-size:11.5px; color:var(--mt); line-height:1.35; overflow:hidden }
+    .h5-hk-main .h5-hk-desc { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; min-height:2.7em }
     .h5-hk-desc.is-error,.h5-status.is-error { color:var(--dg) }
-    .h5-hk-keys { display:flex; flex-wrap:wrap; align-items:center; gap:5px; min-width:0 }
-    .h5-chip { display:inline-flex; align-items:center; gap:2px; max-width:100%; min-width:0; padding:2px 3px 2px 8px; border:1px solid var(--bd2); border-radius:999px; background:var(--bg); font-size:11.5px; color:var(--tx) }
+    .h5-hk-keys { display:flex; flex-wrap:wrap; align-items:center; align-content:center; gap:5px; min-width:0; min-height:60px }
+    .h5-hk-keys .h5-hk-desc { margin-top:0; white-space:nowrap; text-overflow:ellipsis }
+    .h5-chip { display:inline-flex; align-items:center; gap:3px; max-width:100%; min-width:0; padding:2px 3px 2px 8px; border:1px solid var(--bd2); border-radius:999px; background:var(--bg); font-size:11.5px; color:var(--tx) }
     .h5-chip.is-hold { border-color:rgba(178,106,0,0.35); background:var(--hd2); color:var(--hd) }
+    .h5-chip.is-dbl { border-color:rgba(47,107,255,0.35); background:var(--ac2); color:var(--ac) }
+    .h5-chip-tag { flex:none; padding:0 5px; border-radius:999px; font-size:10px; font-weight:700; line-height:16px; background:rgba(178,106,0,0.14); color:var(--hd) }
+    .h5-chip.is-dbl .h5-chip-tag { background:rgba(47,107,255,0.14); color:var(--ac) }
     .h5-chip-label { font:11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace }
     .h5-chip-x { flex:none; width:16px; height:16px; padding:0; border:0; border-radius:999px; background:none; color:currentColor; opacity:0.55; font-size:12px; line-height:1; cursor:pointer; display:inline-flex; align-items:center; justify-content:center }
     .h5-chip-x:hover { opacity:1; background:var(--dg2); color:var(--dg) }
@@ -9683,26 +10429,15 @@ const mod_ui_panel_css = (() => {
     .h5-panel-toast.is-visible { opacity:1; transform:translate(-50%,0) }
     .h5-panel-toast.is-error { background:var(--dg); border-color:rgba(255,255,255,0.22) }
     .h5-enhanced-sidebar.is-capturing { user-select:none; -webkit-user-select:none }
-    .h5-enhanced-sidebar.is-capturing :is(#panel-hotkeys .h5-card,.h5-card-speed-rules,.h5-card-seek-rules) { border-color:var(--ac); box-shadow:0 0 0 3px var(--ac2); cursor:crosshair }
-    .h5-enhanced-sidebar.is-capturing :is(#panel-hotkeys .h5-card,.h5-card-speed-rules,.h5-card-seek-rules) :not(.is-danger) { cursor:crosshair }
-    .h5-enhanced-sidebar.is-capturing :is(.h5-hk-row,.h5-sr-row).is-capturing-row { background:var(--ac2) }
+    .h5-enhanced-sidebar.is-capturing #panel-hotkeys .h5-card { border-color:var(--ac); box-shadow:0 0 0 3px var(--ac2); cursor:crosshair }
+    .h5-enhanced-sidebar.is-capturing #panel-hotkeys .h5-card :not(.is-danger) { cursor:crosshair }
+    .h5-enhanced-sidebar.is-capturing .h5-hk-row.is-capturing-row { background:var(--ac2) }
     .h5-enhanced-sidebar.is-capturing .h5-btn.is-danger { cursor:pointer }
-    .h5-sr-toolbar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding:10px 16px; border-bottom:1px solid var(--bd); background:var(--sf) }
-    .h5-sr-toolbar-left { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
-    .h5-sr-body { padding:4px 8px 8px }
-    .h5-sr-row { display:grid; align-items:center; gap:8px; grid-template-columns:42px 66px 78px minmax(110px,1fr) 56px; padding:8px; border-radius:8px }
-    .h5-sr-row.h5-seek-row { grid-template-columns:42px 86px minmax(120px,1fr) 56px }
-    .h5-sr-row + .h5-sr-row { border-top:1px solid var(--bd) }
-    .h5-sr-row:hover { background:var(--sf) }
-    .h5-sr-row.is-off>:not(.h5-hk-toggle):not(.h5-sr-ops) { opacity:0.5 }
-    .h5-sr-mode { width:100% }
-    .h5-sr-mode.is-hold { border-color:rgba(178,106,0,0.35); background:var(--hd2); color:var(--hd); font-weight:600 }
-    .h5-sr-rate-wrap { display:flex; align-items:center; gap:4px }
-    .h5-sr-rate { width:58px; padding:0 4px }
-    .h5-sr-percent { width:64px; padding:0 4px }
-    .h5-sr-ops { text-align:right }
+    .h5-hk-nav-right { display:flex; align-items:center; gap:6px; flex-wrap:wrap }
+    .h5-hk-param-wrap { display:inline-flex; align-items:center; gap:4px; flex:none }
+    .h5-hk-param { height:24px; width:54px; padding:0 4px; font-size:12px }
     @media (prefers-color-scheme:dark) { .h5-enhanced-sidebar { --bg:#17181b; --sf:#1f2126; --sf2:#2a2d33; --bd:#2c2f35; --bd2:#3b3f47; --tx:#f2f3f5; --mt:#9aa1ad; --ac:#6c9bff; --ac2:rgba(108,155,255,0.16); --hd:#f0b25c; --hd2:rgba(240,178,92,0.14); --dg:#ff6b70; --dg2:rgba(255,107,112,0.14); color-scheme:dark; box-shadow:-8px 0 32px rgba(0,0,0,0.55) } .h5-tab.active { box-shadow:0 1px 2px rgba(0,0,0,0.45) }  }
-    @media (max-width:720px) { .h5-enhanced-sidebar { width:100vw } .h5-sidebar-body { padding:14px 14px 24px } .h5-tabs { padding:8px 14px } .h5-hk-head,.h5-hk-row { grid-template-columns:38px minmax(0,1.15fr) minmax(0,1fr) 72px; gap:8px } .h5-sr-row { grid-template-columns:38px 60px 70px minmax(0,1fr) 52px; gap:6px } .h5-sr-row.h5-seek-row { grid-template-columns:38px 78px minmax(0,1fr) 52px }  }
+    @media (max-width:720px) { .h5-enhanced-sidebar { width:100vw } .h5-sidebar-body { padding:14px 14px 24px } .h5-tabs { padding:8px 14px } .h5-hk-head,.h5-hk-row { grid-template-columns:38px minmax(0,1fr) minmax(0,1.2fr) 72px; gap:8px }  }
   `;
 
   return { PANEL_CSS };
@@ -9712,14 +10447,16 @@ const mod_ui_panel_css = (() => {
 const mod_ui_settings_panel = (() => {
   const { SPECS, clamp, getSetting, normalizeSetting, setSetting } = mod_core_config;
   const { appendNodes, clearChildren, containsDeep, h, stopEvent } = mod_core_dom;
-  const { getKeyCode, isModifierOnly, mouseDblKeyId, mouseKeyId } = mod_core_keys;
+  const { getKeyCode, isModifierOnly, isMouseDblKey, mouseDblKeyId, mouseKeyId } = mod_core_keys;
   const { PANEL_CSS } = mod_ui_panel_css;
 
   const DEFAULT_HOTKEY_PAGE_SIZE = 10;
-  const HOTKEY_PAGE_SIZES = [5, 10, 15, 20];
+  const HOTKEY_PAGE_SIZES = [5, 10, 15, 20, 25, 30];
 
   const GUARD_EVENTS = ['click', 'auxclick', 'contextmenu', 'dblclick'];
   const DOUBLE_CLICK_CAPTURE_WINDOW = 350;
+  const DOUBLE_PRESS_CAPTURE_WINDOW = 320;
+  const HOLD_CAPTURE_MS = 450;
   const STATUS_TOAST_MS = 2000;
   const STATUS_TOAST_ERROR_MS = 3200;
   class SettingsPanel {
@@ -9731,8 +10468,6 @@ const mod_ui_settings_panel = (() => {
       this.pendingOpen = false;
       this.hotkeyTableBody = null;
       this.hotkeyStatus = null;
-      this.speedRuleList = null;
-      this.seekRuleList = null;
       this._statusTimer = null;
       this._statusClearTimer = null;
       this.hotkeyPageSize = DEFAULT_HOTKEY_PAGE_SIZE;
@@ -9748,8 +10483,18 @@ const mod_ui_settings_panel = (() => {
       this.boostDiagnostic = null;
 
       this.captureActionId = null;
+      this.capturePendingKey = 0;
       this.capturePendingCode = 0;
       this.capturePendingPhysical = '';
+      this.capturePendingHoldCommitted = false;
+      this.capturePendingDblCommitted = false;
+      this.captureTapCommitted = false;
+      this.captureMouseButton = null;
+      this.captureHoldTimer = null;
+      this.captureDblTimer = null;
+      this.captureDblKey = 0;
+      this.captureDblButton = null;
+      this.captureDblCommittedTap = false;
       this.captureButton = null;
       this.captureCancelButton = null;
       this.captureAddButton = null;
@@ -9776,15 +10521,9 @@ const mod_ui_settings_panel = (() => {
       const speedRule = this.actions.getSpeedRule?.(id);
       if (speedRule) {
         const rate = String(speedRule.rate);
-        if (speedRule.mode === 'hold') {
-          return {
-            label: (MSG.speedRuleHoldActionLabel || 'Hold speed (%sx)').replace('%s', rate),
-            desc: (MSG.speedRuleHoldActionDesc || '').replace('%s', rate)
-          };
-        }
         return {
-          label: (MSG.speedRuleTapActionLabel || 'Set speed (%sx)').replace('%s', rate),
-          desc: (MSG.speedRuleTapActionDesc || '').replace('%s', rate)
+          label: (MSG.speedRuleActionLabel || 'Speed (%sx)').replace('%s', rate),
+          desc: (MSG.speedRuleActionDesc || '').replace(/%s/g, rate)
         };
       }
       const seekRule = this.actions.getSeekRule?.(id);
@@ -9840,9 +10579,15 @@ const mod_ui_settings_panel = (() => {
     getEntrySearchText(entry) {
       const id = entry?.definition?.id || '';
       const info = this.getActionInfo(id);
-      const keys = this.actions.getConfiguredKeys(id);
-      const labels = keys.map(k => this.actions.formatKey(k) || k);
-      return [id, info.label, info.desc, ...keys, ...labels].map(v => String(v ?? '')).join(' ').toLocaleLowerCase();
+      const bindings = this.actions.getConfiguredBindings?.(id) ||
+        this.actions.getConfiguredKeys(id).map(key => ({ key, press: this.actions.getPressType(id) }));
+      const holdLabel = this.ctx.MSG?.hotkeyHoldBadge || 'hold';
+      const dblLabel = this.ctx.MSG?.hotkeyDblBadge || 'double';
+      const labels = bindings.map(b => {
+        const pTag = b.press === 'hold' ? holdLabel : (b.press === 'dbl' ? dblLabel : '');
+        return `${this.actions.formatKey(b.key) || b.key} ${pTag}`;
+      });
+      return [id, info.label, info.desc, ...bindings.map(b => b.key), ...labels].map(v => String(v ?? '')).join(' ').toLocaleLowerCase();
     }
 
     getFilteredHotkeyEntries(query = this.hotkeySearchQuery) {
@@ -9908,10 +10653,19 @@ const mod_ui_settings_panel = (() => {
       return true;
     }
 
-    buildKeyChip(id, key, hold) {
+    buildKeyChip(id, binding) {
       const doc = this.ctx.doc;
       const MSG = this.ctx.MSG;
+      const key = binding && typeof binding === 'object' ? binding.key : binding;
+      const rawPress = binding && typeof binding === 'object' ? binding.press : 'tap';
+      const press = rawPress === 'hold' ? 'hold' : (rawPress === 'dbl' ? 'dbl' : 'tap');
+      const dblVisual = press === 'dbl' || isMouseDblKey(key);
       const label = h(doc, 'span', { className: 'h5-chip-label', text: this.actions.formatKey(key) || String(key) });
+      const tag = press === 'hold'
+        ? h(doc, 'span', { className: 'h5-chip-tag', text: MSG.hotkeyHoldBadge })
+        : (press === 'dbl' && !isMouseDblKey(key)
+            ? h(doc, 'span', { className: 'h5-chip-tag', text: MSG.hotkeyDblBadge })
+            : null);
       const remove = h(doc, 'button', {
         type: 'button',
         className: 'h5-chip-x',
@@ -9919,8 +10673,9 @@ const mod_ui_settings_panel = (() => {
         title: MSG.hotkeyRemoveShortcut,
         'aria-label': `${MSG.hotkeyRemoveShortcut}: ${label.textContent}`
       });
-      remove.addEventListener('click', ev => { ev.stopPropagation(); this.removeShortcut(id, key); });
-      return h(doc, 'span', { className: hold ? 'h5-chip is-hold' : 'h5-chip' }, [label, remove]);
+      remove.addEventListener('click', ev => { ev.stopPropagation(); this.removeShortcut(id, key, press); });
+      const cls = press === 'hold' ? 'h5-chip is-hold' : (dblVisual ? 'h5-chip is-dbl' : 'h5-chip');
+      return h(doc, 'span', { className: cls }, [label, tag, remove]);
     }
 
     buildHotkeyRows(entries = this.getHotkeyPageEntries()) {
@@ -9933,15 +10688,56 @@ const mod_ui_settings_panel = (() => {
         const id = def.id;
         const enabled = this.actions.isEnabled(id);
         const info = this.getActionInfo(id);
-        const keys = this.actions.getConfiguredKeys(id);
-        const hold = this.actions.isHoldAction(id);
+        const bindings = this.actions.getConfiguredBindings?.(id) ||
+          this.actions.getConfiguredKeys(id).map(key => ({ key, press: this.actions.getPressType(id) }));
         const conflict = conflicts.find(c => c.id === id || c.winner === id);
+        const speedRule = this.actions.getSpeedRule?.(id);
+        const seekRule = this.actions.getSeekRule?.(id);
 
         const toggle = h(doc, 'input', {
           type: 'checkbox', className: 'h5-switch', checked: enabled,
           'aria-label': `${MSG.hotkeyEnabled}: ${info.label || id}`
         });
         toggle.addEventListener('change', () => this.toggleAction(id, toggle));
+
+        let titleNodes;
+        if (speedRule) {
+          const spec = SPECS.defaultRate;
+          const rateInput = h(doc, 'input', {
+            type: 'number', className: 'h5-input h5-hk-param', value: speedRule.rate,
+            min: String(spec.min), max: String(spec.max), step: String(spec.step),
+            'aria-label': MSG.speedRuleRateLabel || 'Rate'
+          });
+          rateInput.addEventListener('change', () => {
+            const nextRate = normalizeSetting('defaultRate', rateInput.value, speedRule.rate);
+            rateInput.value = nextRate;
+            this.updateSpeedRule(id, { rate: nextRate }, () => { rateInput.value = speedRule.rate; });
+          });
+          titleNodes = [
+            h(doc, 'span', { className: 'h5-hk-name-text', text: MSG.speedRuleLabelPrefix || 'Speed' }),
+            h(doc, 'span', { className: 'h5-hk-param-wrap' }, [rateInput, h(doc, 'span', { className: 'h5-unit', text: 'x' })])
+          ];
+        } else if (seekRule) {
+          const spec = SPECS.digitPercent;
+          const pctInput = h(doc, 'input', {
+            type: 'number', className: 'h5-input h5-hk-param', value: seekRule.percent,
+            min: String(spec.min), max: String(spec.max), step: String(spec.step),
+            'aria-label': MSG.seekRulePercentLabel || 'Percent'
+          });
+          pctInput.addEventListener('change', () => {
+            const nextPct = normalizeSetting('digitPercent', pctInput.value, seekRule.percent);
+            pctInput.value = nextPct;
+            this.updateSeekRule(id, { percent: nextPct }, () => { pctInput.value = seekRule.percent; });
+          });
+          titleNodes = [
+            h(doc, 'span', { className: 'h5-hk-name-text', text: MSG.seekRuleLabelPrefix || 'Seek to' }),
+            h(doc, 'span', { className: 'h5-hk-param-wrap' }, [pctInput, h(doc, 'span', { className: 'h5-unit', text: '%' })])
+          ];
+        } else {
+          titleNodes = [
+            h(doc, 'span', { className: 'h5-hk-name-text', text: info.label || id, title: info.label || id })
+          ];
+        }
 
         const descText = conflict ? `${info.desc || ''}${info.desc ? ' \u00b7 ' : ''}${MSG.hotkeyConflict}` : (info.desc || '');
         const desc = h(doc, 'div', {
@@ -9950,10 +10746,7 @@ const mod_ui_settings_panel = (() => {
           title: descText
         });
         const main = h(doc, 'div', { className: 'h5-hk-main' }, [
-          h(doc, 'div', { className: 'h5-hk-name' }, [
-            h(doc, 'span', { className: 'h5-hk-name-text', text: info.label || id, title: info.label || id }),
-            h(doc, 'span', { className: hold ? 'h5-badge is-hold' : 'h5-badge', text: hold ? MSG.hotkeyHoldBadge : MSG.hotkeyTapBadge })
-          ]),
+          h(doc, 'div', { className: 'h5-hk-name' }, titleNodes),
           desc
         ]);
 
@@ -9972,8 +10765,8 @@ const mod_ui_settings_panel = (() => {
         cancelBtn.addEventListener('click', () => this.cancelCapture());
 
         const keyCell = h(doc, 'div', { className: 'h5-hk-keys' },
-          keys.length
-            ? keys.map(k => this.buildKeyChip(id, k, hold))
+          bindings.length
+            ? bindings.map(b => this.buildKeyChip(id, b))
             : [h(doc, 'span', { className: 'h5-hk-desc', text: enabled ? MSG.hotkeyUnassigned : MSG.hotkeyDisabled })]
         );
         const addBtn = h(doc, 'button', {
@@ -9983,8 +10776,6 @@ const mod_ui_settings_panel = (() => {
         addBtn.addEventListener('click', () => this.startCapture(id, recordBtn, cancelBtn, { append: true, addButton: addBtn }));
         appendNodes(keyCell, [addBtn, recordBtn, cancelBtn]);
 
-        const speedRule = this.actions.getSpeedRule?.(id);
-        const seekRule = this.actions.getSeekRule?.(id);
         const customRule = (speedRule && !speedRule.isDefault) ? 'speed' : ((seekRule && !seekRule.isDefault) ? 'seek' : null);
         const opBtn = customRule
           ? h(doc, 'button', {
@@ -10025,167 +10816,24 @@ const mod_ui_settings_panel = (() => {
       if (this.hotkeyNextButton) this.hotkeyNextButton.disabled = this.hotkeyPage >= pageCount;
     }
 
-    renderSpeedRules() {
-      if (!this.speedRuleList) return;
-      const doc = this.ctx.doc;
-      const MSG = this.ctx.MSG;
-      const rules = this.actions.getSpeedRules?.() || [];
-      const spec = SPECS.defaultRate;
-      const rows = rules.map(rule => {
-        const id = rule.id;
-        const hold = rule.mode === 'hold';
-        const info = this.getActionInfo(id);
-        const toggle = h(doc, 'input', {
-          type: 'checkbox', className: 'h5-switch', checked: rule.enabled,
-          'aria-label': `${MSG.hotkeyEnabled}: ${info.label || id}`
-        });
-        toggle.addEventListener('change', () => this.toggleAction(id, toggle));
-
-        const optHold = h(doc, 'option', { value: 'hold', text: MSG.speedRuleModeHold || MSG.hotkeyHoldBadge });
-        const optTap = h(doc, 'option', { value: 'tap', text: MSG.speedRuleModeTap || MSG.hotkeyTapBadge });
-        if (hold) optHold.selected = true;
-        else optTap.selected = true;
-        const modeSelect = h(doc, 'select', {
-          className: hold ? 'h5-select h5-sr-mode is-hold' : 'h5-select h5-sr-mode',
-          'aria-label': MSG.speedRuleModeLabel || 'Mode'
-        }, [optHold, optTap]);
-        modeSelect.value = rule.mode;
-        modeSelect.addEventListener('change', () => {
-          this.updateSpeedRule(id, { mode: modeSelect.value }, () => { modeSelect.value = rule.mode; });
-        });
-
-        const rateInput = h(doc, 'input', {
-          type: 'number', className: 'h5-input h5-sr-rate', value: rule.rate,
-          min: String(spec.min), max: String(spec.max), step: String(spec.step),
-          'aria-label': MSG.speedRuleRateLabel || 'Rate'
-        });
-        rateInput.addEventListener('change', () => {
-          const nextRate = normalizeSetting('defaultRate', rateInput.value, rule.rate);
-          rateInput.value = nextRate;
-          this.updateSpeedRule(id, { rate: nextRate }, () => { rateInput.value = rule.rate; });
-        });
-
-        const recordBtn = h(doc, 'button', {
-          type: 'button', className: 'h5-chip is-recording', text: MSG.hotkeyRecording,
-          title: MSG.hotkeyRecording, 'aria-label': `${MSG.hotkeyRecording}: ${info.label || id}`
-        });
-        recordBtn.style.display = 'none';
-        recordBtn.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); });
-
-        const cancelBtn = h(doc, 'button', {
-          type: 'button', className: 'h5-btn is-danger', text: MSG.hotkeyCancel,
-          title: MSG.hotkeyRecordingCancel || MSG.hotkeyCancel
-        });
-        cancelBtn.style.display = 'none';
-        cancelBtn.addEventListener('click', () => this.cancelCapture());
-
-        const keyCell = h(doc, 'div', { className: 'h5-hk-keys' },
-          rule.keys.length
-            ? rule.keys.map(k => this.buildKeyChip(id, k, hold))
-            : [h(doc, 'span', { className: 'h5-hk-desc', text: rule.enabled ? MSG.hotkeyUnassigned : MSG.hotkeyDisabled })]
-        );
-        const addBtn = h(doc, 'button', {
-          type: 'button', className: 'h5-btn', text: '+',
-          title: MSG.hotkeyAddShortcutTitle, 'aria-label': `${MSG.hotkeyAddShortcut}: ${info.label || id}`
-        });
-        addBtn.addEventListener('click', () => this.startCapture(id, recordBtn, cancelBtn, { append: true, addButton: addBtn }));
-        appendNodes(keyCell, [addBtn, recordBtn, cancelBtn]);
-
-        const delBtn = h(doc, 'button', {
-          type: 'button', className: 'h5-btn is-danger', text: MSG.speedRuleDelete || 'Delete',
-          title: `${MSG.speedRuleDelete || 'Delete'}: ${info.label || id}`
-        });
-        delBtn.addEventListener('click', () => this.removeSpeedRule(id));
-
-        return h(doc, 'div', { className: rule.enabled ? 'h5-sr-row' : 'h5-sr-row is-off' }, [
-          h(doc, 'div', { className: 'h5-hk-toggle' }, toggle),
-          modeSelect,
-          h(doc, 'div', { className: 'h5-sr-rate-wrap' }, [rateInput, h(doc, 'span', { className: 'h5-unit', text: 'x' })]),
-          keyCell,
-          h(doc, 'div', { className: 'h5-sr-ops' }, delBtn)
-        ]);
-      });
-      clearChildren(this.speedRuleList);
-      appendNodes(this.speedRuleList, rows.length ? rows : [
-        h(doc, 'div', { className: 'h5-hk-empty', text: MSG.speedRuleEmpty })
-      ]);
-    }
-
-    renderSeekRules() {
-      if (!this.seekRuleList) return;
-      const doc = this.ctx.doc;
-      const MSG = this.ctx.MSG;
-      const rules = this.actions.getSeekRules?.() || [];
-      const spec = SPECS.digitPercent;
-      const rows = rules.map(rule => {
-        const id = rule.id;
-        const info = this.getActionInfo(id);
-        const toggle = h(doc, 'input', {
-          type: 'checkbox', className: 'h5-switch', checked: rule.enabled,
-          'aria-label': `${MSG.hotkeyEnabled}: ${info.label || id}`
-        });
-        toggle.addEventListener('change', () => this.toggleAction(id, toggle));
-
-        const pctInput = h(doc, 'input', {
-          type: 'number', className: 'h5-input h5-sr-percent', value: rule.percent,
-          min: String(spec.min), max: String(spec.max), step: String(spec.step),
-          'aria-label': MSG.seekRulePercentLabel || 'Percent'
-        });
-        pctInput.addEventListener('change', () => {
-          const nextPct = normalizeSetting('digitPercent', pctInput.value, rule.percent);
-          pctInput.value = nextPct;
-          this.updateSeekRule(id, { percent: nextPct }, () => { pctInput.value = rule.percent; });
-        });
-
-        const recordBtn = h(doc, 'button', {
-          type: 'button', className: 'h5-chip is-recording', text: MSG.hotkeyRecording,
-          title: MSG.hotkeyRecording, 'aria-label': `${MSG.hotkeyRecording}: ${info.label || id}`
-        });
-        recordBtn.style.display = 'none';
-        recordBtn.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); });
-
-        const cancelBtn = h(doc, 'button', {
-          type: 'button', className: 'h5-btn is-danger', text: MSG.hotkeyCancel,
-          title: MSG.hotkeyRecordingCancel || MSG.hotkeyCancel
-        });
-        cancelBtn.style.display = 'none';
-        cancelBtn.addEventListener('click', () => this.cancelCapture());
-
-        const keyCell = h(doc, 'div', { className: 'h5-hk-keys' },
-          rule.keys.length
-            ? rule.keys.map(k => this.buildKeyChip(id, k, false))
-            : [h(doc, 'span', { className: 'h5-hk-desc', text: rule.enabled ? MSG.hotkeyUnassigned : MSG.hotkeyDisabled })]
-        );
-        const addBtn = h(doc, 'button', {
-          type: 'button', className: 'h5-btn', text: '+',
-          title: MSG.hotkeyAddShortcutTitle, 'aria-label': `${MSG.hotkeyAddShortcut}: ${info.label || id}`
-        });
-        addBtn.addEventListener('click', () => this.startCapture(id, recordBtn, cancelBtn, { append: true, addButton: addBtn }));
-        appendNodes(keyCell, [addBtn, recordBtn, cancelBtn]);
-
-        const delBtn = h(doc, 'button', {
-          type: 'button', className: 'h5-btn is-danger', text: MSG.speedRuleDelete || 'Delete',
-          title: `${MSG.speedRuleDelete || 'Delete'}: ${info.label || id}`
-        });
-        delBtn.addEventListener('click', () => this.removeSeekRule(id));
-
-        return h(doc, 'div', { className: rule.enabled ? 'h5-sr-row h5-seek-row' : 'h5-sr-row h5-seek-row is-off' }, [
-          h(doc, 'div', { className: 'h5-hk-toggle' }, toggle),
-          h(doc, 'div', { className: 'h5-sr-rate-wrap' }, [pctInput, h(doc, 'span', { className: 'h5-unit', text: '%' })]),
-          keyCell,
-          h(doc, 'div', { className: 'h5-sr-ops' }, delBtn)
-        ]);
-      });
-      clearChildren(this.seekRuleList);
-      appendNodes(this.seekRuleList, rows.length ? rows : [
-        h(doc, 'div', { className: 'h5-hk-empty', text: MSG.seekRuleEmpty })
-      ]);
-    }
-
     renderAllRuleViews() {
       this.renderHotkeyRows();
-      this.renderSpeedRules();
-      this.renderSeekRules();
+    }
+
+    revealActionRow(id) {
+      if (!id) return;
+      let filtered = this.getFilteredHotkeyEntries();
+      let idx = filtered.findIndex(e => e.definition?.id === id);
+      if (idx < 0 && this.hotkeySearchQuery) {
+        this.hotkeySearchQuery = '';
+        if (this.hotkeySearchInput) this.hotkeySearchInput.value = '';
+        filtered = this.getFilteredHotkeyEntries();
+        idx = filtered.findIndex(e => e.definition?.id === id);
+      }
+      if (idx >= 0) {
+        this.hotkeyPage = Math.floor(idx / Math.max(1, this.hotkeyPageSize)) + 1;
+      }
+      this.renderAllRuleViews();
     }
 
     runMutation(fn, onFail) {
@@ -10209,12 +10857,14 @@ const mod_ui_settings_panel = (() => {
       this.runMutation(() => this.actions.setEnabled(id, checkbox.checked), () => { checkbox.checked = this.actions.isEnabled(id); });
     }
 
-    addSpeedRule(mode = 'tap', rate = mode === 'hold' ? 3 : 2) {
+    addSpeedRule(rateOrMode = 2, maybeRate) {
+      const rate = typeof rateOrMode === 'string' ? (maybeRate ?? 2) : rateOrMode;
       let created = null;
       this.runMutation(() => {
-        created = this.actions.addSpeedRule?.({ mode, rate });
+        created = this.actions.addSpeedRule?.({ mode: 'tap', rate });
         return !!created;
       });
+      if (created) this.revealActionRow(created.id);
       return created;
     }
 
@@ -10240,6 +10890,7 @@ const mod_ui_settings_panel = (() => {
         created = this.actions.addSeekRule?.({ percent });
         return !!created;
       });
+      if (created) this.revealActionRow(created.id);
       return created;
     }
 
@@ -10259,7 +10910,7 @@ const mod_ui_settings_panel = (() => {
       this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
     }
 
-    removeShortcut(id, key) { this.runMutation(() => this.actions.removeBinding(id, key)); }
+    removeShortcut(id, key, press = null) { this.runMutation(() => this.actions.removeBinding(id, key, press)); }
     resetAction(id) { this.runMutation(() => this.actions.resetAction(id)); }
 
     resetAllHotkeys() {
@@ -10291,13 +10942,23 @@ const mod_ui_settings_panel = (() => {
       }
       this.captureAppend = !!append;
       this.captureActionId = id;
+      this.capturePendingKey = 0;
       this.capturePendingCode = 0;
       this.capturePendingPhysical = '';
+      this.capturePendingHoldCommitted = false;
+      this.capturePendingDblCommitted = false;
+      this.captureTapCommitted = false;
+      this.captureMouseButton = null;
+      this.captureDblKey = 0;
+      this.captureDblButton = null;
+      this.captureDblCommittedTap = false;
       this.captureButton = keyBtn;
       this.captureCancelButton = cancelBtn;
       this.captureAddButton = addButton;
-      this.captureRow = keyBtn.closest?.('.h5-hk-row, .h5-sr-row') || null;
-      this.capturePrevious = { hadCustom: this.actions.hasCustomBinding(id), keys: this.actions.getConfiguredKeys(id) };
+      this.captureRow = keyBtn.closest?.('.h5-hk-row') || null;
+      const prevBindings = this.actions.getConfiguredBindings?.(id) ||
+        this.actions.getConfiguredKeys(id).map(key => ({ key, press: this.actions.getPressType(id) }));
+      this.capturePrevious = { hadCustom: this.actions.hasCustomBinding(id), bindings: prevBindings };
       this.captureChanged = false;
       this.ctx.currentSession?.resetTemporarySpeed?.();
       this.ctx.hotkeyCaptureActive = true;
@@ -10305,6 +10966,7 @@ const mod_ui_settings_panel = (() => {
       this.captureRow?.classList?.add('is-capturing-row');
       try { this.ctx.win?.getSelection?.()?.removeAllRanges?.(); } catch {}
       this.toggleCaptureListeners(true);
+      keyBtn.classList.remove('is-hold', 'is-dbl');
       keyBtn.classList.add('recording');
       keyBtn.textContent = this.ctx.MSG.hotkeyRecording;
       keyBtn.style.display = 'inline-flex';
@@ -10314,23 +10976,49 @@ const mod_ui_settings_panel = (() => {
       this.setHotkeyStatus(this.ctx.MSG.hotkeyRecording, false, { sticky: true });
     }
 
-    clearLeftClickCapture() {
+    clearCaptureTimers() {
+      if (this.captureHoldTimer) {
+        clearTimeout(this.captureHoldTimer);
+        this.captureHoldTimer = null;
+      }
+      if (this.captureDblTimer) {
+        clearTimeout(this.captureDblTimer);
+        this.captureDblTimer = null;
+      }
       if (this.captureLeftClickTimer) {
         clearTimeout(this.captureLeftClickTimer);
         this.captureLeftClickTimer = null;
       }
     }
 
+    clearLeftClickCapture() { this.clearCaptureTimers(); }
+
+    restoreCaptureBindings() {
+      if (!this.captureActionId || !this.captureChanged) return;
+      const prev = this.capturePrevious;
+      this.actions.setBindings(this.captureActionId, prev?.hadCustom ? prev.bindings : null);
+      this.actions.saveToStorage(this.ctx.GM);
+      this.captureChanged = false;
+    }
+
     finishCapture(message = '') {
       if (!this.captureActionId) return;
-      this.clearLeftClickCapture();
+      this.clearCaptureTimers();
       this.toggleCaptureListeners(false);
       this.ctx.hotkeyCaptureActive = false;
       this.sidebar?.classList?.remove('is-capturing');
       this.captureRow?.classList?.remove('is-capturing-row');
       this.captureActionId = null;
+      this.capturePendingKey = 0;
       this.capturePendingCode = 0;
       this.capturePendingPhysical = '';
+      this.capturePendingHoldCommitted = false;
+      this.capturePendingDblCommitted = false;
+      this.captureTapCommitted = false;
+      this.captureMouseButton = null;
+      this.captureDblKey = 0;
+      this.captureDblButton = null;
+      this.captureDblCommittedTap = false;
       this.captureButton = this.captureCancelButton = this.captureAddButton = this.captureRow = this.capturePrevious = null;
       this.captureAppend = this.captureChanged = false;
       if (this.hotkeySearchInput && this.hotkeySearchInput.value !== this.hotkeySearchQuery) {
@@ -10341,57 +11029,153 @@ const mod_ui_settings_panel = (() => {
     }
 
     cancelCapture() {
-      if (this.captureActionId && this.captureChanged) {
-        const prev = this.capturePrevious;
-        this.actions.setBindings(this.captureActionId, prev?.hadCustom ? prev.keys : null);
-        this.actions.saveToStorage(this.ctx.GM);
-      }
+      this.restoreCaptureBindings();
       this.finishCapture(this.ctx.MSG.hotkeyCaptureCancelled);
     }
 
-    commitCapturedKey(key) {
+    commitCapturedKey(key, press = 'tap', { silentError = false, replacePrevious = false } = {}) {
       if (!this.captureActionId) return false;
       const id = this.captureActionId;
-      const press = this.actions.getPressType(id);
+      const targetPress = press === 'hold' ? 'hold' : (press === 'dbl' ? 'dbl' : 'tap');
+      if (replacePrevious && this.capturePrevious) {
+        this.actions.setBindings(id, this.capturePrevious.hadCustom ? this.capturePrevious.bindings : null);
+      }
       let ok;
       if (this.captureAppend) {
-        ok = this.actions.addBinding(id, key);
+        ok = this.actions.addBinding(id, key, targetPress);
       } else {
-        const kept = this.actions.getConfiguredKeys(id).filter(k => {
-          if (k === key) return false;
-          const owner = this.actions.getActionIdForKey(k, press);
+        const kept = (this.actions.getConfiguredBindings?.(id) || []).filter(b => {
+          if (b.key === key && b.press === targetPress) return false;
+          const owner = this.actions.getActionIdForKey(b.key, b.press);
           return !!owner && owner !== id;
         });
-        ok = this.actions.setBindings(id, kept.concat(key));
+        ok = this.actions.setBindings(id, kept.concat({ key, press: targetPress }));
       }
       if (!ok) {
-        const err = this.actions.getLastError();
-        this.setHotkeyStatus(err?.type === 'conflict' ? this.ctx.MSG.hotkeyConflict : this.ctx.MSG.hotkeyInvalid, true);
+        if (replacePrevious) this.captureChanged = false;
+        if (!silentError) {
+          const err = this.actions.getLastError();
+          this.setHotkeyStatus(err?.type === 'conflict' ? this.ctx.MSG.hotkeyConflict : this.ctx.MSG.hotkeyInvalid, true);
+        }
         return false;
       }
       this.captureChanged = true;
       this.actions.saveToStorage(this.ctx.GM);
-      this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
+      if (!silentError) this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
       return true;
+    }
+
+    _captureLabel(tpl, fallback, key) {
+      const name = this.actions.formatKey(key) || String(key);
+      return (tpl || fallback).replace('%s', name);
+    }
+
+    _resetPendingKeyInput() {
+      this.capturePendingKey = 0;
+      this.capturePendingCode = 0;
+      this.capturePendingPhysical = '';
+      this.capturePendingHoldCommitted = false;
+      this.capturePendingDblCommitted = false;
+      this.captureTapCommitted = false;
+      this.captureMouseButton = null;
     }
 
     onCaptureKeyDown(ev) {
       if (!this.captureActionId) return;
       stopEvent(ev);
-      this.clearLeftClickCapture();
-      if (ev.repeat || this.capturePendingCode) return;
+      if (ev.repeat || this.capturePendingKey || this.capturePendingCode) return;
       const code = getKeyCode(ev);
       if (!code || isModifierOnly(ev, code)) {
         this.setHotkeyStatus(this.ctx.MSG.hotkeyInvalid, true);
         return;
       }
       const key = this.actions.keyId(ev);
-      if (!this.commitCapturedKey(key)) return;
+      const MSG = this.ctx.MSG;
+
+      if (this.captureDblTimer && this.captureDblButton === null && this.captureDblKey === key) {
+        clearTimeout(this.captureDblTimer);
+        this.captureDblTimer = null;
+        const hadTap = this.captureDblCommittedTap;
+        this.captureDblKey = 0;
+        this.captureDblCommittedTap = false;
+        this.capturePendingKey = key;
+        this.capturePendingCode = code;
+        this.capturePendingPhysical = typeof ev.code === 'string' ? ev.code : '';
+        this.capturePendingHoldCommitted = false;
+        this.capturePendingDblCommitted = false;
+        if (this.commitCapturedKey(key, 'dbl', { silentError: false, replacePrevious: hadTap })) {
+          this.capturePendingDblCommitted = true;
+          if (this.captureButton) {
+            this.captureButton.classList.remove('is-hold');
+            this.captureButton.classList.add('is-dbl');
+            this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingDblReady, '%s [Double]', key);
+          }
+        } else {
+          this.restoreCaptureBindings();
+          this._resetPendingKeyInput();
+          if (this.captureButton) {
+            this.captureButton.classList.remove('is-hold', 'is-dbl');
+            this.captureButton.textContent = MSG.hotkeyRecording;
+          }
+        }
+        return;
+      }
+
+      if (this.captureDblTimer) {
+        clearTimeout(this.captureDblTimer);
+        this.captureDblTimer = null;
+        this.captureDblKey = 0;
+        this.captureDblButton = null;
+        if (this.captureDblCommittedTap) {
+          this.restoreCaptureBindings();
+          this.captureDblCommittedTap = false;
+        }
+      }
+      this.clearCaptureTimers();
+
+      this.capturePendingKey = key;
       this.capturePendingCode = code;
       this.capturePendingPhysical = typeof ev.code === 'string' ? ev.code : '';
-      if (this.captureButton) {
-        this.captureButton.textContent = `${this.actions.formatKey(key)} (${this.ctx.MSG.hotkeyRelease})`;
+      this.capturePendingHoldCommitted = false;
+      this.capturePendingDblCommitted = false;
+      this.captureTapCommitted = this.commitCapturedKey(key, 'tap', { silentError: true });
+
+      const tapErr = !this.captureTapCommitted ? this.actions.getLastError() : null;
+      if (!this.captureTapCommitted && tapErr?.type !== 'conflict') {
+        this.setHotkeyStatus(MSG.hotkeyInvalid, true);
+        this._resetPendingKeyInput();
+        return;
       }
+
+      if (this.captureButton) {
+        this.captureButton.classList.remove('is-hold', 'is-dbl');
+        this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingTapOrHold, '%s', key);
+      }
+      if (!this.captureTapCommitted && tapErr?.type === 'conflict') {
+        this.setHotkeyStatus(this._captureLabel(MSG.hotkeyHoldPromptOnTapConflict, '%s', key), false, { sticky: true });
+      }
+
+      this.captureHoldTimer = setTimeout(() => {
+        this.captureHoldTimer = null;
+        if (!this.captureActionId || this.capturePendingKey !== key) return;
+        const ok = this.commitCapturedKey(key, 'hold', { silentError: false, replacePrevious: this.captureTapCommitted });
+        if (ok) {
+          this.capturePendingHoldCommitted = true;
+          if (this.captureButton) {
+            this.captureButton.classList.remove('is-dbl');
+            this.captureButton.classList.add('is-hold');
+            this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingHoldReady, '%s [Hold]', key);
+          }
+        } else {
+          this.restoreCaptureBindings();
+          this.captureTapCommitted = false;
+          if (this.captureButton) {
+            this.captureButton.classList.remove('is-hold', 'is-dbl');
+            this.captureButton.textContent = MSG.hotkeyRecording;
+          }
+        }
+      }, HOLD_CAPTURE_MS);
+      this.captureHoldTimer?.unref?.();
     }
 
     onCaptureKeyPress(ev) { if (this.captureActionId) stopEvent(ev); }
@@ -10399,10 +11183,51 @@ const mod_ui_settings_panel = (() => {
     onCaptureKeyUp(ev) {
       if (!this.captureActionId) return;
       stopEvent(ev);
-      if ((this.capturePendingCode && getKeyCode(ev) === this.capturePendingCode) ||
-          (this.capturePendingPhysical && ev.code === this.capturePendingPhysical)) {
-        this.finishCapture(this.ctx.MSG.hotkeySaved);
+      const match = (this.capturePendingCode && getKeyCode(ev) === this.capturePendingCode) ||
+        (this.capturePendingPhysical && ev.code === this.capturePendingPhysical);
+      if (!match) return;
+      if (this.captureHoldTimer) {
+        clearTimeout(this.captureHoldTimer);
+        this.captureHoldTimer = null;
       }
+      const MSG = this.ctx.MSG;
+      if (this.capturePendingHoldCommitted || this.capturePendingDblCommitted) {
+        this._resetPendingKeyInput();
+        this.finishCapture(MSG.hotkeySaved);
+        return;
+      }
+      const key = this.capturePendingKey;
+      const tapCommitted = this.captureTapCommitted;
+      this._resetPendingKeyInput();
+      this.captureDblKey = key;
+      this.captureDblButton = null;
+      this.captureDblCommittedTap = tapCommitted;
+      if (this.captureButton) {
+        this.captureButton.classList.remove('is-hold', 'is-dbl');
+        this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingDblWait, '%s', key);
+      }
+      this.setHotkeyStatus(
+        this._captureLabel(tapCommitted ? MSG.hotkeyRecordingDblWait : MSG.hotkeyRecordingDblConflictPending, '%s', key),
+        false,
+        { sticky: true }
+      );
+      this.captureDblTimer = setTimeout(() => {
+        this.captureDblTimer = null;
+        this.captureDblKey = 0;
+        const hadTap = this.captureDblCommittedTap;
+        this.captureDblCommittedTap = false;
+        if (!this.captureActionId) return;
+        if (hadTap) {
+          this.finishCapture(MSG.hotkeySaved);
+        } else {
+          if (this.captureButton) {
+            this.captureButton.classList.remove('is-hold', 'is-dbl');
+            this.captureButton.textContent = MSG.hotkeyRecording;
+          }
+          this.setHotkeyStatus(MSG.hotkeyConflict, true);
+        }
+      }, DOUBLE_PRESS_CAPTURE_WINDOW);
+      this.captureDblTimer?.unref?.();
     }
 
     isCaptureEscapeControl(target) {
@@ -10437,40 +11262,73 @@ const mod_ui_settings_panel = (() => {
         return;
       }
 
-      if (button === 0 && !this.actions.isHoldAction(this.captureActionId)) {
-        this.guardCaptureClick();
-        if (this.captureLeftClickTimer) {
-          this.clearLeftClickCapture();
-          const dblKey = mouseDblKeyId(0);
-          if (this.commitCapturedKey(dblKey)) {
-            this.finishCapture(this.ctx.MSG.hotkeySaved);
-          } else if (this.captureButton) {
-            this.captureButton.textContent = this.ctx.MSG.hotkeyRecording;
-          }
-          return;
+      this.guardCaptureClick();
+      const MSG = this.ctx.MSG;
+
+      const waitingDbl = (button === 0 && this.captureLeftClickTimer) ||
+        (this.captureDblTimer && this.captureDblButton === button);
+      if (waitingDbl) {
+        this.clearCaptureTimers();
+        this.captureDblKey = 0;
+        this.captureDblButton = null;
+        this.captureDblCommittedTap = false;
+        this._resetPendingKeyInput();
+        const ok = button === 0
+          ? this.commitCapturedKey(mouseDblKeyId(0), 'tap')
+          : this.commitCapturedKey(key, 'dbl');
+        if (ok) {
+          this.finishCapture(MSG.hotkeySaved);
+        } else if (this.captureButton) {
+          this.captureButton.classList.remove('is-hold', 'is-dbl');
+          this.captureButton.textContent = MSG.hotkeyRecording;
         }
-        if (this.captureButton) {
-          this.captureButton.textContent = this.ctx.MSG.hotkeyRecordingDoubleClick || this.ctx.MSG.hotkeyRecording;
-        }
-        this.setHotkeyStatus(this.ctx.MSG.hotkeyLeftClickPending || this.ctx.MSG.hotkeyRecording, false, { sticky: true });
-        this.captureLeftClickTimer = setTimeout(() => {
-          this.captureLeftClickTimer = null;
-          if (!this.captureActionId) return;
-          if (this.commitCapturedKey(key)) {
-            this.finishCapture(this.ctx.MSG.hotkeySaved);
-          } else if (this.captureButton) {
-            this.captureButton.textContent = this.ctx.MSG.hotkeyRecording;
-          }
-        }, DOUBLE_CLICK_CAPTURE_WINDOW);
-        this.captureLeftClickTimer?.unref?.();
         return;
       }
 
-      this.clearLeftClickCapture();
-      this.guardCaptureClick();
-      if (this.commitCapturedKey(key)) {
-        this.finishCapture(this.ctx.MSG.hotkeySaved);
+      if (this.captureDblTimer) {
+        clearTimeout(this.captureDblTimer);
+        this.captureDblTimer = null;
+        this.captureDblKey = 0;
+        this.captureDblButton = null;
+        if (this.captureDblCommittedTap) {
+          this.restoreCaptureBindings();
+          this.captureDblCommittedTap = false;
+        }
       }
+
+      if (this.captureMouseButton !== null) return;
+      this.clearCaptureTimers();
+      this.captureMouseButton = button;
+      this.capturePendingKey = key;
+      this.capturePendingHoldCommitted = false;
+      this.capturePendingDblCommitted = false;
+
+      if (this.captureButton) {
+        this.captureButton.classList.remove('is-hold', 'is-dbl');
+        this.captureButton.textContent = button === 0
+          ? (MSG.hotkeyRecordingLeftAny || MSG.hotkeyRecording)
+          : this._captureLabel(MSG.hotkeyRecordingTapOrHold, '%s', key);
+      }
+
+      this.captureHoldTimer = setTimeout(() => {
+        this.captureHoldTimer = null;
+        if (!this.captureActionId || this.captureMouseButton !== button) return;
+        if (this.commitCapturedKey(key, 'hold')) {
+          this.capturePendingHoldCommitted = true;
+          if (this.captureButton) {
+            this.captureButton.classList.remove('is-dbl');
+            this.captureButton.classList.add('is-hold');
+            this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingHoldReady, '%s [Hold]', key);
+          }
+        } else {
+          this._resetPendingKeyInput();
+          if (this.captureButton) {
+            this.captureButton.classList.remove('is-hold', 'is-dbl');
+            this.captureButton.textContent = MSG.hotkeyRecording;
+          }
+        }
+      }, HOLD_CAPTURE_MS);
+      this.captureHoldTimer?.unref?.();
     }
 
     guardCaptureClick() {
@@ -10495,7 +11353,63 @@ const mod_ui_settings_panel = (() => {
     }
 
     onCaptureMouseUp(ev) {
-      if (this.captureActionId && !this.isCaptureEscapeControl(ev?.target)) stopEvent(ev);
+      if (!this.captureActionId || this.isCaptureEscapeControl(ev?.target)) return;
+      stopEvent(ev);
+      const button = Number(ev?.button);
+      if (this.captureMouseButton === null || button !== this.captureMouseButton) return;
+      const key = this.capturePendingKey;
+      const holdCommitted = this.capturePendingHoldCommitted;
+      if (this.captureHoldTimer) {
+        clearTimeout(this.captureHoldTimer);
+        this.captureHoldTimer = null;
+      }
+      this._resetPendingKeyInput();
+      if (holdCommitted) {
+        this.finishCapture(this.ctx.MSG.hotkeySaved);
+        return;
+      }
+      const MSG = this.ctx.MSG;
+      if (button === 0) {
+        if (this.captureButton) {
+          this.captureButton.classList.remove('is-hold', 'is-dbl');
+          this.captureButton.textContent = MSG.hotkeyRecordingDoubleClick || MSG.hotkeyRecording;
+        }
+        this.setHotkeyStatus(MSG.hotkeyLeftClickPending || MSG.hotkeyRecording, false, { sticky: true });
+        this.captureLeftClickTimer = setTimeout(() => {
+          this.captureLeftClickTimer = null;
+          if (!this.captureActionId) return;
+          if (this.commitCapturedKey(key, 'tap')) {
+            this.finishCapture(MSG.hotkeySaved);
+          } else if (this.captureButton) {
+            this.captureButton.classList.remove('is-hold', 'is-dbl');
+            this.captureButton.textContent = MSG.hotkeyRecording;
+          }
+        }, DOUBLE_CLICK_CAPTURE_WINDOW);
+        this.captureLeftClickTimer?.unref?.();
+        return;
+      }
+      this.captureDblKey = key;
+      this.captureDblButton = button;
+      this.captureDblCommittedTap = false;
+      if (this.captureButton) {
+        this.captureButton.classList.remove('is-hold', 'is-dbl');
+        this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingDblWait, '%s', key);
+      }
+      this.setHotkeyStatus(this._captureLabel(MSG.hotkeyRecordingDblWait, '%s', key), false, { sticky: true });
+      this.captureDblTimer = setTimeout(() => {
+        this.captureDblTimer = null;
+        this.captureDblKey = 0;
+        this.captureDblButton = null;
+        this.captureDblCommittedTap = false;
+        if (!this.captureActionId) return;
+        if (this.commitCapturedKey(key, 'tap')) {
+          this.finishCapture(MSG.hotkeySaved);
+        } else if (this.captureButton) {
+          this.captureButton.classList.remove('is-hold', 'is-dbl');
+          this.captureButton.textContent = MSG.hotkeyRecording;
+        }
+      }, DOUBLE_PRESS_CAPTURE_WINDOW);
+      this.captureDblTimer?.unref?.();
     }
     onCaptureContextMenu(ev) {
       if (this.captureActionId && !this.isCaptureEscapeControl(ev?.target)) stopEvent(ev);
@@ -10533,10 +11447,11 @@ const mod_ui_settings_panel = (() => {
       const GM = this.ctx.GM;
 
       const text = (tag, className, content) => h(doc, tag, { className, text: content });
-      const row = (label, desc, controls, cls = '') => h(doc, 'div', { className: cls ? `h5-row ${cls}` : 'h5-row' }, [
+      const row = (label, desc, controls, cls = '', extraDesc = null) => h(doc, 'div', { className: cls ? `h5-row ${cls}` : 'h5-row' }, [
         h(doc, 'div', { className: 'h5-row-text' }, [
           text('span', 'h5-row-label', label),
-          desc ? text('span', 'h5-row-desc', desc) : null
+          desc ? text('span', 'h5-row-desc', desc) : null,
+          extraDesc
         ]),
         h(doc, 'div', { className: 'h5-row-control' }, controls)
       ]);
@@ -10547,7 +11462,7 @@ const mod_ui_settings_panel = (() => {
         ]),
         h(doc, 'div', { className: bodyCls }, children)
       ]);
-      const numRow = (id, specName, label, desc, unitText, onCommit) => {
+      const numRow = (id, specName, label, desc, unitText, onCommit, extraDesc = null) => {
         const spec = SPECS[specName];
         const input = h(doc, 'input', {
           type: 'number', id, className: 'h5-input', value: getSetting(GM, specName),
@@ -10559,7 +11474,7 @@ const mod_ui_settings_panel = (() => {
           setSetting(GM, specName, val);
           onCommit?.(val);
         });
-        return row(label, desc, [input, text('span', 'h5-unit', unitText)]);
+        return row(label, desc, [input, text('span', 'h5-unit', unitText)], '', extraDesc);
       };
       const switchRow = (id, key, label, desc, onCommit) => {
         const box = h(doc, 'input', {
@@ -10577,27 +11492,9 @@ const mod_ui_settings_panel = (() => {
       const playbackCard = card(MSG.settingsPlayback, null, [
         numRow('input-default-rate', 'defaultRate', MSG.defaultRateLabel, MSG.defaultRateHint, 'x', () => this.ctx.currentSession?.applyDefaultRate?.()),
         switchRow('checkbox-remember-rate', 'rememberRate', MSG.rememberRate, MSG.rememberRateHint, on => { if (on) this.ctx.currentSession?.restoreRememberedRate?.(0); }),
-        numRow('input-volume-limit', 'volumeLimit', MSG.volumeLimitLabel, MSG.volumeLimitHint, '%', () => this.ctx.currentSession?.applyVolumeLimit?.()),
-        switchRow('checkbox-remember-volume', 'rememberVolume', MSG.rememberVolume, null, on => { if (on) this.ctx.currentSession?.restoreRememberedVolume?.(0); }),
-        this.boostDiagnostic
+        numRow('input-volume-limit', 'volumeLimit', MSG.volumeLimitLabel, MSG.volumeLimitHint, '%', () => this.ctx.currentSession?.applyVolumeLimit?.(), this.boostDiagnostic),
+        switchRow('checkbox-remember-volume', 'rememberVolume', MSG.rememberVolume, null, on => { if (on) this.ctx.currentSession?.restoreRememberedVolume?.(0); })
       ]);
-
-      this.speedRuleList = h(doc, 'div', { className: 'h5-sr-body', role: 'group' });
-      const addHoldRuleBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-add-hold', className: 'h5-btn', text: MSG.speedRuleAddHold });
-      const addTapRuleBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-add-tap', className: 'h5-btn', text: MSG.speedRuleAddTap });
-      const resetSpeedRulesBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-reset', className: 'h5-btn is-danger', text: MSG.speedRuleReset });
-      addHoldRuleBtn.addEventListener('click', () => this.addSpeedRule('hold', 3));
-      addTapRuleBtn.addEventListener('click', () => this.addSpeedRule('tap', 2));
-      resetSpeedRulesBtn.addEventListener('click', () => this.resetSpeedRules());
-
-      const speedRulesCard = card(MSG.settingsSpeedRules, MSG.settingsSpeedRulesHint, [
-        h(doc, 'div', { className: 'h5-sr-toolbar' }, [
-          h(doc, 'div', { className: 'h5-sr-toolbar-left' }, [addHoldRuleBtn, addTapRuleBtn]),
-          resetSpeedRulesBtn
-        ]),
-        this.speedRuleList
-      ], 'h5-card-body h5-card-body-flush');
-      speedRulesCard.classList.add('h5-card-speed-rules');
 
       const controlsCard = card(MSG.settingsControls, null, [
         numRow('input-volume-step', 'volumeStep', MSG.volumeStepLabel, null, '%'),
@@ -10605,22 +11502,14 @@ const mod_ui_settings_panel = (() => {
         numRow('input-seek-large-seconds', 'seekLargeSeconds', MSG.seekLargeSecondsLabel, null, 's')
       ]);
 
-      this.seekRuleList = h(doc, 'div', { className: 'h5-sr-body', role: 'group' });
-      const addSeekRuleBtn = h(doc, 'button', { type: 'button', id: 'button-seek-rule-add', className: 'h5-btn', text: MSG.seekRuleAdd });
-      const resetSeekRulesBtn = h(doc, 'button', { type: 'button', id: 'button-seek-rule-reset', className: 'h5-btn is-danger', text: MSG.seekRuleReset });
-      addSeekRuleBtn.addEventListener('click', () => this.addSeekRule(50));
-      resetSeekRulesBtn.addEventListener('click', () => this.resetSeekRules());
+      const webFullscreenCard = card(MSG.settingsWebFullscreen, null, [
+        switchRow('checkbox-bili-auto-webfs', 'autoBilibiliWebFullscreen', MSG.autoBilibiliWebFullscreen, MSG.autoBilibiliWebFullscreenHint, on => { if (on) this.ctx.bus.emit('bilibiliAutoWebFullscreen'); }),
+        switchRow('checkbox-bili-scroll-webfs', 'bilibiliWebFullscreenScroll', MSG.bilibiliWebFullscreenScroll, MSG.bilibiliWebFullscreenScrollHint, on => { this.ctx.bus.emit('bilibiliScrollWebFullscreen', on); }),
+        switchRow('checkbox-yt-auto-webfs', 'autoYoutubeWebFullscreen', MSG.autoYoutubeWebFullscreen, MSG.autoYoutubeWebFullscreenHint, on => { if (on) this.ctx.bus.emit('youtubeAutoWebFullscreen'); }),
+        switchRow('checkbox-yt-scroll-webfs', 'youtubeWebFullscreenScroll', MSG.youtubeWebFullscreenScroll, MSG.youtubeWebFullscreenScrollHint, on => { this.ctx.bus.emit('youtubeScrollWebFullscreen', on); })
+      ]);
 
-      const seekRulesCard = card(MSG.settingsSeekRules, MSG.settingsSeekRulesHint, [
-        h(doc, 'div', { className: 'h5-sr-toolbar' }, [
-          h(doc, 'div', { className: 'h5-sr-toolbar-left' }, [addSeekRuleBtn]),
-          resetSeekRulesBtn
-        ]),
-        this.seekRuleList
-      ], 'h5-card-body h5-card-body-flush');
-      seekRulesCard.classList.add('h5-card-seek-rules');
-
-      const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, controlsCard, speedRulesCard, seekRulesCard]);
+      const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, controlsCard, webFullscreenCard]);
 
       this.hotkeyStatus = h(doc, 'div', { className: 'h5-panel-toast', role: 'status', 'aria-live': 'polite' });
       this.hotkeySearchInput = h(doc, 'input', {
@@ -10646,7 +11535,11 @@ const mod_ui_settings_panel = (() => {
       this.hotkeyPrevButton.addEventListener('click', () => this.setHotkeyPage(this.hotkeyPage - 1));
       this.hotkeyNextButton.addEventListener('click', () => this.setHotkeyPage(this.hotkeyPage + 1));
 
+      const addSpeedRuleBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-add', className: 'h5-btn', text: MSG.speedRuleAdd });
+      const addSeekRuleBtn = h(doc, 'button', { type: 'button', id: 'button-seek-rule-add', className: 'h5-btn', text: MSG.seekRuleAdd });
       const resetAllBtn = h(doc, 'button', { type: 'button', className: 'h5-btn is-danger', text: MSG.hotkeyResetAll });
+      addSpeedRuleBtn.addEventListener('click', () => this.addSpeedRule(2));
+      addSeekRuleBtn.addEventListener('click', () => this.addSeekRule(50));
       resetAllBtn.addEventListener('click', () => this.resetAllHotkeys());
 
       const hotkeyCard = card(MSG.tabHotkeys, MSG.hotkeyHint, [
@@ -10656,7 +11549,7 @@ const mod_ui_settings_panel = (() => {
             this.hotkeyPagination,
             h(doc, 'label', { className: 'h5-page-size' }, [text('span', 'h5-page-size-label', MSG.hotkeyPageSize), this.hotkeyPageSizeSelect])
           ]),
-          resetAllBtn
+          h(doc, 'div', { className: 'h5-hk-nav-right' }, [addSpeedRuleBtn, addSeekRuleBtn, resetAllBtn])
         ]),
         h(doc, 'div', { className: 'h5-hk-head' }, [
           text('span', '', MSG.hotkeyEnabled),

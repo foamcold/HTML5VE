@@ -344,9 +344,11 @@ export class VideoRotator {
       }
       if (normalized === 0) {
         this.stopWatching();
+        try { v.removeAttribute?.('data-h5-angle'); } catch {}
         this.applied = { video: v, angle: 0, original: null, frame: null };
         return;
       }
+      try { v.setAttribute?.('data-h5-angle', String(normalized)); } catch {}
       const snap = overrideOriginal ? { ...overrideOriginal } : this.readVideoStyle();
       // Temporarily restore base video transform before measuring if overrideOriginal came from an already-rotated state
       if (overrideOriginal) {
@@ -417,6 +419,8 @@ export class VideoRotator {
     this.targetAngle = 0;
     this._applying = true;
     try {
+      const v = this.applied?.video || this.video;
+      try { v?.removeAttribute?.('data-h5-angle'); } catch {}
       if (this.applied) this.restoreState(this.applied);
       this.applied = null;
     } finally {

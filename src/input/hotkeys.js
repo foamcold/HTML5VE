@@ -5,6 +5,7 @@ import { PREPARE_PRESS_TYPE } from './actions.js';
 import { MouseHotkeyManager } from './mouse.js';
 
 const isPlainDigit = ev => !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey;
+const DOUBLE_PRESS_WINDOW = 260;
 
 export const getEventToken = ev => {
   if (!ev) return '';
@@ -23,6 +24,8 @@ export class HotkeyManager {
     this._consumedKeys = new Map();
     this._heldKeys = new Map();
     this._pendingTaps = new Map();
+    this._pendingDblArms = new Map();
+    this._pendingDbls = new Map();
     this.onKeyDown = this.onKeyDown.bind(this);
     this.onKeyPress = this.onKeyPress.bind(this);
     this.onKeyUp = this.onKeyUp.bind(this);
@@ -115,7 +118,7 @@ export class HotkeyManager {
   beginHoldInput(token, key, session) {
     if (!token) return null;
     this.finishHoldInput(token);
-    const entry = { token, key, session: session || null, armed: false, timer: null };
+    const entry = { token, key, session: session || null, armed: false, isSpeedHold: false, timer: null };
     entry.timer = setTimeout(() => {
       entry.timer = null;
       if (this._heldKeys.get(token) === entry) this.armHoldEntry(entry);
@@ -134,6 +137,8 @@ export class HotkeyManager {
     if (!session) return false;
     entry.armed = true;
     entry.session = session;
+    this.cancelPendingDblArm(entry.token);
+    this.cancelPendingDbl(entry.key, false);
     try {
       const handled = this.actions.handle({ h5veKeyId: entry.key, pressType: 'hold' }, session);
       if (handled === false && !this.actions.has(entry.key, 'hold')) {
@@ -155,8 +160,10 @@ export class HotkeyManager {
     if (!entry) return null;
     clearTimeout(entry.timer);
     this._heldKeys.delete(token);
-    const session = entry.session || this.getSession();
-    try { session?.endHoldSpeed?.(); } catch {}
+    if (entry.isSpeedHold || !this.actions.has(entry.key, 'hold')) {
+      const session = entry.session || this.getSession();
+      try { session?.endHoldSpeed?.(); } catch {}
+    }
     return entry;
   }
 
@@ -189,12 +196,47 @@ export class HotkeyManager {
     return entry;
   }
 
+  cancelPendingDblArm(token) {
+    return !!(token && this._pendingDblArms.delete(token));
+  }
+
+  cancelPendingDbl(key = null, flushTap = true) {
+    if (key != null) {
+      const entry = this._pendingDbls.get(key);
+      if (!entry) return false;
+      clearTimeout(entry.timer);
+      this._pendingDbls.delete(key);
+      if (flushTap && entry.tapId && entry.session) {
+        this.actions.handle({ h5veKeyId: entry.key, pressType: 'tap' }, entry.session);
+      }
+      return true;
+    }
+    for (const entry of this._pendingDbls.values()) clearTimeout(entry.timer);
+    this._pendingDbls.clear();
+    return true;
+  }
+
+  armPendingDbl(key, tapId, session) {
+    this.cancelPendingDbl(key, false);
+    const entry = { key, tapId, session, timer: null };
+    entry.timer = setTimeout(() => {
+      if (this._pendingDbls.get(key) !== entry) return;
+      this._pendingDbls.delete(key);
+      if (tapId && session) {
+        this.actions.handle({ h5veKeyId: key, pressType: 'tap' }, session);
+      }
+    }, DOUBLE_PRESS_WINDOW);
+    entry.timer?.unref?.();
+    this._pendingDbls.set(key, entry);
+  }
+
   // ---- Unified physical press / release ----
 
-  pressInput(key, source, repeat = false, event = null, resolved = null) {
+  pressInput(key, source, repeat = false, event = null, resolved = null, { deferTapForDbl = false } = {}) {
     const tapId = this.actions.getActionIdForKey(key, 'tap');
     const holdId = this.actions.getActionIdForKey(key, 'hold');
-    if (!tapId && !holdId) {
+    const dblId = this.actions.getActionIdForKey(key, 'dbl');
+    if (!tapId && !holdId && !dblId) {
       if (source === 'mouse' && event) {
         this.consumeEvent(event, 'tap');
         return { handled: false, tap: false, hold: false, token: getEventToken(event) || `input:${key}`, silent: true };
@@ -202,17 +244,31 @@ export class HotkeyManager {
       return { handled: false, tap: false, hold: false };
     }
     this.resetSpeed(key);
+    for (const otherKey of Array.from(this._pendingDbls.keys())) {
+      if (otherKey !== key) this.cancelPendingDbl(otherKey, true);
+    }
 
     const session = resolved || this.getUsableSession(!repeat);
-    if (!session) return { handled: false, tap: !!tapId, hold: !!holdId, missingSession: true };
+    if (!session) return { handled: false, tap: !!tapId, hold: !!holdId, dbl: !!dblId, missingSession: true };
     const token = getEventToken(event) || `input:${key}`;
 
     if (repeat) {
       if (holdId) {
         this.cancelPendingTap(token);
+        this.cancelPendingDblArm(token);
         const entry = this._heldKeys.get(token);
         if (entry) this.armHoldEntry(entry);
         return { handled: true, tap: false, hold: true, session };
+      }
+      if (dblId && this._pendingDblArms.has(token)) {
+        this.cancelPendingDblArm(token);
+        if (!this.actions.isRepeatable(tapId)) {
+          if (event) { this.consumeEvent(event, 'tap'); stopEvent(event); }
+          return { handled: true, tap: !!tapId, hold: false, repeated: true, session };
+        }
+        if (event) this.consumeEvent(event, 'tap');
+        const handled = this.actions.handle({ h5veKeyId: key, pressType: 'tap' }, session) !== false;
+        return { handled, tap: true, hold: false, repeated: true, session };
       }
       if (!this.actions.isRepeatable(tapId)) {
         if (event) { this.consumeEvent(event, 'tap'); stopEvent(event); }
@@ -223,15 +279,33 @@ export class HotkeyManager {
       return { handled, tap: true, hold: false, repeated: true, session };
     }
 
-    if (event) this.consumeEvent(event, holdId && !tapId ? 'hold' : 'tap');
+    // Second quick press within DOUBLE_PRESS_WINDOW fires double-press immediately (for keyboard; mouse.js coordinates pointer double-clicks).
+    if (source !== 'mouse' && dblId && this._pendingDbls.has(key)) {
+      this.cancelPendingDbl(key, false);
+      this.cancelPendingDblArm(token);
+      if (event) this.consumeEvent(event, 'dbl');
+      const dblHandled = this.actions.handle({ h5veKeyId: key, pressType: 'dbl' }, session) !== false;
+      if (event) {
+        this.ctx.debug('hotkey captured (dbl):', this.actions.formatKey(key));
+        stopEvent(event);
+      }
+      return { handled: true, tap: false, hold: false, dbl: true, dblHandled, session, token };
+    }
+
+    if (event) this.consumeEvent(event, holdId && !tapId && !dblId ? 'hold' : 'tap');
     if (holdId) {
-      this.beginHoldInput(token, key, session);
-      this.actions.handle({ h5veKeyId: key, pressType: PREPARE_PRESS_TYPE }, session);
+      const entry = this.beginHoldInput(token, key, session);
+      const prepared = this.actions.handle({ h5veKeyId: key, pressType: PREPARE_PRESS_TYPE }, session);
+      if (entry && prepared) entry.isSpeedHold = true;
     }
 
     let pendingTap = false;
     let tapHandled = false;
-    if (tapId && holdId) {
+    if (source !== 'mouse' && dblId) {
+      this._pendingDblArms.set(token, { key, tapId, session });
+    } else if (source === 'mouse' && deferTapForDbl) {
+      pendingTap = !!tapId;
+    } else if (tapId && holdId) {
       this.armPendingTap(token, tapId, key, session);
       pendingTap = true;
     } else if (tapId) {
@@ -242,16 +316,22 @@ export class HotkeyManager {
       this.ctx.debug('hotkey captured:', this.actions.formatKey(key));
       if (source !== 'mouse') stopEvent(event);
     }
-    return { handled: true, tap: !!tapId, hold: !!holdId, pendingTap, tapHandled, session, token };
+    return { handled: true, tap: !!tapId, hold: !!holdId, dbl: !!dblId, pendingTap, tapHandled, session, token };
   }
 
   releaseInput(key, _source, event = null) {
     const token = getEventToken(event) || `input:${key}`;
     const pending = this.flushPendingTap(token);
+    const dblArm = this._pendingDblArms.get(token);
+    this._pendingDblArms.delete(token);
     const entry = this.finishHoldInput(token);
     const pressType = this._consumedKeys.get(token) || null;
     for (const t of this.tokenList(event)) this._consumedKeys.delete(t);
     this._consumedKeys.delete(token);
+    if (dblArm && !entry?.armed) {
+      this.armPendingDbl(dblArm.key, dblArm.tapId, dblArm.session);
+      return { handled: true, armed: false, tap: false, dblPending: true, hold: !!entry };
+    }
     if (pending) return { handled: true, armed: false, tap: true, tapHandled: pending.handled !== false, hold: !!entry };
     if (entry) return { handled: true, armed: entry.armed, tap: false, hold: true };
     return { handled: pressType !== null, armed: false, tap: pressType === 'tap', hold: false };
@@ -300,7 +380,7 @@ export class HotkeyManager {
       this.mouse?.cancelPendingClick?.();
       releasePlayerControlFocus(this.ctx.doc, session);
 
-      if (isSeekRuleTap && !this.actions.getActionIdForKey(key, 'hold')) {
+      if (isSeekRuleTap && !this.actions.getActionIdForKey(key, 'hold') && !this.actions.getActionIdForKey(key, 'dbl')) {
         if (event.repeat) {
           if (this.isOwned(event)) { this.consumeEvent(event, 'tap'); stopEvent(event); }
           return;
@@ -345,7 +425,16 @@ export class HotkeyManager {
       let owned = false;
       for (const token of tokens) {
         if (this._pendingTaps.has(token)) { this.flushPendingTap(token); owned = true; }
-        if (this._heldKeys.has(token)) { this.finishHoldInput(token); owned = true; }
+        const dblArm = this._pendingDblArms.get(token);
+        if (dblArm) {
+          this._pendingDblArms.delete(token);
+          const entry = this.finishHoldInput(token);
+          if (!entry?.armed) this.armPendingDbl(dblArm.key, dblArm.tapId, dblArm.session);
+          owned = true;
+        } else if (this._heldKeys.has(token)) {
+          this.finishHoldInput(token);
+          owned = true;
+        }
         if (this._consumedKeys.has(token)) owned = true;
       }
       for (const token of tokens) this._consumedKeys.delete(token);
@@ -357,11 +446,21 @@ export class HotkeyManager {
     if (preservedKey != null && this.actions.getActionIdForKey(preservedKey, 'hold')) return;
     for (const entry of this._pendingTaps.values()) clearTimeout(entry.timer);
     this._pendingTaps.clear();
+    this._pendingDblArms.clear();
+    if (preservedKey == null) {
+      this.cancelPendingDbl(null, false);
+    } else {
+      for (const k of Array.from(this._pendingDbls.keys())) {
+        if (k !== preservedKey) this.cancelPendingDbl(k, true);
+      }
+    }
     const held = Array.from(this._heldKeys.values());
     this._heldKeys.clear();
     for (const entry of held) {
       clearTimeout(entry.timer);
-      try { entry.session?.endHoldSpeed?.(); } catch {}
+      if (entry.isSpeedHold || !this.actions.has(entry.key, 'hold')) {
+        try { entry.session?.endHoldSpeed?.(); } catch {}
+      }
     }
     try { this.getSession()?.resetTemporarySpeed?.(); } catch {}
   }

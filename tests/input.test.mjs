@@ -31,10 +31,10 @@ test('actions: multi-binding, tap/hold slots, virtual digit fallback, conflict r
   const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
   const actions = new ActionRegistry(ctx);
 
-  // Tap + hold share ArrowRight (39); default speed rule is ONLY hold ArrowRight 3x (no default mouse-left hold)
+  // Tap + hold share ArrowRight (39); default speed rule binds both ArrowRight (39) and Mouse Left
   assert.equal(actions.getActionIdForKey(39, 'tap'), 'seekForward');
   assert.equal(actions.getActionIdForKey(39, 'hold'), 'holdSpeed');
-  assert.equal(actions.getActionIdForKey(mouseKeyId(0), 'hold'), null);
+  assert.equal(actions.getActionIdForKey(mouseKeyId(0), 'hold'), 'holdSpeed');
   assert.equal(actions.getActionIdForKey(mouseKeyId(1), 'tap'), 'webFullscreen');
   assert.equal(actions.getActionIdForKey(mouseDblKeyId(0), 'tap'), 'fullscreen');
   // Hold actions reject double-click mouse binding
@@ -163,6 +163,24 @@ test('hotkeys: tap vs hold on shared key, repeat arming, resetSpeed timer cleanu
   hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 53, code: 'Digit5' }));
   assert.deepEqual(calls, ['resetTemp', 'pct:50']);
 
+  // 5. Double-press ('dbl') on any keyboard key (sharing key 77 'M' with tap 'mute') fires dbl cleanly with zero tap flicker!
+  assert.equal(actions.addBinding('fullscreen', 77, 'dbl'), true);
+  session.toggleFullscreen = () => calls.push('fullscreen');
+  calls.length = 0;
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 77, code: 'KeyM' }));
+  hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 77, code: 'KeyM' }));
+  assert.equal(calls.includes('mute'), false); // Waits briefly for 2nd tap
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 77, code: 'KeyM' }));
+  hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 77, code: 'KeyM' }));
+  assert.deepEqual(calls.filter(c => c !== 'resetTemp'), ['fullscreen']);
+
+  // Single tap on 77 waits 260ms then fires mute (not fullscreen)
+  calls.length = 0;
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 77, code: 'KeyM' }));
+  hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 77, code: 'KeyM' }));
+  await new Promise(r => setTimeout(r, 290));
+  assert.deepEqual(calls.filter(c => c !== 'resetTemp'), ['mute']);
+
   calls.length = 0;
   const input = env.doc.createElement('input');
   env.doc.body.appendChild(input);
@@ -260,6 +278,19 @@ test('mouse-hotkeys: deferred single-click, zero-flicker double-click fullscreen
   video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 210, clientY: 180, target: video });
   video.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 210, clientY: 180, target: video });
   video.dispatchEvent({ type: 'pointerup', button: 0, clientX: 210, clientY: 180, target: video });
+  await new Promise(r => setTimeout(r, 260));
+  assert.deepEqual(calls, ['beginHold', 'endHold', 'screenshot']);
+  actions.resetAll();
+
+  // 3c. Customizing Right Mouse double-click ({ key: mouseKeyId(2), press: 'dbl' }) executes cleanly with zero flicker
+  assert.equal(actions.addBinding('screenshot', mouseKeyId(2), 'dbl'), true);
+  calls.length = 0;
+  const right1 = { type: 'pointerdown', button: 2, clientX: 220, clientY: 180, target: video };
+  video.dispatchEvent(right1);
+  assert.equal(right1.defaultPrevented, true);
+  video.dispatchEvent({ type: 'pointerup', button: 2, clientX: 220, clientY: 180, target: video });
+  video.dispatchEvent({ type: 'pointerdown', button: 2, clientX: 220, clientY: 180, target: video });
+  video.dispatchEvent({ type: 'pointerup', button: 2, clientX: 220, clientY: 180, target: video });
   await new Promise(r => setTimeout(r, 260));
   assert.deepEqual(calls, ['screenshot']);
   actions.resetAll();
@@ -784,12 +815,21 @@ test('mouse-hotkeys: left-click on YouTube/Bilibili control bar background never
   const ytHotkeys = new HotkeyManager(ytCtx, ytActions, () => ytSession);
   ytHotkeys.start();
 
-  // Clicking empty strip in .ytp-left-controls & .ytp-chrome-controls must NOT be intercepted or pause video
-  for (const target of [leftControls, chromeControls, chromeBottom]) {
-    const down = { type: 'pointerdown', button: 0, clientX: 450, clientY: 552, target };
+  // Clicking empty strip in .ytp-left-controls, .ytp-chrome-controls & Enhancer for YouTube .efyt-control-bar must NOT pause video
+  const efytBar = ytEnv.doc.createElement('div');
+  efytBar.className = 'efyt-control-bar centered';
+  efytBar._rect = { left: 300, top: 580, right: 700, bottom: 616, width: 400, height: 36 };
+  moviePlayer.appendChild(efytBar);
+  for (const [target, cx, cy] of [
+    [leftControls, 450, 552],
+    [chromeControls, 450, 552],
+    [chromeBottom, 450, 552],
+    [efytBar, 450, 598]
+  ]) {
+    const down = { type: 'pointerdown', button: 0, clientX: cx, clientY: cy, target };
     target.dispatchEvent(down);
     assert.equal(down.defaultPrevented, false);
-    target.dispatchEvent({ type: 'pointerup', button: 0, clientX: 450, clientY: 552, target });
+    target.dispatchEvent({ type: 'pointerup', button: 0, clientX: cx, clientY: cy, target });
   }
   await new Promise(r => setTimeout(r, 260));
   assert.deepEqual(ytCalls, []);
@@ -1047,52 +1087,50 @@ test('speed-rules: custom hold & tap rules CRUD, conflict rollback, digit overri
   const actions = new ActionRegistry(ctx);
   actions.loadFromStorage(env.gm);
 
-  // Default: ONLY one rule (hold ArrowRight -> migrated 2.5x; default without legacy is 3x)
+  // Default: ONLY one rule (hold ArrowRight & Mouse Left -> migrated 2.5x; default without legacy is 3x)
   const initialRules = actions.getSpeedRules();
   assert.equal(initialRules.length, 1);
   assert.equal(initialRules[0].id, 'holdSpeed');
   assert.equal(initialRules[0].mode, 'hold');
   assert.equal(initialRules[0].rate, 2.5);
-  assert.deepEqual(initialRules[0].keys, [39]);
+  assert.deepEqual(initialRules[0].keys, [39, mouseKeyId(0)]);
 
   // Resetting restores pure default 3x hold ArrowRight
   actions.resetSpeedRules();
   assert.equal(actions.getSpeedRule('holdSpeed').rate, 3);
 
-  // Switching default holdSpeed (bound to ArrowRight=39) from hold -> tap conflicts with seekForward (39 tap) and rolls back!
-  assert.equal(actions.updateSpeedRule('holdSpeed', { mode: 'tap' }), false);
+  // Same speed rule supports BOTH tap and hold bindings per shortcut; slot conflicts roll back cleanly
+  assert.equal(actions.addBinding('holdSpeed', 39, 'tap'), false); // 39|tap belongs to seekForward
   assert.equal(actions.getLastError()?.type, 'conflict');
-  assert.equal(actions.getSpeedRule('holdSpeed').mode, 'hold');
+  assert.equal(actions.addBinding('holdSpeed', 51, 'tap'), true); // '3' tap on holdSpeed toggles 3x!
+  // Hold slots on ANY normal action (e.g. screenshot) also persist cleanly alongside tap slots
+  assert.equal(actions.addBinding('screenshot', 75, 'hold'), true);
+  assert.deepEqual(actions.getConfiguredBindings('screenshot'), [
+    { key: 80, press: 'tap' },
+    { key: 75, press: 'hold' }
+  ]);
+  assert.equal(actions.removeBinding('holdSpeed', 51, 'tap'), true);
 
-  // Add custom tap presets for top-row digits 1=1x, 2=2x, 3=3x + custom hold V=2x + hold Mouse Left=4x
+  // Add custom speed presets for top-row digits 1=1x, 2=2x, 3=3x + hold V=2x & Side1
   assert.equal(actions.removeBinding('seekPercent1', 49), true);
   assert.equal(actions.removeBinding('seekPercent2', 50), true);
   assert.equal(actions.removeBinding('seekPercent3', 51), true);
   const r1 = actions.addSpeedRule({ mode: 'tap', rate: 1, keys: [49] });
   const r2 = actions.addSpeedRule({ mode: 'tap', rate: 2, keys: [50] });
   const r3 = actions.addSpeedRule({ mode: 'tap', rate: 3, keys: [51] });
-  const rh = actions.addSpeedRule({ mode: 'hold', rate: 2, keys: [86, mouseKeyId(0)] });
+  const rh = actions.addSpeedRule({ mode: 'hold', rate: 2, keys: [86, mouseKeyId(3)] });
   assert.ok(r1 && r2 && r3 && rh);
 
-  // Hold rules reject double-click left even on mode switch
-  const rTapDbl = actions.addSpeedRule({ mode: 'tap', rate: 1.5, keys: [89] });
-  assert.ok(rTapDbl);
-  assert.equal(actions.removeBinding('fullscreen', mouseDblKeyId(0)), true);
-  assert.equal(actions.addBinding(rTapDbl.id, mouseDblKeyId(0)), true);
-  assert.equal(actions.updateSpeedRule(rTapDbl.id, { mode: 'hold' }), false);
-  assert.equal(actions.getLastError()?.type, 'invalid');
-  assert.equal(actions.removeSpeedRule(rTapDbl.id), true);
-
-  // Save & reload v3 config preserves all speed rules, modes, rates & bindings
+  // Save & reload v3 config preserves per-binding press types & all speed rules
   assert.equal(actions.saveToStorage(env.gm), true);
   const actions2 = new ActionRegistry(ctx);
   actions2.loadFromStorage(env.gm);
   assert.equal(actions2.getSpeedRules().length, 5);
   assert.equal(actions2.getSpeedRule(r2.id).rate, 2);
-  assert.equal(actions2.getSpeedRule(rh.id).mode, 'hold');
-  assert.deepEqual(actions2.getConfiguredKeys(rh.id), [86, mouseKeyId(0)]);
+  assert.equal(actions2.getActionIdForKey(75, 'hold'), 'screenshot');
+  assert.deepEqual(actions2.getConfiguredKeys(rh.id), [86, mouseKeyId(3)]);
 
-  // End-to-end HotkeyManager dispatch passes each rule's own rate!
+  // End-to-end HotkeyManager dispatch passes each rule's own rate and executes held normal actions on repeat/hold!
   const calls = [];
   const video = env.doc.createElement('video');
   env.doc.body.appendChild(video);
@@ -1105,6 +1143,7 @@ test('speed-rules: custom hold & tap rules CRUD, conflict rollback, digit overri
     armHoldSpeed(rate) { calls.push(`hold:${rate}`); },
     endHoldSpeed() { calls.push('endHold'); },
     togglePresetRate(rate) { calls.push(`tap:${rate}`); },
+    screenshot() { calls.push('screenshot'); },
     resetTemporarySpeed() {}
   };
   const hotkeys = new HotkeyManager(ctx, actions2, () => session);
@@ -1113,6 +1152,13 @@ test('speed-rules: custom hold & tap rules CRUD, conflict rollback, digit overri
   // Press '2' -> tap:2 (NOT seekPercent2!)
   hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 50, code: 'Digit2' }));
   hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 50, code: 'Digit2' }));
+  // Quick tap on 'K' (bound as hold screenshot) does NOT trigger screenshot; holding triggers it once!
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 75, code: 'KeyK' }));
+  hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 75, code: 'KeyK' }));
+  assert.equal(calls.includes('screenshot'), false);
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 75, code: 'KeyK' }));
+  hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 75, code: 'KeyK', repeat: true }));
+  hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 75, code: 'KeyK' }));
   // Hold 'V' (86) -> hold:2
   hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 86, code: 'KeyV' }));
   hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 86, code: 'KeyV', repeat: true }));
@@ -1122,7 +1168,7 @@ test('speed-rules: custom hold & tap rules CRUD, conflict rollback, digit overri
   hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 39, code: 'ArrowRight', repeat: true }));
   hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 39, code: 'ArrowRight' }));
 
-  assert.deepEqual(calls, ['tap:2', 'beginHold', 'hold:2', 'endHold', 'beginHold', 'hold:3', 'endHold']);
+  assert.deepEqual(calls, ['tap:2', 'screenshot', 'beginHold', 'hold:2', 'endHold', 'beginHold', 'hold:3', 'endHold']);
   hotkeys.stop();
 });
 

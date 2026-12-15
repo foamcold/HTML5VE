@@ -34,6 +34,7 @@ const FULLPAGE_CSS = `
   aspect-ratio: auto !important; box-sizing: border-box !important; flex: 1 1 auto !important;
 }
 .gm-fp-wrapper .gm-fp-absCover { position: absolute !important; inset: 0 !important; }
+.gm-fp-wrapper .gm-fp-absCover:not([data-h5-angle]) { transform: none !important; }
 .gm-fp-wrapper :is(video.gm-fp-innerBox, video.gm-fp-fillBox, canvas.gm-fp-fillBox, iframe.gm-fp-fillBox, embed.gm-fp-fillBox, object.gm-fp-fillBox) {
   object-fit: contain !important; background: #000 !important;
 }

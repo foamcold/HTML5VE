@@ -13,6 +13,9 @@ const CONTROL_BAR_SEL = [
   '.ytp-chrome-top',
   '.ytp-chrome-controls',
   '.ytp-progress-bar-container',
+  '.efyt-control-bar',
+  '#ytp-efyt-controls',
+  '.ytp-efyt-button',
   '.bpx-player-control-wrap',
   '.bpx-player-control-entity',
   '.bpx-player-control-top',
@@ -20,6 +23,7 @@ const CONTROL_BAR_SEL = [
   '.bpx-player-sending-area',
   '.bpx-player-sending-bar',
   '.vjs-control-bar',
+  '.vp-video__control-bar',
   '.dplayer-controller',
   '.dplayer-controller-mask',
   '.art-bottom',
@@ -465,7 +469,13 @@ export class MouseHotkeyManager {
 
   hasLeftDblBinding() {
     const dbl = mouseDblKeyId(0);
-    return dbl !== null && this.hotkeys.actions.has(dbl, 'tap');
+    const left = mouseKeyId(0);
+    return (dbl !== null && this.hotkeys.actions.has(dbl, 'tap')) ||
+      (left !== null && this.hotkeys.actions.has(left, 'dbl'));
+  }
+
+  hasDblBinding(button, key) {
+    return (key !== null && this.hotkeys.actions.has(key, 'dbl')) || (button === 0 && this.hasLeftDblBinding());
   }
 
   allowsOnControls(key, button = -1) {
@@ -473,7 +483,9 @@ export class MouseHotkeyManager {
     // never let it bypass control bar strips even if an allowOnControls action (e.g. webFullscreen)
     // is bound to left-click or double-click left.
     if (button === 0) return false;
-    const id = this.hotkeys.actions.getActionIdForKey(key, 'tap') || this.hotkeys.actions.getActionIdForKey(key, 'hold');
+    const id = this.hotkeys.actions.getActionIdForKey(key, 'tap') ||
+      this.hotkeys.actions.getActionIdForKey(key, 'hold') ||
+      this.hotkeys.actions.getActionIdForKey(key, 'dbl');
     return !!(id && this.hotkeys.actions.definitions.get(id)?.allowOnControls);
   }
 
@@ -485,7 +497,7 @@ export class MouseHotkeyManager {
     const button = Number(ev.button);
     const hasTap = this.hotkeys.actions.has(key, 'tap');
     const hasHold = this.hotkeys.actions.has(key, 'hold');
-    const hasDbl = button === 0 && this.hasLeftDblBinding();
+    const hasDbl = this.hasDblBinding(button, key);
     const session = this.getSession(true);
     if (button === 0 && !hasTap) {
       const adapterAllow = this.ctx.activeAdapter?.shouldTakeOverLeftClick?.(ev, session, this.ctx);
@@ -498,52 +510,59 @@ export class MouseHotkeyManager {
 
     const x = Number(ev.clientX);
     const y = Number(ev.clientY);
-    const prev = button === 0 ? this.pendingClick : null;
+    const prev = this.pendingClick?.button === button ? this.pendingClick : null;
     const isDoubleClick = !!(hasDbl && prev && Date.now() - prev.time <= DOUBLE_CLICK_WINDOW &&
       this.isWithinClickDistance(prev.x, prev.y, x, y));
-    if (button === 0) this.cancelPendingClick();
+    this.cancelPendingClick();
 
     const media = this.getPath(ev).find(isMedia);
     const box = media && rectOf(media, true);
     if (box) this.mediaRect = box;
 
-    // 1. Second click of a bound left double-click: skip hold/tap pressInput so we never flicker or arm holdSpeed.
+    // 1. Second click of a bound double-click (left or any mouse button): skip hold/tap pressInput so we never flicker or arm holdSpeed.
     if (isDoubleClick) {
       if (!session) return null;
       this.gesture = {
         button, key, token: `mouse:${button}`, tap: false, silent: false, takeOver: true,
-        isDoubleClick: true, syntheticOnly: true, deferredTapKey: null, session,
+        isDoubleClick: true, syntheticOnly: true, deferredTapKey: null, skipDefaultClick: false, session,
         fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y
       };
       this.suppress = null;
       stopEvent(ev);
-      return { handled: true, tap: false, hold: false, session };
+      return { handled: true, tap: false, hold: false, dbl: true, session };
     }
 
-    // 2. Left double-click bound without left hold/tap, OR left tap + left double-click both bound:
+    // 2. Double-click bound without hold (any mouse button):
     // defer single-click so a double-click executes cleanly with zero flicker.
-    if (button === 0 && hasDbl && !hasHold) {
+    if (hasDbl && !hasHold) {
       if (!session) return null;
       this.gesture = {
         button, key, token: `mouse:${button}`, tap: false, silent: false, takeOver: true,
-        isDoubleClick: false, syntheticOnly: true, deferredTapKey: hasTap ? key : null, session,
+        isDoubleClick: false, syntheticOnly: true, deferredTapKey: hasTap ? key : null,
+        skipDefaultClick: button !== 0 && !hasTap, session,
         fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y
       };
       this.suppress = null;
       stopEvent(ev);
-      return { handled: true, tap: false, hold: false, session };
+      return { handled: true, tap: false, hold: false, dbl: true, session };
     }
 
-    const res = this.hotkeys.pressInput(key, 'mouse', false, markMouseEvent(ev));
+    const res = this.hotkeys.pressInput(key, 'mouse', false, markMouseEvent(ev), session, { deferTapForDbl: hasDbl });
     if (res?.silent) {
-      this.gesture = { button, key, token: res.token, tap: false, silent: true, takeOver: false, isDoubleClick: false, syntheticOnly: false, deferredTapKey: null, fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y };
+      this.gesture = { button, key, token: res.token, tap: false, silent: true, takeOver: false, isDoubleClick: false, syntheticOnly: false, deferredTapKey: null, skipDefaultClick: false, fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y };
       this.suppress = null;
       stopEvent(ev);
       return res;
     }
     if (!res?.handled) return null;
-    const takeOver = this.shouldTakeOverLeftHold(button, res) || (button === 0 && !hasTap && hasDbl);
-    this.gesture = { button, key, token: res.token, tap: !!res.tap, silent: false, takeOver, isDoubleClick: false, syntheticOnly: false, deferredTapKey: null, session: res.session || null, fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y };
+    const takeOver = this.shouldTakeOverLeftHold(button, res) || (hasDbl && (button !== 0 || !hasTap));
+    this.gesture = {
+      button, key, token: res.token, tap: !!res.tap, silent: false, takeOver,
+      isDoubleClick: false, syntheticOnly: false,
+      deferredTapKey: hasDbl && hasTap ? key : null,
+      skipDefaultClick: hasDbl && button !== 0 && !hasTap,
+      session: res.session || null, fromPointer: ev.type === 'pointerdown', sawMouse: ev.type === 'mousedown', x, y
+    };
     this.suppress = null;
     if (button !== 0 || res.tap || takeOver) stopEvent(ev);
     return res;
@@ -570,11 +589,18 @@ export class MouseHotkeyManager {
 
     if (gesture.isDoubleClick) {
       this.cancelPendingClick();
-      const dblKey = mouseDblKeyId(0);
-      if (dblKey !== null && this.hotkeys.actions.has(dblKey, 'tap')) {
+      const leftDblKey = gesture.button === 0 ? mouseDblKeyId(0) : null;
+      if (leftDblKey !== null && this.hotkeys.actions.has(leftDblKey, 'tap')) {
         this._dispatching = true;
         try {
-          this.hotkeys.actions.handle({ h5veKeyId: dblKey, pressType: 'tap' }, session);
+          this.hotkeys.actions.handle({ h5veKeyId: leftDblKey, pressType: 'tap' }, session);
+        } finally {
+          this._dispatching = false;
+        }
+      } else if (gesture.key !== null && this.hotkeys.actions.has(gesture.key, 'dbl')) {
+        this._dispatching = true;
+        try {
+          this.hotkeys.actions.handle({ h5veKeyId: gesture.key, pressType: 'dbl' }, session);
         } finally {
           this._dispatching = false;
         }
@@ -594,7 +620,7 @@ export class MouseHotkeyManager {
       video?.removeEventListener?.('play', onExternalState);
       video?.removeEventListener?.('pause', onExternalState);
     };
-    if (!gesture.deferredTapKey) {
+    if (!gesture.deferredTapKey && !gesture.skipDefaultClick && gesture.button === 0) {
       video?.addEventListener?.('play', onExternalState, { once: true });
       video?.addEventListener?.('pause', onExternalState, { once: true });
     }
@@ -603,6 +629,7 @@ export class MouseHotkeyManager {
       if (this.pendingClick?.timer !== timer) return;
       this.pendingClick = null;
       cleanup();
+      if (gesture.skipDefaultClick) return;
       if (gesture.deferredTapKey) {
         this._dispatching = true;
         try {
@@ -612,6 +639,7 @@ export class MouseHotkeyManager {
         }
         return;
       }
+      if (gesture.button !== 0) return;
       // If another extension/script or the site already toggled play/pause during the delay,
       // do NOT toggle again (which would cause stuck-playing / stuck-paused oscillation!).
       if (externallyToggled || (video && !!video.paused !== wasPaused)) return;
@@ -623,7 +651,7 @@ export class MouseHotkeyManager {
       }
     }, SINGLE_CLICK_DELAY);
     timer?.unref?.();
-    this.pendingClick = { time: Date.now(), x, y, session, timer, cleanup };
+    this.pendingClick = { button: gesture.button, time: Date.now(), x, y, session, timer, cleanup };
   }
 
   abortGesture() {
@@ -761,7 +789,7 @@ export class MouseHotkeyManager {
         return;
       }
       if (ev?.type === 'contextmenu' && this.gesture?.button === 2 &&
-          (this.gesture.tap || this.hotkeys.isHoldArmed?.(this.gesture.token))) {
+          (this.gesture.tap || this.gesture.takeOver || this.hotkeys.isHoldArmed?.(this.gesture.token))) {
         stopEvent(ev);
         return;
       }

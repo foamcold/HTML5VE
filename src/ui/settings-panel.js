@@ -6,14 +6,16 @@ import {
   setSetting
 } from '../core/config.js';
 import { appendNodes, clearChildren, containsDeep, h, stopEvent } from '../core/dom.js';
-import { getKeyCode, isModifierOnly, mouseDblKeyId, mouseKeyId } from '../core/keys.js';
+import { getKeyCode, isModifierOnly, isMouseDblKey, mouseDblKeyId, mouseKeyId } from '../core/keys.js';
 import { PANEL_CSS } from './panel.css.js';
 
 export const DEFAULT_HOTKEY_PAGE_SIZE = 10;
-export const HOTKEY_PAGE_SIZES = [5, 10, 15, 20];
+export const HOTKEY_PAGE_SIZES = [5, 10, 15, 20, 25, 30];
 
 const GUARD_EVENTS = ['click', 'auxclick', 'contextmenu', 'dblclick'];
 const DOUBLE_CLICK_CAPTURE_WINDOW = 350;
+const DOUBLE_PRESS_CAPTURE_WINDOW = 320;
+const HOLD_CAPTURE_MS = 450;
 const STATUS_TOAST_MS = 2000;
 const STATUS_TOAST_ERROR_MS = 3200;
 
@@ -26,8 +28,6 @@ export class SettingsPanel {
     this.pendingOpen = false;
     this.hotkeyTableBody = null;
     this.hotkeyStatus = null;
-    this.speedRuleList = null;
-    this.seekRuleList = null;
     this._statusTimer = null;
     this._statusClearTimer = null;
     this.hotkeyPageSize = DEFAULT_HOTKEY_PAGE_SIZE;
@@ -43,8 +43,18 @@ export class SettingsPanel {
     this.boostDiagnostic = null;
 
     this.captureActionId = null;
+    this.capturePendingKey = 0;
     this.capturePendingCode = 0;
     this.capturePendingPhysical = '';
+    this.capturePendingHoldCommitted = false;
+    this.capturePendingDblCommitted = false;
+    this.captureTapCommitted = false;
+    this.captureMouseButton = null;
+    this.captureHoldTimer = null;
+    this.captureDblTimer = null;
+    this.captureDblKey = 0;
+    this.captureDblButton = null;
+    this.captureDblCommittedTap = false;
     this.captureButton = null;
     this.captureCancelButton = null;
     this.captureAddButton = null;
@@ -71,15 +81,9 @@ export class SettingsPanel {
     const speedRule = this.actions.getSpeedRule?.(id);
     if (speedRule) {
       const rate = String(speedRule.rate);
-      if (speedRule.mode === 'hold') {
-        return {
-          label: (MSG.speedRuleHoldActionLabel || 'Hold speed (%sx)').replace('%s', rate),
-          desc: (MSG.speedRuleHoldActionDesc || '').replace('%s', rate)
-        };
-      }
       return {
-        label: (MSG.speedRuleTapActionLabel || 'Set speed (%sx)').replace('%s', rate),
-        desc: (MSG.speedRuleTapActionDesc || '').replace('%s', rate)
+        label: (MSG.speedRuleActionLabel || 'Speed (%sx)').replace('%s', rate),
+        desc: (MSG.speedRuleActionDesc || '').replace(/%s/g, rate)
       };
     }
     const seekRule = this.actions.getSeekRule?.(id);
@@ -137,9 +141,15 @@ export class SettingsPanel {
   getEntrySearchText(entry) {
     const id = entry?.definition?.id || '';
     const info = this.getActionInfo(id);
-    const keys = this.actions.getConfiguredKeys(id);
-    const labels = keys.map(k => this.actions.formatKey(k) || k);
-    return [id, info.label, info.desc, ...keys, ...labels].map(v => String(v ?? '')).join(' ').toLocaleLowerCase();
+    const bindings = this.actions.getConfiguredBindings?.(id) ||
+      this.actions.getConfiguredKeys(id).map(key => ({ key, press: this.actions.getPressType(id) }));
+    const holdLabel = this.ctx.MSG?.hotkeyHoldBadge || 'hold';
+    const dblLabel = this.ctx.MSG?.hotkeyDblBadge || 'double';
+    const labels = bindings.map(b => {
+      const pTag = b.press === 'hold' ? holdLabel : (b.press === 'dbl' ? dblLabel : '');
+      return `${this.actions.formatKey(b.key) || b.key} ${pTag}`;
+    });
+    return [id, info.label, info.desc, ...bindings.map(b => b.key), ...labels].map(v => String(v ?? '')).join(' ').toLocaleLowerCase();
   }
 
   getFilteredHotkeyEntries(query = this.hotkeySearchQuery) {
@@ -207,10 +217,19 @@ export class SettingsPanel {
 
   // ---- Hotkey row rendering & mutations ----
 
-  buildKeyChip(id, key, hold) {
+  buildKeyChip(id, binding) {
     const doc = this.ctx.doc;
     const MSG = this.ctx.MSG;
+    const key = binding && typeof binding === 'object' ? binding.key : binding;
+    const rawPress = binding && typeof binding === 'object' ? binding.press : 'tap';
+    const press = rawPress === 'hold' ? 'hold' : (rawPress === 'dbl' ? 'dbl' : 'tap');
+    const dblVisual = press === 'dbl' || isMouseDblKey(key);
     const label = h(doc, 'span', { className: 'h5-chip-label', text: this.actions.formatKey(key) || String(key) });
+    const tag = press === 'hold'
+      ? h(doc, 'span', { className: 'h5-chip-tag', text: MSG.hotkeyHoldBadge })
+      : (press === 'dbl' && !isMouseDblKey(key)
+          ? h(doc, 'span', { className: 'h5-chip-tag', text: MSG.hotkeyDblBadge })
+          : null);
     const remove = h(doc, 'button', {
       type: 'button',
       className: 'h5-chip-x',
@@ -218,8 +237,9 @@ export class SettingsPanel {
       title: MSG.hotkeyRemoveShortcut,
       'aria-label': `${MSG.hotkeyRemoveShortcut}: ${label.textContent}`
     });
-    remove.addEventListener('click', ev => { ev.stopPropagation(); this.removeShortcut(id, key); });
-    return h(doc, 'span', { className: hold ? 'h5-chip is-hold' : 'h5-chip' }, [label, remove]);
+    remove.addEventListener('click', ev => { ev.stopPropagation(); this.removeShortcut(id, key, press); });
+    const cls = press === 'hold' ? 'h5-chip is-hold' : (dblVisual ? 'h5-chip is-dbl' : 'h5-chip');
+    return h(doc, 'span', { className: cls }, [label, tag, remove]);
   }
 
   buildHotkeyRows(entries = this.getHotkeyPageEntries()) {
@@ -232,15 +252,56 @@ export class SettingsPanel {
       const id = def.id;
       const enabled = this.actions.isEnabled(id);
       const info = this.getActionInfo(id);
-      const keys = this.actions.getConfiguredKeys(id);
-      const hold = this.actions.isHoldAction(id);
+      const bindings = this.actions.getConfiguredBindings?.(id) ||
+        this.actions.getConfiguredKeys(id).map(key => ({ key, press: this.actions.getPressType(id) }));
       const conflict = conflicts.find(c => c.id === id || c.winner === id);
+      const speedRule = this.actions.getSpeedRule?.(id);
+      const seekRule = this.actions.getSeekRule?.(id);
 
       const toggle = h(doc, 'input', {
         type: 'checkbox', className: 'h5-switch', checked: enabled,
         'aria-label': `${MSG.hotkeyEnabled}: ${info.label || id}`
       });
       toggle.addEventListener('change', () => this.toggleAction(id, toggle));
+
+      let titleNodes;
+      if (speedRule) {
+        const spec = SPECS.defaultRate;
+        const rateInput = h(doc, 'input', {
+          type: 'number', className: 'h5-input h5-hk-param', value: speedRule.rate,
+          min: String(spec.min), max: String(spec.max), step: String(spec.step),
+          'aria-label': MSG.speedRuleRateLabel || 'Rate'
+        });
+        rateInput.addEventListener('change', () => {
+          const nextRate = normalizeSetting('defaultRate', rateInput.value, speedRule.rate);
+          rateInput.value = nextRate;
+          this.updateSpeedRule(id, { rate: nextRate }, () => { rateInput.value = speedRule.rate; });
+        });
+        titleNodes = [
+          h(doc, 'span', { className: 'h5-hk-name-text', text: MSG.speedRuleLabelPrefix || 'Speed' }),
+          h(doc, 'span', { className: 'h5-hk-param-wrap' }, [rateInput, h(doc, 'span', { className: 'h5-unit', text: 'x' })])
+        ];
+      } else if (seekRule) {
+        const spec = SPECS.digitPercent;
+        const pctInput = h(doc, 'input', {
+          type: 'number', className: 'h5-input h5-hk-param', value: seekRule.percent,
+          min: String(spec.min), max: String(spec.max), step: String(spec.step),
+          'aria-label': MSG.seekRulePercentLabel || 'Percent'
+        });
+        pctInput.addEventListener('change', () => {
+          const nextPct = normalizeSetting('digitPercent', pctInput.value, seekRule.percent);
+          pctInput.value = nextPct;
+          this.updateSeekRule(id, { percent: nextPct }, () => { pctInput.value = seekRule.percent; });
+        });
+        titleNodes = [
+          h(doc, 'span', { className: 'h5-hk-name-text', text: MSG.seekRuleLabelPrefix || 'Seek to' }),
+          h(doc, 'span', { className: 'h5-hk-param-wrap' }, [pctInput, h(doc, 'span', { className: 'h5-unit', text: '%' })])
+        ];
+      } else {
+        titleNodes = [
+          h(doc, 'span', { className: 'h5-hk-name-text', text: info.label || id, title: info.label || id })
+        ];
+      }
 
       const descText = conflict ? `${info.desc || ''}${info.desc ? ' \u00b7 ' : ''}${MSG.hotkeyConflict}` : (info.desc || '');
       const desc = h(doc, 'div', {
@@ -249,10 +310,7 @@ export class SettingsPanel {
         title: descText
       });
       const main = h(doc, 'div', { className: 'h5-hk-main' }, [
-        h(doc, 'div', { className: 'h5-hk-name' }, [
-          h(doc, 'span', { className: 'h5-hk-name-text', text: info.label || id, title: info.label || id }),
-          h(doc, 'span', { className: hold ? 'h5-badge is-hold' : 'h5-badge', text: hold ? MSG.hotkeyHoldBadge : MSG.hotkeyTapBadge })
-        ]),
+        h(doc, 'div', { className: 'h5-hk-name' }, titleNodes),
         desc
       ]);
 
@@ -271,8 +329,8 @@ export class SettingsPanel {
       cancelBtn.addEventListener('click', () => this.cancelCapture());
 
       const keyCell = h(doc, 'div', { className: 'h5-hk-keys' },
-        keys.length
-          ? keys.map(k => this.buildKeyChip(id, k, hold))
+        bindings.length
+          ? bindings.map(b => this.buildKeyChip(id, b))
           : [h(doc, 'span', { className: 'h5-hk-desc', text: enabled ? MSG.hotkeyUnassigned : MSG.hotkeyDisabled })]
       );
       const addBtn = h(doc, 'button', {
@@ -282,8 +340,6 @@ export class SettingsPanel {
       addBtn.addEventListener('click', () => this.startCapture(id, recordBtn, cancelBtn, { append: true, addButton: addBtn }));
       appendNodes(keyCell, [addBtn, recordBtn, cancelBtn]);
 
-      const speedRule = this.actions.getSpeedRule?.(id);
-      const seekRule = this.actions.getSeekRule?.(id);
       const customRule = (speedRule && !speedRule.isDefault) ? 'speed' : ((seekRule && !seekRule.isDefault) ? 'seek' : null);
       const opBtn = customRule
         ? h(doc, 'button', {
@@ -324,167 +380,24 @@ export class SettingsPanel {
     if (this.hotkeyNextButton) this.hotkeyNextButton.disabled = this.hotkeyPage >= pageCount;
   }
 
-  renderSpeedRules() {
-    if (!this.speedRuleList) return;
-    const doc = this.ctx.doc;
-    const MSG = this.ctx.MSG;
-    const rules = this.actions.getSpeedRules?.() || [];
-    const spec = SPECS.defaultRate;
-    const rows = rules.map(rule => {
-      const id = rule.id;
-      const hold = rule.mode === 'hold';
-      const info = this.getActionInfo(id);
-      const toggle = h(doc, 'input', {
-        type: 'checkbox', className: 'h5-switch', checked: rule.enabled,
-        'aria-label': `${MSG.hotkeyEnabled}: ${info.label || id}`
-      });
-      toggle.addEventListener('change', () => this.toggleAction(id, toggle));
-
-      const optHold = h(doc, 'option', { value: 'hold', text: MSG.speedRuleModeHold || MSG.hotkeyHoldBadge });
-      const optTap = h(doc, 'option', { value: 'tap', text: MSG.speedRuleModeTap || MSG.hotkeyTapBadge });
-      if (hold) optHold.selected = true;
-      else optTap.selected = true;
-      const modeSelect = h(doc, 'select', {
-        className: hold ? 'h5-select h5-sr-mode is-hold' : 'h5-select h5-sr-mode',
-        'aria-label': MSG.speedRuleModeLabel || 'Mode'
-      }, [optHold, optTap]);
-      modeSelect.value = rule.mode;
-      modeSelect.addEventListener('change', () => {
-        this.updateSpeedRule(id, { mode: modeSelect.value }, () => { modeSelect.value = rule.mode; });
-      });
-
-      const rateInput = h(doc, 'input', {
-        type: 'number', className: 'h5-input h5-sr-rate', value: rule.rate,
-        min: String(spec.min), max: String(spec.max), step: String(spec.step),
-        'aria-label': MSG.speedRuleRateLabel || 'Rate'
-      });
-      rateInput.addEventListener('change', () => {
-        const nextRate = normalizeSetting('defaultRate', rateInput.value, rule.rate);
-        rateInput.value = nextRate;
-        this.updateSpeedRule(id, { rate: nextRate }, () => { rateInput.value = rule.rate; });
-      });
-
-      const recordBtn = h(doc, 'button', {
-        type: 'button', className: 'h5-chip is-recording', text: MSG.hotkeyRecording,
-        title: MSG.hotkeyRecording, 'aria-label': `${MSG.hotkeyRecording}: ${info.label || id}`
-      });
-      recordBtn.style.display = 'none';
-      recordBtn.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); });
-
-      const cancelBtn = h(doc, 'button', {
-        type: 'button', className: 'h5-btn is-danger', text: MSG.hotkeyCancel,
-        title: MSG.hotkeyRecordingCancel || MSG.hotkeyCancel
-      });
-      cancelBtn.style.display = 'none';
-      cancelBtn.addEventListener('click', () => this.cancelCapture());
-
-      const keyCell = h(doc, 'div', { className: 'h5-hk-keys' },
-        rule.keys.length
-          ? rule.keys.map(k => this.buildKeyChip(id, k, hold))
-          : [h(doc, 'span', { className: 'h5-hk-desc', text: rule.enabled ? MSG.hotkeyUnassigned : MSG.hotkeyDisabled })]
-      );
-      const addBtn = h(doc, 'button', {
-        type: 'button', className: 'h5-btn', text: '+',
-        title: MSG.hotkeyAddShortcutTitle, 'aria-label': `${MSG.hotkeyAddShortcut}: ${info.label || id}`
-      });
-      addBtn.addEventListener('click', () => this.startCapture(id, recordBtn, cancelBtn, { append: true, addButton: addBtn }));
-      appendNodes(keyCell, [addBtn, recordBtn, cancelBtn]);
-
-      const delBtn = h(doc, 'button', {
-        type: 'button', className: 'h5-btn is-danger', text: MSG.speedRuleDelete || 'Delete',
-        title: `${MSG.speedRuleDelete || 'Delete'}: ${info.label || id}`
-      });
-      delBtn.addEventListener('click', () => this.removeSpeedRule(id));
-
-      return h(doc, 'div', { className: rule.enabled ? 'h5-sr-row' : 'h5-sr-row is-off' }, [
-        h(doc, 'div', { className: 'h5-hk-toggle' }, toggle),
-        modeSelect,
-        h(doc, 'div', { className: 'h5-sr-rate-wrap' }, [rateInput, h(doc, 'span', { className: 'h5-unit', text: 'x' })]),
-        keyCell,
-        h(doc, 'div', { className: 'h5-sr-ops' }, delBtn)
-      ]);
-    });
-    clearChildren(this.speedRuleList);
-    appendNodes(this.speedRuleList, rows.length ? rows : [
-      h(doc, 'div', { className: 'h5-hk-empty', text: MSG.speedRuleEmpty })
-    ]);
-  }
-
-  renderSeekRules() {
-    if (!this.seekRuleList) return;
-    const doc = this.ctx.doc;
-    const MSG = this.ctx.MSG;
-    const rules = this.actions.getSeekRules?.() || [];
-    const spec = SPECS.digitPercent;
-    const rows = rules.map(rule => {
-      const id = rule.id;
-      const info = this.getActionInfo(id);
-      const toggle = h(doc, 'input', {
-        type: 'checkbox', className: 'h5-switch', checked: rule.enabled,
-        'aria-label': `${MSG.hotkeyEnabled}: ${info.label || id}`
-      });
-      toggle.addEventListener('change', () => this.toggleAction(id, toggle));
-
-      const pctInput = h(doc, 'input', {
-        type: 'number', className: 'h5-input h5-sr-percent', value: rule.percent,
-        min: String(spec.min), max: String(spec.max), step: String(spec.step),
-        'aria-label': MSG.seekRulePercentLabel || 'Percent'
-      });
-      pctInput.addEventListener('change', () => {
-        const nextPct = normalizeSetting('digitPercent', pctInput.value, rule.percent);
-        pctInput.value = nextPct;
-        this.updateSeekRule(id, { percent: nextPct }, () => { pctInput.value = rule.percent; });
-      });
-
-      const recordBtn = h(doc, 'button', {
-        type: 'button', className: 'h5-chip is-recording', text: MSG.hotkeyRecording,
-        title: MSG.hotkeyRecording, 'aria-label': `${MSG.hotkeyRecording}: ${info.label || id}`
-      });
-      recordBtn.style.display = 'none';
-      recordBtn.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); });
-
-      const cancelBtn = h(doc, 'button', {
-        type: 'button', className: 'h5-btn is-danger', text: MSG.hotkeyCancel,
-        title: MSG.hotkeyRecordingCancel || MSG.hotkeyCancel
-      });
-      cancelBtn.style.display = 'none';
-      cancelBtn.addEventListener('click', () => this.cancelCapture());
-
-      const keyCell = h(doc, 'div', { className: 'h5-hk-keys' },
-        rule.keys.length
-          ? rule.keys.map(k => this.buildKeyChip(id, k, false))
-          : [h(doc, 'span', { className: 'h5-hk-desc', text: rule.enabled ? MSG.hotkeyUnassigned : MSG.hotkeyDisabled })]
-      );
-      const addBtn = h(doc, 'button', {
-        type: 'button', className: 'h5-btn', text: '+',
-        title: MSG.hotkeyAddShortcutTitle, 'aria-label': `${MSG.hotkeyAddShortcut}: ${info.label || id}`
-      });
-      addBtn.addEventListener('click', () => this.startCapture(id, recordBtn, cancelBtn, { append: true, addButton: addBtn }));
-      appendNodes(keyCell, [addBtn, recordBtn, cancelBtn]);
-
-      const delBtn = h(doc, 'button', {
-        type: 'button', className: 'h5-btn is-danger', text: MSG.speedRuleDelete || 'Delete',
-        title: `${MSG.speedRuleDelete || 'Delete'}: ${info.label || id}`
-      });
-      delBtn.addEventListener('click', () => this.removeSeekRule(id));
-
-      return h(doc, 'div', { className: rule.enabled ? 'h5-sr-row h5-seek-row' : 'h5-sr-row h5-seek-row is-off' }, [
-        h(doc, 'div', { className: 'h5-hk-toggle' }, toggle),
-        h(doc, 'div', { className: 'h5-sr-rate-wrap' }, [pctInput, h(doc, 'span', { className: 'h5-unit', text: '%' })]),
-        keyCell,
-        h(doc, 'div', { className: 'h5-sr-ops' }, delBtn)
-      ]);
-    });
-    clearChildren(this.seekRuleList);
-    appendNodes(this.seekRuleList, rows.length ? rows : [
-      h(doc, 'div', { className: 'h5-hk-empty', text: MSG.seekRuleEmpty })
-    ]);
-  }
-
   renderAllRuleViews() {
     this.renderHotkeyRows();
-    this.renderSpeedRules();
-    this.renderSeekRules();
+  }
+
+  revealActionRow(id) {
+    if (!id) return;
+    let filtered = this.getFilteredHotkeyEntries();
+    let idx = filtered.findIndex(e => e.definition?.id === id);
+    if (idx < 0 && this.hotkeySearchQuery) {
+      this.hotkeySearchQuery = '';
+      if (this.hotkeySearchInput) this.hotkeySearchInput.value = '';
+      filtered = this.getFilteredHotkeyEntries();
+      idx = filtered.findIndex(e => e.definition?.id === id);
+    }
+    if (idx >= 0) {
+      this.hotkeyPage = Math.floor(idx / Math.max(1, this.hotkeyPageSize)) + 1;
+    }
+    this.renderAllRuleViews();
   }
 
   runMutation(fn, onFail) {
@@ -508,12 +421,14 @@ export class SettingsPanel {
     this.runMutation(() => this.actions.setEnabled(id, checkbox.checked), () => { checkbox.checked = this.actions.isEnabled(id); });
   }
 
-  addSpeedRule(mode = 'tap', rate = mode === 'hold' ? 3 : 2) {
+  addSpeedRule(rateOrMode = 2, maybeRate) {
+    const rate = typeof rateOrMode === 'string' ? (maybeRate ?? 2) : rateOrMode;
     let created = null;
     this.runMutation(() => {
-      created = this.actions.addSpeedRule?.({ mode, rate });
+      created = this.actions.addSpeedRule?.({ mode: 'tap', rate });
       return !!created;
     });
+    if (created) this.revealActionRow(created.id);
     return created;
   }
 
@@ -539,6 +454,7 @@ export class SettingsPanel {
       created = this.actions.addSeekRule?.({ percent });
       return !!created;
     });
+    if (created) this.revealActionRow(created.id);
     return created;
   }
 
@@ -558,7 +474,7 @@ export class SettingsPanel {
     this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
   }
 
-  removeShortcut(id, key) { this.runMutation(() => this.actions.removeBinding(id, key)); }
+  removeShortcut(id, key, press = null) { this.runMutation(() => this.actions.removeBinding(id, key, press)); }
   resetAction(id) { this.runMutation(() => this.actions.resetAction(id)); }
 
   resetAllHotkeys() {
@@ -569,7 +485,7 @@ export class SettingsPanel {
     this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
   }
 
-  // ---- Shortcut capture ----
+  // ---- Shortcut capture (tap vs hold detected live on key/mouse hold duration) ----
 
   toggleCaptureListeners(add) {
     const op = add ? 'addEventListener' : 'removeEventListener';
@@ -592,13 +508,23 @@ export class SettingsPanel {
     }
     this.captureAppend = !!append;
     this.captureActionId = id;
+    this.capturePendingKey = 0;
     this.capturePendingCode = 0;
     this.capturePendingPhysical = '';
+    this.capturePendingHoldCommitted = false;
+    this.capturePendingDblCommitted = false;
+    this.captureTapCommitted = false;
+    this.captureMouseButton = null;
+    this.captureDblKey = 0;
+    this.captureDblButton = null;
+    this.captureDblCommittedTap = false;
     this.captureButton = keyBtn;
     this.captureCancelButton = cancelBtn;
     this.captureAddButton = addButton;
-    this.captureRow = keyBtn.closest?.('.h5-hk-row, .h5-sr-row') || null;
-    this.capturePrevious = { hadCustom: this.actions.hasCustomBinding(id), keys: this.actions.getConfiguredKeys(id) };
+    this.captureRow = keyBtn.closest?.('.h5-hk-row') || null;
+    const prevBindings = this.actions.getConfiguredBindings?.(id) ||
+      this.actions.getConfiguredKeys(id).map(key => ({ key, press: this.actions.getPressType(id) }));
+    this.capturePrevious = { hadCustom: this.actions.hasCustomBinding(id), bindings: prevBindings };
     this.captureChanged = false;
     this.ctx.currentSession?.resetTemporarySpeed?.();
     this.ctx.hotkeyCaptureActive = true;
@@ -606,6 +532,7 @@ export class SettingsPanel {
     this.captureRow?.classList?.add('is-capturing-row');
     try { this.ctx.win?.getSelection?.()?.removeAllRanges?.(); } catch {}
     this.toggleCaptureListeners(true);
+    keyBtn.classList.remove('is-hold', 'is-dbl');
     keyBtn.classList.add('recording');
     keyBtn.textContent = this.ctx.MSG.hotkeyRecording;
     keyBtn.style.display = 'inline-flex';
@@ -615,23 +542,49 @@ export class SettingsPanel {
     this.setHotkeyStatus(this.ctx.MSG.hotkeyRecording, false, { sticky: true });
   }
 
-  clearLeftClickCapture() {
+  clearCaptureTimers() {
+    if (this.captureHoldTimer) {
+      clearTimeout(this.captureHoldTimer);
+      this.captureHoldTimer = null;
+    }
+    if (this.captureDblTimer) {
+      clearTimeout(this.captureDblTimer);
+      this.captureDblTimer = null;
+    }
     if (this.captureLeftClickTimer) {
       clearTimeout(this.captureLeftClickTimer);
       this.captureLeftClickTimer = null;
     }
   }
 
+  clearLeftClickCapture() { this.clearCaptureTimers(); }
+
+  restoreCaptureBindings() {
+    if (!this.captureActionId || !this.captureChanged) return;
+    const prev = this.capturePrevious;
+    this.actions.setBindings(this.captureActionId, prev?.hadCustom ? prev.bindings : null);
+    this.actions.saveToStorage(this.ctx.GM);
+    this.captureChanged = false;
+  }
+
   finishCapture(message = '') {
     if (!this.captureActionId) return;
-    this.clearLeftClickCapture();
+    this.clearCaptureTimers();
     this.toggleCaptureListeners(false);
     this.ctx.hotkeyCaptureActive = false;
     this.sidebar?.classList?.remove('is-capturing');
     this.captureRow?.classList?.remove('is-capturing-row');
     this.captureActionId = null;
+    this.capturePendingKey = 0;
     this.capturePendingCode = 0;
     this.capturePendingPhysical = '';
+    this.capturePendingHoldCommitted = false;
+    this.capturePendingDblCommitted = false;
+    this.captureTapCommitted = false;
+    this.captureMouseButton = null;
+    this.captureDblKey = 0;
+    this.captureDblButton = null;
+    this.captureDblCommittedTap = false;
     this.captureButton = this.captureCancelButton = this.captureAddButton = this.captureRow = this.capturePrevious = null;
     this.captureAppend = this.captureChanged = false;
     if (this.hotkeySearchInput && this.hotkeySearchInput.value !== this.hotkeySearchQuery) {
@@ -642,57 +595,154 @@ export class SettingsPanel {
   }
 
   cancelCapture() {
-    if (this.captureActionId && this.captureChanged) {
-      const prev = this.capturePrevious;
-      this.actions.setBindings(this.captureActionId, prev?.hadCustom ? prev.keys : null);
-      this.actions.saveToStorage(this.ctx.GM);
-    }
+    this.restoreCaptureBindings();
     this.finishCapture(this.ctx.MSG.hotkeyCaptureCancelled);
   }
 
-  commitCapturedKey(key) {
+  commitCapturedKey(key, press = 'tap', { silentError = false, replacePrevious = false } = {}) {
     if (!this.captureActionId) return false;
     const id = this.captureActionId;
-    const press = this.actions.getPressType(id);
+    const targetPress = press === 'hold' ? 'hold' : (press === 'dbl' ? 'dbl' : 'tap');
+    if (replacePrevious && this.capturePrevious) {
+      this.actions.setBindings(id, this.capturePrevious.hadCustom ? this.capturePrevious.bindings : null);
+    }
     let ok;
     if (this.captureAppend) {
-      ok = this.actions.addBinding(id, key);
+      ok = this.actions.addBinding(id, key, targetPress);
     } else {
-      const kept = this.actions.getConfiguredKeys(id).filter(k => {
-        if (k === key) return false;
-        const owner = this.actions.getActionIdForKey(k, press);
+      const kept = (this.actions.getConfiguredBindings?.(id) || []).filter(b => {
+        if (b.key === key && b.press === targetPress) return false;
+        const owner = this.actions.getActionIdForKey(b.key, b.press);
         return !!owner && owner !== id;
       });
-      ok = this.actions.setBindings(id, kept.concat(key));
+      ok = this.actions.setBindings(id, kept.concat({ key, press: targetPress }));
     }
     if (!ok) {
-      const err = this.actions.getLastError();
-      this.setHotkeyStatus(err?.type === 'conflict' ? this.ctx.MSG.hotkeyConflict : this.ctx.MSG.hotkeyInvalid, true);
+      if (replacePrevious) this.captureChanged = false;
+      if (!silentError) {
+        const err = this.actions.getLastError();
+        this.setHotkeyStatus(err?.type === 'conflict' ? this.ctx.MSG.hotkeyConflict : this.ctx.MSG.hotkeyInvalid, true);
+      }
       return false;
     }
     this.captureChanged = true;
     this.actions.saveToStorage(this.ctx.GM);
-    this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
+    if (!silentError) this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
     return true;
+  }
+
+  _captureLabel(tpl, fallback, key) {
+    const name = this.actions.formatKey(key) || String(key);
+    return (tpl || fallback).replace('%s', name);
+  }
+
+  _resetPendingKeyInput() {
+    this.capturePendingKey = 0;
+    this.capturePendingCode = 0;
+    this.capturePendingPhysical = '';
+    this.capturePendingHoldCommitted = false;
+    this.capturePendingDblCommitted = false;
+    this.captureTapCommitted = false;
+    this.captureMouseButton = null;
   }
 
   onCaptureKeyDown(ev) {
     if (!this.captureActionId) return;
     stopEvent(ev);
-    this.clearLeftClickCapture();
-    if (ev.repeat || this.capturePendingCode) return;
+    if (ev.repeat || this.capturePendingKey || this.capturePendingCode) return;
     const code = getKeyCode(ev);
     if (!code || isModifierOnly(ev, code)) {
       this.setHotkeyStatus(this.ctx.MSG.hotkeyInvalid, true);
       return;
     }
     const key = this.actions.keyId(ev);
-    if (!this.commitCapturedKey(key)) return;
+    const MSG = this.ctx.MSG;
+
+    // Second quick press of the same keyboard key within DOUBLE_PRESS_CAPTURE_WINDOW binds double-press!
+    if (this.captureDblTimer && this.captureDblButton === null && this.captureDblKey === key) {
+      clearTimeout(this.captureDblTimer);
+      this.captureDblTimer = null;
+      const hadTap = this.captureDblCommittedTap;
+      this.captureDblKey = 0;
+      this.captureDblCommittedTap = false;
+      this.capturePendingKey = key;
+      this.capturePendingCode = code;
+      this.capturePendingPhysical = typeof ev.code === 'string' ? ev.code : '';
+      this.capturePendingHoldCommitted = false;
+      this.capturePendingDblCommitted = false;
+      if (this.commitCapturedKey(key, 'dbl', { silentError: false, replacePrevious: hadTap })) {
+        this.capturePendingDblCommitted = true;
+        if (this.captureButton) {
+          this.captureButton.classList.remove('is-hold');
+          this.captureButton.classList.add('is-dbl');
+          this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingDblReady, '%s [Double]', key);
+        }
+      } else {
+        this.restoreCaptureBindings();
+        this._resetPendingKeyInput();
+        if (this.captureButton) {
+          this.captureButton.classList.remove('is-hold', 'is-dbl');
+          this.captureButton.textContent = MSG.hotkeyRecording;
+        }
+      }
+      return;
+    }
+
+    if (this.captureDblTimer) {
+      clearTimeout(this.captureDblTimer);
+      this.captureDblTimer = null;
+      this.captureDblKey = 0;
+      this.captureDblButton = null;
+      if (this.captureDblCommittedTap) {
+        this.restoreCaptureBindings();
+        this.captureDblCommittedTap = false;
+      }
+    }
+    this.clearCaptureTimers();
+
+    this.capturePendingKey = key;
     this.capturePendingCode = code;
     this.capturePendingPhysical = typeof ev.code === 'string' ? ev.code : '';
-    if (this.captureButton) {
-      this.captureButton.textContent = `${this.actions.formatKey(key)} (${this.ctx.MSG.hotkeyRelease})`;
+    this.capturePendingHoldCommitted = false;
+    this.capturePendingDblCommitted = false;
+    this.captureTapCommitted = this.commitCapturedKey(key, 'tap', { silentError: true });
+
+    const tapErr = !this.captureTapCommitted ? this.actions.getLastError() : null;
+    if (!this.captureTapCommitted && tapErr?.type !== 'conflict') {
+      this.setHotkeyStatus(MSG.hotkeyInvalid, true);
+      this._resetPendingKeyInput();
+      return;
     }
+
+    if (this.captureButton) {
+      this.captureButton.classList.remove('is-hold', 'is-dbl');
+      this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingTapOrHold, '%s', key);
+    }
+    if (!this.captureTapCommitted && tapErr?.type === 'conflict') {
+      this.setHotkeyStatus(this._captureLabel(MSG.hotkeyHoldPromptOnTapConflict, '%s', key), false, { sticky: true });
+    }
+
+    this.captureHoldTimer = setTimeout(() => {
+      this.captureHoldTimer = null;
+      if (!this.captureActionId || this.capturePendingKey !== key) return;
+      const ok = this.commitCapturedKey(key, 'hold', { silentError: false, replacePrevious: this.captureTapCommitted });
+      if (ok) {
+        this.capturePendingHoldCommitted = true;
+        if (this.captureButton) {
+          this.captureButton.classList.remove('is-dbl');
+          this.captureButton.classList.add('is-hold');
+          this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingHoldReady, '%s [Hold]', key);
+        }
+      } else {
+        this.restoreCaptureBindings();
+        this.captureTapCommitted = false;
+        if (this.captureButton) {
+          this.captureButton.classList.remove('is-hold', 'is-dbl');
+          this.captureButton.textContent = MSG.hotkeyRecording;
+        }
+      }
+    }, HOLD_CAPTURE_MS);
+    this.captureHoldTimer?.unref?.();
   }
 
   onCaptureKeyPress(ev) { if (this.captureActionId) stopEvent(ev); }
@@ -700,10 +750,51 @@ export class SettingsPanel {
   onCaptureKeyUp(ev) {
     if (!this.captureActionId) return;
     stopEvent(ev);
-    if ((this.capturePendingCode && getKeyCode(ev) === this.capturePendingCode) ||
-        (this.capturePendingPhysical && ev.code === this.capturePendingPhysical)) {
-      this.finishCapture(this.ctx.MSG.hotkeySaved);
+    const match = (this.capturePendingCode && getKeyCode(ev) === this.capturePendingCode) ||
+      (this.capturePendingPhysical && ev.code === this.capturePendingPhysical);
+    if (!match) return;
+    if (this.captureHoldTimer) {
+      clearTimeout(this.captureHoldTimer);
+      this.captureHoldTimer = null;
     }
+    const MSG = this.ctx.MSG;
+    if (this.capturePendingHoldCommitted || this.capturePendingDblCommitted) {
+      this._resetPendingKeyInput();
+      this.finishCapture(MSG.hotkeySaved);
+      return;
+    }
+    const key = this.capturePendingKey;
+    const tapCommitted = this.captureTapCommitted;
+    this._resetPendingKeyInput();
+    this.captureDblKey = key;
+    this.captureDblButton = null;
+    this.captureDblCommittedTap = tapCommitted;
+    if (this.captureButton) {
+      this.captureButton.classList.remove('is-hold', 'is-dbl');
+      this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingDblWait, '%s', key);
+    }
+    this.setHotkeyStatus(
+      this._captureLabel(tapCommitted ? MSG.hotkeyRecordingDblWait : MSG.hotkeyRecordingDblConflictPending, '%s', key),
+      false,
+      { sticky: true }
+    );
+    this.captureDblTimer = setTimeout(() => {
+      this.captureDblTimer = null;
+      this.captureDblKey = 0;
+      const hadTap = this.captureDblCommittedTap;
+      this.captureDblCommittedTap = false;
+      if (!this.captureActionId) return;
+      if (hadTap) {
+        this.finishCapture(MSG.hotkeySaved);
+      } else {
+        if (this.captureButton) {
+          this.captureButton.classList.remove('is-hold', 'is-dbl');
+          this.captureButton.textContent = MSG.hotkeyRecording;
+        }
+        this.setHotkeyStatus(MSG.hotkeyConflict, true);
+      }
+    }, DOUBLE_PRESS_CAPTURE_WINDOW);
+    this.captureDblTimer?.unref?.();
   }
 
   isCaptureEscapeControl(target) {
@@ -738,41 +829,73 @@ export class SettingsPanel {
       return;
     }
 
-    // For tap actions, left click waits briefly so a second click anywhere in the capture area records Double-Click Left.
-    if (button === 0 && !this.actions.isHoldAction(this.captureActionId)) {
-      this.guardCaptureClick();
-      if (this.captureLeftClickTimer) {
-        this.clearLeftClickCapture();
-        const dblKey = mouseDblKeyId(0);
-        if (this.commitCapturedKey(dblKey)) {
-          this.finishCapture(this.ctx.MSG.hotkeySaved);
-        } else if (this.captureButton) {
-          this.captureButton.textContent = this.ctx.MSG.hotkeyRecording;
-        }
-        return;
+    this.guardCaptureClick();
+    const MSG = this.ctx.MSG;
+    // Second click of the SAME mouse button within double-click window captures double-click!
+    const waitingDbl = (button === 0 && this.captureLeftClickTimer) ||
+      (this.captureDblTimer && this.captureDblButton === button);
+    if (waitingDbl) {
+      this.clearCaptureTimers();
+      this.captureDblKey = 0;
+      this.captureDblButton = null;
+      this.captureDblCommittedTap = false;
+      this._resetPendingKeyInput();
+      const ok = button === 0
+        ? this.commitCapturedKey(mouseDblKeyId(0), 'tap')
+        : this.commitCapturedKey(key, 'dbl');
+      if (ok) {
+        this.finishCapture(MSG.hotkeySaved);
+      } else if (this.captureButton) {
+        this.captureButton.classList.remove('is-hold', 'is-dbl');
+        this.captureButton.textContent = MSG.hotkeyRecording;
       }
-      if (this.captureButton) {
-        this.captureButton.textContent = this.ctx.MSG.hotkeyRecordingDoubleClick || this.ctx.MSG.hotkeyRecording;
-      }
-      this.setHotkeyStatus(this.ctx.MSG.hotkeyLeftClickPending || this.ctx.MSG.hotkeyRecording, false, { sticky: true });
-      this.captureLeftClickTimer = setTimeout(() => {
-        this.captureLeftClickTimer = null;
-        if (!this.captureActionId) return;
-        if (this.commitCapturedKey(key)) {
-          this.finishCapture(this.ctx.MSG.hotkeySaved);
-        } else if (this.captureButton) {
-          this.captureButton.textContent = this.ctx.MSG.hotkeyRecording;
-        }
-      }, DOUBLE_CLICK_CAPTURE_WINDOW);
-      this.captureLeftClickTimer?.unref?.();
       return;
     }
 
-    this.clearLeftClickCapture();
-    this.guardCaptureClick();
-    if (this.commitCapturedKey(key)) {
-      this.finishCapture(this.ctx.MSG.hotkeySaved);
+    if (this.captureDblTimer) {
+      clearTimeout(this.captureDblTimer);
+      this.captureDblTimer = null;
+      this.captureDblKey = 0;
+      this.captureDblButton = null;
+      if (this.captureDblCommittedTap) {
+        this.restoreCaptureBindings();
+        this.captureDblCommittedTap = false;
+      }
     }
+
+    if (this.captureMouseButton !== null) return;
+    this.clearCaptureTimers();
+    this.captureMouseButton = button;
+    this.capturePendingKey = key;
+    this.capturePendingHoldCommitted = false;
+    this.capturePendingDblCommitted = false;
+
+    if (this.captureButton) {
+      this.captureButton.classList.remove('is-hold', 'is-dbl');
+      this.captureButton.textContent = button === 0
+        ? (MSG.hotkeyRecordingLeftAny || MSG.hotkeyRecording)
+        : this._captureLabel(MSG.hotkeyRecordingTapOrHold, '%s', key);
+    }
+
+    this.captureHoldTimer = setTimeout(() => {
+      this.captureHoldTimer = null;
+      if (!this.captureActionId || this.captureMouseButton !== button) return;
+      if (this.commitCapturedKey(key, 'hold')) {
+        this.capturePendingHoldCommitted = true;
+        if (this.captureButton) {
+          this.captureButton.classList.remove('is-dbl');
+          this.captureButton.classList.add('is-hold');
+          this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingHoldReady, '%s [Hold]', key);
+        }
+      } else {
+        this._resetPendingKeyInput();
+        if (this.captureButton) {
+          this.captureButton.classList.remove('is-hold', 'is-dbl');
+          this.captureButton.textContent = MSG.hotkeyRecording;
+        }
+      }
+    }, HOLD_CAPTURE_MS);
+    this.captureHoldTimer?.unref?.();
   }
 
   guardCaptureClick() {
@@ -797,7 +920,63 @@ export class SettingsPanel {
   }
 
   onCaptureMouseUp(ev) {
-    if (this.captureActionId && !this.isCaptureEscapeControl(ev?.target)) stopEvent(ev);
+    if (!this.captureActionId || this.isCaptureEscapeControl(ev?.target)) return;
+    stopEvent(ev);
+    const button = Number(ev?.button);
+    if (this.captureMouseButton === null || button !== this.captureMouseButton) return;
+    const key = this.capturePendingKey;
+    const holdCommitted = this.capturePendingHoldCommitted;
+    if (this.captureHoldTimer) {
+      clearTimeout(this.captureHoldTimer);
+      this.captureHoldTimer = null;
+    }
+    this._resetPendingKeyInput();
+    if (holdCommitted) {
+      this.finishCapture(this.ctx.MSG.hotkeySaved);
+      return;
+    }
+    const MSG = this.ctx.MSG;
+    if (button === 0) {
+      if (this.captureButton) {
+        this.captureButton.classList.remove('is-hold', 'is-dbl');
+        this.captureButton.textContent = MSG.hotkeyRecordingDoubleClick || MSG.hotkeyRecording;
+      }
+      this.setHotkeyStatus(MSG.hotkeyLeftClickPending || MSG.hotkeyRecording, false, { sticky: true });
+      this.captureLeftClickTimer = setTimeout(() => {
+        this.captureLeftClickTimer = null;
+        if (!this.captureActionId) return;
+        if (this.commitCapturedKey(key, 'tap')) {
+          this.finishCapture(MSG.hotkeySaved);
+        } else if (this.captureButton) {
+          this.captureButton.classList.remove('is-hold', 'is-dbl');
+          this.captureButton.textContent = MSG.hotkeyRecording;
+        }
+      }, DOUBLE_CLICK_CAPTURE_WINDOW);
+      this.captureLeftClickTimer?.unref?.();
+      return;
+    }
+    this.captureDblKey = key;
+    this.captureDblButton = button;
+    this.captureDblCommittedTap = false;
+    if (this.captureButton) {
+      this.captureButton.classList.remove('is-hold', 'is-dbl');
+      this.captureButton.textContent = this._captureLabel(MSG.hotkeyRecordingDblWait, '%s', key);
+    }
+    this.setHotkeyStatus(this._captureLabel(MSG.hotkeyRecordingDblWait, '%s', key), false, { sticky: true });
+    this.captureDblTimer = setTimeout(() => {
+      this.captureDblTimer = null;
+      this.captureDblKey = 0;
+      this.captureDblButton = null;
+      this.captureDblCommittedTap = false;
+      if (!this.captureActionId) return;
+      if (this.commitCapturedKey(key, 'tap')) {
+        this.finishCapture(MSG.hotkeySaved);
+      } else if (this.captureButton) {
+        this.captureButton.classList.remove('is-hold', 'is-dbl');
+        this.captureButton.textContent = MSG.hotkeyRecording;
+      }
+    }, DOUBLE_PRESS_CAPTURE_WINDOW);
+    this.captureDblTimer?.unref?.();
   }
   onCaptureContextMenu(ev) {
     if (this.captureActionId && !this.isCaptureEscapeControl(ev?.target)) stopEvent(ev);
@@ -839,10 +1018,11 @@ export class SettingsPanel {
     const GM = this.ctx.GM;
 
     const text = (tag, className, content) => h(doc, tag, { className, text: content });
-    const row = (label, desc, controls, cls = '') => h(doc, 'div', { className: cls ? `h5-row ${cls}` : 'h5-row' }, [
+    const row = (label, desc, controls, cls = '', extraDesc = null) => h(doc, 'div', { className: cls ? `h5-row ${cls}` : 'h5-row' }, [
       h(doc, 'div', { className: 'h5-row-text' }, [
         text('span', 'h5-row-label', label),
-        desc ? text('span', 'h5-row-desc', desc) : null
+        desc ? text('span', 'h5-row-desc', desc) : null,
+        extraDesc
       ]),
       h(doc, 'div', { className: 'h5-row-control' }, controls)
     ]);
@@ -853,7 +1033,7 @@ export class SettingsPanel {
       ]),
       h(doc, 'div', { className: bodyCls }, children)
     ]);
-    const numRow = (id, specName, label, desc, unitText, onCommit) => {
+    const numRow = (id, specName, label, desc, unitText, onCommit, extraDesc = null) => {
       const spec = SPECS[specName];
       const input = h(doc, 'input', {
         type: 'number', id, className: 'h5-input', value: getSetting(GM, specName),
@@ -865,7 +1045,7 @@ export class SettingsPanel {
         setSetting(GM, specName, val);
         onCommit?.(val);
       });
-      return row(label, desc, [input, text('span', 'h5-unit', unitText)]);
+      return row(label, desc, [input, text('span', 'h5-unit', unitText)], '', extraDesc);
     };
     const switchRow = (id, key, label, desc, onCommit) => {
       const box = h(doc, 'input', {
@@ -883,27 +1063,9 @@ export class SettingsPanel {
     const playbackCard = card(MSG.settingsPlayback, null, [
       numRow('input-default-rate', 'defaultRate', MSG.defaultRateLabel, MSG.defaultRateHint, 'x', () => this.ctx.currentSession?.applyDefaultRate?.()),
       switchRow('checkbox-remember-rate', 'rememberRate', MSG.rememberRate, MSG.rememberRateHint, on => { if (on) this.ctx.currentSession?.restoreRememberedRate?.(0); }),
-      numRow('input-volume-limit', 'volumeLimit', MSG.volumeLimitLabel, MSG.volumeLimitHint, '%', () => this.ctx.currentSession?.applyVolumeLimit?.()),
-      switchRow('checkbox-remember-volume', 'rememberVolume', MSG.rememberVolume, null, on => { if (on) this.ctx.currentSession?.restoreRememberedVolume?.(0); }),
-      this.boostDiagnostic
+      numRow('input-volume-limit', 'volumeLimit', MSG.volumeLimitLabel, MSG.volumeLimitHint, '%', () => this.ctx.currentSession?.applyVolumeLimit?.(), this.boostDiagnostic),
+      switchRow('checkbox-remember-volume', 'rememberVolume', MSG.rememberVolume, null, on => { if (on) this.ctx.currentSession?.restoreRememberedVolume?.(0); })
     ]);
-
-    this.speedRuleList = h(doc, 'div', { className: 'h5-sr-body', role: 'group' });
-    const addHoldRuleBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-add-hold', className: 'h5-btn', text: MSG.speedRuleAddHold });
-    const addTapRuleBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-add-tap', className: 'h5-btn', text: MSG.speedRuleAddTap });
-    const resetSpeedRulesBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-reset', className: 'h5-btn is-danger', text: MSG.speedRuleReset });
-    addHoldRuleBtn.addEventListener('click', () => this.addSpeedRule('hold', 3));
-    addTapRuleBtn.addEventListener('click', () => this.addSpeedRule('tap', 2));
-    resetSpeedRulesBtn.addEventListener('click', () => this.resetSpeedRules());
-
-    const speedRulesCard = card(MSG.settingsSpeedRules, MSG.settingsSpeedRulesHint, [
-      h(doc, 'div', { className: 'h5-sr-toolbar' }, [
-        h(doc, 'div', { className: 'h5-sr-toolbar-left' }, [addHoldRuleBtn, addTapRuleBtn]),
-        resetSpeedRulesBtn
-      ]),
-      this.speedRuleList
-    ], 'h5-card-body h5-card-body-flush');
-    speedRulesCard.classList.add('h5-card-speed-rules');
 
     const controlsCard = card(MSG.settingsControls, null, [
       numRow('input-volume-step', 'volumeStep', MSG.volumeStepLabel, null, '%'),
@@ -911,22 +1073,14 @@ export class SettingsPanel {
       numRow('input-seek-large-seconds', 'seekLargeSeconds', MSG.seekLargeSecondsLabel, null, 's')
     ]);
 
-    this.seekRuleList = h(doc, 'div', { className: 'h5-sr-body', role: 'group' });
-    const addSeekRuleBtn = h(doc, 'button', { type: 'button', id: 'button-seek-rule-add', className: 'h5-btn', text: MSG.seekRuleAdd });
-    const resetSeekRulesBtn = h(doc, 'button', { type: 'button', id: 'button-seek-rule-reset', className: 'h5-btn is-danger', text: MSG.seekRuleReset });
-    addSeekRuleBtn.addEventListener('click', () => this.addSeekRule(50));
-    resetSeekRulesBtn.addEventListener('click', () => this.resetSeekRules());
+    const webFullscreenCard = card(MSG.settingsWebFullscreen, null, [
+      switchRow('checkbox-bili-auto-webfs', 'autoBilibiliWebFullscreen', MSG.autoBilibiliWebFullscreen, MSG.autoBilibiliWebFullscreenHint, on => { if (on) this.ctx.bus.emit('bilibiliAutoWebFullscreen'); }),
+      switchRow('checkbox-bili-scroll-webfs', 'bilibiliWebFullscreenScroll', MSG.bilibiliWebFullscreenScroll, MSG.bilibiliWebFullscreenScrollHint, on => { this.ctx.bus.emit('bilibiliScrollWebFullscreen', on); }),
+      switchRow('checkbox-yt-auto-webfs', 'autoYoutubeWebFullscreen', MSG.autoYoutubeWebFullscreen, MSG.autoYoutubeWebFullscreenHint, on => { if (on) this.ctx.bus.emit('youtubeAutoWebFullscreen'); }),
+      switchRow('checkbox-yt-scroll-webfs', 'youtubeWebFullscreenScroll', MSG.youtubeWebFullscreenScroll, MSG.youtubeWebFullscreenScrollHint, on => { this.ctx.bus.emit('youtubeScrollWebFullscreen', on); })
+    ]);
 
-    const seekRulesCard = card(MSG.settingsSeekRules, MSG.settingsSeekRulesHint, [
-      h(doc, 'div', { className: 'h5-sr-toolbar' }, [
-        h(doc, 'div', { className: 'h5-sr-toolbar-left' }, [addSeekRuleBtn]),
-        resetSeekRulesBtn
-      ]),
-      this.seekRuleList
-    ], 'h5-card-body h5-card-body-flush');
-    seekRulesCard.classList.add('h5-card-seek-rules');
-
-    const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, controlsCard, speedRulesCard, seekRulesCard]);
+    const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, controlsCard, webFullscreenCard]);
 
     this.hotkeyStatus = h(doc, 'div', { className: 'h5-panel-toast', role: 'status', 'aria-live': 'polite' });
     this.hotkeySearchInput = h(doc, 'input', {
@@ -952,7 +1106,11 @@ export class SettingsPanel {
     this.hotkeyPrevButton.addEventListener('click', () => this.setHotkeyPage(this.hotkeyPage - 1));
     this.hotkeyNextButton.addEventListener('click', () => this.setHotkeyPage(this.hotkeyPage + 1));
 
+    const addSpeedRuleBtn = h(doc, 'button', { type: 'button', id: 'button-speed-rule-add', className: 'h5-btn', text: MSG.speedRuleAdd });
+    const addSeekRuleBtn = h(doc, 'button', { type: 'button', id: 'button-seek-rule-add', className: 'h5-btn', text: MSG.seekRuleAdd });
     const resetAllBtn = h(doc, 'button', { type: 'button', className: 'h5-btn is-danger', text: MSG.hotkeyResetAll });
+    addSpeedRuleBtn.addEventListener('click', () => this.addSpeedRule(2));
+    addSeekRuleBtn.addEventListener('click', () => this.addSeekRule(50));
     resetAllBtn.addEventListener('click', () => this.resetAllHotkeys());
 
     const hotkeyCard = card(MSG.tabHotkeys, MSG.hotkeyHint, [
@@ -962,7 +1120,7 @@ export class SettingsPanel {
           this.hotkeyPagination,
           h(doc, 'label', { className: 'h5-page-size' }, [text('span', 'h5-page-size-label', MSG.hotkeyPageSize), this.hotkeyPageSizeSelect])
         ]),
-        resetAllBtn
+        h(doc, 'div', { className: 'h5-hk-nav-right' }, [addSpeedRuleBtn, addSeekRuleBtn, resetAllBtn])
       ]),
       h(doc, 'div', { className: 'h5-hk-head' }, [
         text('span', '', MSG.hotkeyEnabled),

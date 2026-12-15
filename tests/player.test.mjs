@@ -749,8 +749,9 @@ test('player: universal screenshot handles rotation, toDataURL fallback, CORS pr
   const session = new PlayerSession(ctx, video, null);
   session.showTip = msg => tips.push(msg);
 
-  // 1. Rotated 90° video swaps screenshot canvas dimensions (720x1280) and downloads PNG
+  // 1. Rotated 90° video swaps screenshot canvas dimensions (720x1280), marks data-h5-angle, and downloads PNG
   session.rotateVideo(90);
+  assert.equal(video.getAttribute('data-h5-angle'), '90');
   assert.equal(await session.screenshot(), true);
   assert.equal(createdCanvases[0].width, 720);
   assert.equal(createdCanvases[0].height, 1280);
@@ -758,6 +759,8 @@ test('player: universal screenshot handles rotation, toDataURL fallback, CORS pr
   assert.match(downloads[0].download, /\.png$/);
   assert.equal(tips.at(-1), ctx.MSG.screenshot);
   session.rotateVideo(0, { reset: true });
+  assert.equal(video.getAttribute('data-h5-angle'), null);
+  assert.ok(env.gm.styles.some(s => s.includes('.gm-fp-absCover:not([data-h5-angle]) { transform: none !important; }')));
 
   // 2. toBlob returning null falls back cleanly to toDataURL
   canvasBehavior = 'nullBlob';

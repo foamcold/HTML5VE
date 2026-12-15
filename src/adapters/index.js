@@ -1,3 +1,5 @@
+import { createBaiduAdapter } from './baidu.js';
+import { createBilibiliAdapter } from './bilibili.js';
 import { createCctvAdapter } from './cctv.js';
 import { createSimpleAdapters } from './simple.js';
 import { createTencentAdapter } from './tencent.js';
@@ -10,17 +12,18 @@ export class AdapterRegistry {
     this.ctx = ctx;
     this.actions = actions;
     this.cleanups = [];
-    const [youku, bilibili, douyin, vod115, iqiyi] = createSimpleAdapters(ctx);
+    const [youku, douyin, vod115, iqiyi] = createSimpleAdapters(ctx);
     this.adapters = [
       youku,
       createYoutubeAdapter(ctx),
-      bilibili,
+      createBilibiliAdapter(ctx),
       douyin,
       createTiktokAdapter(ctx),
       createXAdapter(ctx),
       createTencentAdapter(ctx),
       vod115,
       iqiyi,
+      createBaiduAdapter(ctx),
       createCctvAdapter(ctx)
     ];
   }
