@@ -95,7 +95,13 @@ export class PlayerSession {
         }
         if (!this.shouldRememberVolume()) return;
         const rem = this.getRememberedVolume();
-        if (rem !== null && !sameNum(this.getVolumeLevel(), rem, 0.005) && now < mem.restoreUntil) {
+        if (now >= mem.ignoreUntil && now < mem.gestureUntil) {
+          mem.restoreUntil = 0;
+          this.rememberVolume(this.getVolumeLevel());
+          return;
+        }
+        const needsUnmute = !!(rem > 0 && this.video.muted && this.adapter?.shouldUnmuteOnRestore?.(this, rem));
+        if (rem !== null && (!sameNum(this.getVolumeLevel(), rem, 0.005) || needsUnmute) && now < mem.restoreUntil) {
           clearTimeout(mem.restoreTimer);
           mem.restoreTimer = setTimeout(() => this.applyRememberedVolume(), 0);
           return;
@@ -180,6 +186,15 @@ export class PlayerSession {
     if (this.shouldRememberRate()) this.ctx?.GM?.setValue?.(this.rateStorageKey(), normalizeSetting('defaultRate', v, this.getDefaultRate()));
   }
 
+  normalizeRate(value) {
+    const rate = normalizeSetting('defaultRate', value, this.getDefaultRate());
+    try {
+      const custom = Number(this.adapter?.normalizeRate?.(rate, this));
+      if (Number.isFinite(custom) && custom > 0) return normalizeSetting('defaultRate', custom, this.getDefaultRate());
+    } catch {}
+    return rate;
+  }
+
   getCurrentRate() {
     const raw = Number(this.video?.playbackRate);
     return Number.isFinite(raw) && raw > 0 ? normalizeSetting('defaultRate', raw, this.getDefaultRate()) : this.getDefaultRate();
@@ -187,14 +202,15 @@ export class PlayerSession {
 
   writePlaybackRate(rate) {
     if (!this.video || !this.supportsPlaybackRate()) return false;
+    const next = this.normalizeRate(rate);
     this.rateMemory.ignoreFor(80);
-    try { this.adapter?.syncRate?.(this, rate); } catch {}
-    try { this.video.playbackRate = rate; return true; } catch { return false; }
+    try { this.adapter?.syncRate?.(this, next); } catch {}
+    try { this.video.playbackRate = next; return true; } catch { return false; }
   }
 
   setPlaybackRate(value, tipTpl = '', { persist = false } = {}) {
     if (!this.video || !this.supportsPlaybackRate()) return false;
-    const rate = normalizeSetting('defaultRate', value, this.getDefaultRate());
+    const rate = this.normalizeRate(value);
     if (!this.writePlaybackRate(rate)) return false;
     if (persist) { this.rateMemory.userModified = true; this.rememberRate(rate); }
     if (tipTpl) this.showTip(tipTpl.replace('%s', rate));
@@ -220,7 +236,7 @@ export class PlayerSession {
     if (!this.video || !this.supportsPlaybackRate()) return false;
     const def = this.getDefaultRate();
     const prev = this.getCurrentRate();
-    const next = normalizeSetting('defaultRate', prev + delta, def);
+    const next = this.normalizeRate(prev + delta);
     if (!sameNum(prev, next)) this.lastRate = prev;
     if (!sameNum(next, def)) this.recalledRate = next;
     return this.setPlaybackRate(next, `${this.ctx.MSG.speedRate}%sx`, { persist: true });
@@ -246,7 +262,7 @@ export class PlayerSession {
     if (!this.video || !this.supportsPlaybackRate()) return false;
     const def = this.getDefaultRate();
     const cur = this.getCurrentRate();
-    const wanted = normalizeSetting('defaultRate', targetRate, def);
+    const wanted = this.normalizeRate(targetRate);
     if (sameNum(cur, wanted)) {
       const fallback = (this.lastRate && !sameNum(this.lastRate, cur))
         ? this.lastRate
@@ -307,6 +323,20 @@ export class PlayerSession {
 
   applyVolumeBoost(gain) {
     const wanted = Number.isFinite(gain) && gain > 1.001 ? gain : 1;
+    if (typeof this.adapter?.applyVolumeBoost === 'function') {
+      try {
+        const res = this.adapter.applyVolumeBoost(this, wanted);
+        if (res && typeof res === 'object') {
+          if (res.boosted) {
+            this.boostedLevel = wanted;
+            this.pendingBoostLevel = this.boostNoticeReason = null;
+          } else {
+            this.pendingBoostLevel = this.boostedLevel = null;
+          }
+          return res;
+        }
+      } catch {}
+    }
     if (wanted === 1) { this.dropVolumeBoost(); return { boosted: false, pending: false }; }
     if (!hasKnownMediaSource(this.video)) { this.pendingBoostLevel = wanted; this.boostedLevel = null; return { boosted: false, pending: true }; }
     if (!this.canBoostMediaSource()) { this.dropVolumeBoost(); return { boosted: false, refused: 'cross-origin' }; }
@@ -338,6 +368,7 @@ export class PlayerSession {
 
   dropVolumeBoost() {
     this.pendingBoostLevel = this.boostedLevel = null;
+    try { this.adapter?.applyVolumeBoost?.(this, 1); } catch {}
     this.volumeBoost?.reset();
   }
 
@@ -354,7 +385,7 @@ export class PlayerSession {
     if (unmute && mediaVol > 0) this.video.muted = false;
     this.video.volume = mediaVol;
     const boost = this.applyVolumeBoost(target > 1 ? target : 1);
-    try { this.adapter?.syncVolume?.(this, { volume: mediaVol, unmute }); } catch {}
+    try { this.adapter?.syncVolume?.(this, { volume: mediaVol, unmute, boost: target > 1 ? target : 1, persist }); } catch {}
     if (persist) this.rememberVolume(boost.refused ? mediaVol : target);
     if (showTip) {
       if (boost.boosted) this.showTip((this.ctx.MSG.volumeBoost || this.ctx.MSG.volume).replace('%s', Math.round(target * 100)));
@@ -382,7 +413,9 @@ export class PlayerSession {
 
   applyRememberedVolume() {
     const rem = this.getRememberedVolume();
-    return rem !== null && this.setVolume(rem);
+    if (rem === null) return false;
+    const unmute = this.adapter?.shouldUnmuteOnRestore?.(this, rem) === true;
+    return this.setVolume(rem, { unmute });
   }
 
   restoreRememberedVolume(duration = 800) { return this.volumeMemory.restore(duration); }
@@ -431,7 +464,8 @@ export class PlayerSession {
     this.fullPage?.destroy();
     this.shell = nextShell;
     this.buttons = {};
-    this.fullPage = new FullPage(this.ctx, this.shell, () => this.video);
+    this.fullPage = new FullPage(this.ctx, this.shell, () => this.video,
+      this.adapter?.isFixedShell?.(this.shell, this.video, this.ctx) ? { fixedMode: true } : {});
     this.fullScreen = new FullScreen(this.ctx, this.shell || this.video, () => this.video);
     this.resolveButtons();
     if (this.rotator.getAngle()) this.rotator.sync();
@@ -451,9 +485,9 @@ export class PlayerSession {
 
   resolveButtons() { for (const name of ['webFullscreen', 'fullscreen', 'next', 'play']) this.resolveButton(name); }
 
-  callControl(name) {
+  callControl(name, arg) {
     const ctrl = this.ctx.config.controls[name];
-    if (typeof ctrl === 'function') { try { return ctrl(this, this.ctx) !== false; } catch { return false; } }
+    if (typeof ctrl === 'function') { try { return ctrl(this, this.ctx, arg) !== false; } catch { return false; } }
     if (typeof ctrl === 'string') { doClick(this.ctx.doc, ctrl); return true; }
     return false;
   }
@@ -546,10 +580,11 @@ export class PlayerSession {
     if (!this.supportsPlaybackRate()) return this.seekForward() !== false;
     if (this.holdSpeedOriginalRate === null) this.holdSpeedOriginalRate = this.getCurrentRate();
     const num = Number(rate);
-    const target = Number.isFinite(num) && num > 0
-      ? normalizeSetting('defaultRate', num, this.getDefaultRate())
-      : getSetting(this.ctx.GM, 'longPressRate');
+    const target = this.normalizeRate(
+      Number.isFinite(num) && num > 0 ? num : getSetting(this.ctx.GM, 'longPressRate')
+    );
     this.isLongPressingSpeed = true;
+    try { this.adapter?.syncRate?.(this, target); } catch {}
     try { this.video.playbackRate = target; } catch { this.isLongPressingSpeed = false; return false; }
     let resumed = false;
     if (this.video.paused && !this.video.ended) {
@@ -567,7 +602,9 @@ export class PlayerSession {
     if (!this.video || !this.isLongPressingSpeed) { this.isLongPressingSpeed = false; return false; }
     this.isLongPressingSpeed = false;
     this.rateMemory.ignoreFor(80);
-    try { this.video.playbackRate = Number(orig) || this.getDefaultRate(); } catch {}
+    const rest = this.normalizeRate(Number(orig) || this.getDefaultRate());
+    try { this.adapter?.syncRate?.(this, rest); } catch {}
+    try { this.video.playbackRate = rest; } catch {}
     this.showTip(this.ctx.MSG.speedReset.replace('%s', this.video.playbackRate));
     return true;
   }
@@ -619,11 +656,12 @@ export class PlayerSession {
     }
     if (!this.ctx.isTop) return this.ctx.win.top.postMessage({ id: 'h5ve:is-iframe-web-fullscreen' }, '*');
     if (this.isWebFullscreen()) {
-      if (!(this.callControl('webFullscreen') || this.clickButton('webFullscreen'))) this.fullPage.exit();
+      if (!(this.callControl('webFullscreen', { exit: true }) || this.clickButton('webFullscreen'))) this.fullPage.exit();
     }
   }
 
   togglePip() {
+    if (this.callControl('pip')) return;
     if (!this.video?.requestPictureInPicture) return;
     if (!this.ctx.doc.pictureInPictureElement) {
       this.video.requestPictureInPicture().catch(err => alert(this.ctx.MSG.cantOpenPIP + err));
@@ -687,7 +725,12 @@ export class PlayerSession {
     const path = eventPath(ev);
     if (path.includes(this.video)) return true;
     const shell = this.shell;
-    return !!(shell && shell !== this.ctx.doc.body && shell !== this.ctx.doc.documentElement && path.some(n => n?.nodeType === 1 && containsDeep(shell, n)));
+    if (shell && shell !== this.ctx.doc.body && shell !== this.ctx.doc.documentElement &&
+      path.some(n => n?.nodeType === 1 && containsDeep(shell, n))) return true;
+    try {
+      if (this.adapter?.isEventInPlayer?.(ev, this) === true) return true;
+    } catch {}
+    return false;
   }
 
   isEventOnVideoSurface(ev) {
@@ -711,15 +754,21 @@ export class PlayerSession {
   }
 
   isVisible() {
-    return isVisibleEnough(this.ctx.win, this.ctx.doc, this.video) &&
-      isVideoRendered(this.ctx.win, this.ctx.doc, this.video);
+    const pipWin = this.ctx.win?.documentPictureInPicture?.window;
+    const pipDoc = pipWin && !pipWin.closed ? pipWin.document : null;
+    const inPip = !!(pipDoc && this.video?.ownerDocument === pipDoc);
+    const win = inPip ? pipWin : this.ctx.win;
+    const doc = inPip ? pipDoc : this.ctx.doc;
+    return isVisibleEnough(win, doc, this.video) && isVideoRendered(win, doc, this.video);
   }
 
   isConnected() {
     if (!this.video) return false;
     if (this.video.isConnected) return true;
     const root = this.video.getRootNode?.();
-    return root === this.ctx.doc || !!root?.host?.isConnected;
+    const pipWin = this.ctx?.win?.documentPictureInPicture?.window;
+    const pipDoc = pipWin && !pipWin.closed ? pipWin.document : null;
+    return root === this.ctx.doc || (!!pipDoc && root === pipDoc) || !!root?.host?.isConnected;
   }
 
   destroy() {

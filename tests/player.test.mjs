@@ -255,7 +255,7 @@ test('player: external pause cancels pending seek resume, AbortError on play nev
 
 const tipBottom = stack => stack?.dataset?.h5TipBottom || stack?.getAttribute?.('data-h5-tip-bottom') || stack?.style?.bottom;
 
-test('tip: stacked bottom-left toast lifts above progress bar and caps at 5 active operations', () => {
+test('tip: stacked bottom-left toast lifts above progress bar and caps at 3 active operations', () => {
   const env = createEnv();
   const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
   const shell = env.doc.createElement('div');
@@ -285,8 +285,8 @@ test('tip: stacked bottom-left toast lifts above progress bar and caps at 5 acti
   assert.equal(tipBottom(stack), '58px');
   assert.equal(stack.style.transform, 'translate3d(0, -42px, 0)');
   const active = session.tip.entries.filter(e => !e.leaving);
-  assert.equal(active.length, 5);
-  assert.deepEqual(active.map(e => e.el.textContent), ['Op 3', 'Op 4', 'Op 5', 'Op 6', 'Op 7']);
+  assert.equal(active.length, 3);
+  assert.deepEqual(active.map(e => e.el.textContent), ['Op 5', 'Op 6', 'Op 7']);
 
   // Native <video controls> lifts to at least 64px while paused, drops to 16px when playing & idle
   bar.remove();
@@ -937,6 +937,78 @@ test('tip: scales cleanly across mini-window, 2K watch/fullscreen, and 4K viewpo
   const uhdScale = Number(stack.style.getPropertyValue('--h5-tip-scale'));
   assert.ok(uhdScale > qhdScale && uhdScale <= 1.85);
 
+  session.destroy();
+});
+
+test('tip: stacked toasts apply vertical FLIP offset and release together on double-rAF without stalling', () => {
+  const env = createEnv();
+  const rafQueue = [];
+  env.win.requestAnimationFrame = fn => {
+    rafQueue.push(fn);
+    return rafQueue.length;
+  };
+  const flushRaf = () => {
+    const batch = rafQueue.splice(0, rafQueue.length);
+    for (const fn of batch) fn(16);
+  };
+
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const shell = env.doc.createElement('div');
+  shell.className = 'video-js';
+  shell._rect = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 };
+  const video = env.doc.createElement('video');
+  video._rect = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450 };
+  shell.appendChild(video);
+  env.doc.body.appendChild(shell);
+
+  const session = new PlayerSession(ctx, video, null);
+  session.showTip('Tip 1');
+  const stack = shell.querySelector('.h5-video-tip-stack');
+  const item1 = session.tip.entries[0].el;
+  item1.getBoundingClientRect = () => {
+    const idx = stack.childNodes.indexOf(item1);
+    const itemsBelow = stack.childNodes.length - 1 - idx;
+    const flipY = parseFloat(item1.style.getPropertyValue('--h5-tip-flip-y')) || 0;
+    const top = 400 - itemsBelow * 40 + flipY;
+    return { left: 16, top, right: 120, bottom: top + 33, width: 104, height: 33 };
+  };
+  flushRaf();
+  flushRaf();
+  assert.equal(item1.classList.contains('show'), true);
+
+  session.showTip('Tip 2');
+  const item2 = session.tip.entries[1].el;
+  item2.getBoundingClientRect = () => {
+    const idx = stack.childNodes.indexOf(item2);
+    const itemsBelow = stack.childNodes.length - 1 - idx;
+    const flipY = parseFloat(item2.style.getPropertyValue('--h5-tip-flip-y')) || 0;
+    const top = 400 - itemsBelow * 40 + flipY;
+    return { left: 16, top, right: 120, bottom: top + 33, width: 104, height: 33 };
+  };
+  assert.equal(item1.classList.contains('h5-tip-flip-prep'), true);
+  assert.equal(item1.style.getPropertyValue('--h5-tip-flip-y'), '40.0px');
+  assert.equal(item2.classList.contains('show'), false);
+
+  session.showTip('Tip 3');
+  assert.equal(item1.classList.contains('h5-tip-flip-prep'), true);
+  assert.equal(item1.style.getPropertyValue('--h5-tip-flip-y'), '80.0px');
+  assert.equal(item2.classList.contains('h5-tip-flip-prep'), true);
+  assert.equal(item2.style.getPropertyValue('--h5-tip-flip-y'), '40.0px');
+
+  flushRaf();
+  flushRaf();
+  assert.equal(item1.classList.contains('h5-tip-flip-prep'), false);
+  assert.equal(item1.style.getPropertyValue('--h5-tip-flip-y'), '');
+  assert.equal(item2.classList.contains('h5-tip-flip-prep'), false);
+  assert.equal(item2.classList.contains('show'), true);
+  assert.equal(session.tip.entries[2].el.classList.contains('show'), true);
+
+  const tipCss = env.gm.styles.find(s => s.includes('.h5-video-tip-item'));
+  assert.ok(tipCss.includes('translate 0.32s'));
+  assert.ok(tipCss.includes('transform 0.34s'));
+  assert.ok(tipCss.includes('transition: transform 0.30s'));
+
+  session.tip.clear();
   session.destroy();
 });
 

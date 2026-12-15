@@ -7,7 +7,7 @@ const SINGLE_CLICK_DELAY = 200;
 const DOUBLE_CLICK_WINDOW = 200;
 const CLICK_DRAG_TOLERANCE = 24;
 const STRONG_CONTROL_SEL =
-  'input, progress, textarea, select, button, label, summary, option, fieldset, a[href], area[href], [contenteditable]:not([contenteditable="false"]), [aria-haspopup], [aria-valuenow], [aria-valuemin], [aria-expanded]';
+  'input, progress, textarea, select, button, label, summary, option, fieldset, a[href], area[href], [contenteditable]:not([contenteditable="false"]), [aria-haspopup], [aria-valuenow], [aria-valuemin], [aria-expanded], .upvote-button';
 const CONTROL_BAR_SEL = [
   '.ytp-chrome-bottom',
   '.ytp-chrome-top',
@@ -33,13 +33,74 @@ const CONTROL_BAR_SEL = [
   '.fp-controls',
   '.fluid_controls_container',
   '.txp_bottom',
+  '.plugin_ctrl_txp_bottom',
+  '.txp_controls',
   '.txp_progress',
-  '.kui-dashboard-0',
+  '.txp_progress_bar_container',
+  '.txp_popup',
+  '.barrage-control-v2',
+  '.txp_contextmenu',
+  '.kui-dashboard-dashboard-panel',
+  '.kui-dashboard-bar-container',
+  '.kui-dashboard-timer-container',
+  '.kui-dashboard-right-panel',
+  '.kui-top-0',
+  '.kui-recommend-card-0',
+  '.kui-frame-trial-end-card-0',
+  '.kui-vip-layer-0',
+  '.kui-end-layer-0',
+  '.kui-iku-end-layer-0',
+  '.kui-message-information-item',
+  '[class*="XPlayer_bottom"]',
+  '[class*="XPlayer_left"]',
+  '[class*="XPlayer_right"]',
+  '[class*="defaultController_playCtrl"]',
+  '[class*="progressEx_container"]',
+  '[class*="progressBar_"]',
+  '.iqp-autoplay-sound-prompt',
+  '[data-xplayer-control-key]',
   '.bar-bottom',
   '.operate-bar',
   '.video-bar',
   'media-control-bar',
-  '.vds-controls-group'
+  '.vds-controls-group',
+  '[data-e2e="anchoring-playback-chrome"]',
+  '[data-e2e="anchoring-progress-bar"]',
+  '[data-e2e="anchoring-engagement-vertical"]',
+  '[data-e2e="anchoring-scroll-controls"]',
+  '[data-e2e="anchoring-description-layer"]',
+  '[data-e2e="cinema-playback-control-speed"]',
+  '[data-e2e="cinema-playback-control-volume"]',
+  '[data-e2e="cinema-playback-control-captions"]',
+  '[data-e2e="browse-close"]',
+  '[data-e2e="browse-sound"]',
+  '[data-e2e="browse-ellipsis"]',
+  '[data-e2e="arrow-left"]',
+  '[data-e2e="arrow-right"]',
+  '[data-e2e="search-comment-container"]',
+  'xg-controls',
+  '.xgplayer-playswitch',
+  '[data-e2e="video-switch-prev-arrow"]',
+  '[data-e2e="video-switch-next-arrow"]',
+  '[data-e2e="danmaku-container"]',
+  '[data-e2e="xgplayer-page-full-screen"]',
+  '[data-e2e="video-player-auto-play"]',
+  '[data-e2e="video-avatar"]',
+  '[data-e2e="live-avatar"]',
+  '[data-e2e="web_homepage_hot"]',
+  '[data-e2e="feed-follow-icon"]',
+  '[data-e2e="video-player-digg"]',
+  '[data-e2e="feed-comment-icon"]',
+  '[data-e2e="video-player-collect"]',
+  '[data-e2e="video-player-share"]',
+  '[data-e2e="video-play-more"]',
+  '[data-e2e="feed-video-nickname"]',
+  '[data-e2e="video-desc"]',
+  '[data-e2e="video-side-bar"]',
+  '[data-e2e="comment-list"]',
+  '#videoSideBar',
+  '#videoSideCard',
+  '.douyin_login_new_class'
 ].join(', ');
 const SEMANTIC_CONTROL_SEL = `${STRONG_CONTROL_SEL}, [role], [tabindex]`;
 const JS_HANDLER_RE = /^on(?:mouse|pointer|touch|click)/i;
@@ -58,7 +119,7 @@ const matches = (node, sel) => {
 
 const isMedia = node => {
   const tag = String(node?.tagName || node?.nodeName || '').toLowerCase();
-  return tag === 'video' || tag === 'audio';
+  return tag === 'video' || tag === 'audio' || tag === 'fake-iframe-video' || tag === 'fake-frame-video';
 };
 
 const rectOf = (node, requireSize = false) => {
@@ -277,7 +338,7 @@ export class MouseHotkeyManager {
     const docEl = this.ctx.doc?.documentElement;
     if (shell && shell !== body && shell !== docEl) {
       const inShell = rawPath.some(n => n === shell || (n?.nodeType === 1 && containsDeep(shell, n)));
-      if (!inShell) return true;
+      if (!inShell && session.isEventInPlayer?.(ev) !== true) return true;
     }
     return false;
   }

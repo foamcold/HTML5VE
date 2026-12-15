@@ -18,6 +18,13 @@ export class VideoRegistry {
     this._lastShadowScanAt = 0;
     this._onChange = null;
     this._offUrl = null;
+    this._onDocPipEnter = e => {
+      const pipWin = e?.window || this.ctx.win?.documentPictureInPicture?.window;
+      if (!pipWin || pipWin.closed) return;
+      this.observeRoot(pipWin.document);
+      pipWin.addEventListener?.('pagehide', () => this.scheduleScan(0), { once: true });
+      this.scheduleScan(0);
+    };
     this._onReady = () => this.scheduleScan(0);
     this._onPointerDown = ev => {
       this._recordInteraction(ev);
@@ -36,10 +43,18 @@ export class VideoRegistry {
     };
   }
 
+  isMediaElement(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (String(node.tagName || '').toUpperCase() === 'VIDEO') return true;
+    const mediaSel = this.ctx.config.selectors.media;
+    if (!mediaSel) return false;
+    try { return !!node.matches?.(mediaSel); } catch { return false; }
+  }
+
   _recordInteraction(ev) {
     try {
       const path = eventPath(ev);
-      const direct = path.find(n => String(n?.tagName || '').toUpperCase() === 'VIDEO');
+      const direct = path.find(n => this.isMediaElement(n));
       if (direct) { this.lastInteractedVideo = direct; return; }
       const x = Number(ev?.clientX);
       const y = Number(ev?.clientY);
@@ -73,15 +88,14 @@ export class VideoRegistry {
         for (const n of m.removedNodes || []) {
           if (!n || n.nodeType !== 1) continue;
           if (n === this.activeVideo || (this.activeVideo && n.contains?.(this.activeVideo))) return true;
-          if (String(n.tagName || '').toUpperCase() === 'VIDEO') return true;
+          if (this.isMediaElement(n)) return true;
         }
         continue;
       }
       if (m.type === 'attributes') {
         const t = m.target;
         if (!t || t.nodeType !== 1) continue;
-        const tag = String(t.tagName || '').toUpperCase();
-        if (tag === 'VIDEO') return true;
+        if (this.isMediaElement(t)) return true;
         if (m.attributeName === 'src') return true;
         if (this.activeVideo && (t === this.activeVideo || t.contains?.(this.activeVideo))) return true;
       }
@@ -123,6 +137,18 @@ export class VideoRegistry {
 
   collectVideos(allowShadowCrawl = true) {
     const out = Array.from(this.ctx.doc.getElementsByTagName('video'));
+    const mediaSel = this.ctx.config.selectors.media;
+    if (mediaSel) {
+      try { out.push(...this.ctx.doc.querySelectorAll(mediaSel)); } catch {}
+    }
+    const pipWin = this.ctx.win?.documentPictureInPicture?.window;
+    const pipDoc = pipWin && !pipWin.closed ? pipWin.document : null;
+    if (pipDoc && pipDoc !== this.ctx.doc) {
+      try { out.push(...pipDoc.getElementsByTagName('video')); } catch {}
+      if (mediaSel) {
+        try { out.push(...pipDoc.querySelectorAll(mediaSel)); } catch {}
+      }
+    }
     // Avoid expensive `document.querySelectorAll('*')` shadow-DOM full tree crawls on every scan:
     // crawl only when DOM actually added shadow/custom elements OR no light-DOM video exists (throttled).
     if (allowShadowCrawl) {
@@ -142,7 +168,7 @@ export class VideoRegistry {
         continue;
       }
       try {
-        out.push(...root.querySelectorAll('video'));
+        out.push(...root.querySelectorAll(mediaSel ? `video, ${mediaSel}` : 'video'));
       } catch {}
     }
     return out.length > 1 ? Array.from(new Set(out)) : out;
@@ -182,10 +208,15 @@ export class VideoRegistry {
   }
 
   score(video) {
-    const isPip = video === this.ctx.doc.pictureInPictureElement;
-    const area = viewArea(this.ctx.win, this.ctx.doc, video);
+    const pipWin = this.ctx.win?.documentPictureInPicture?.window;
+    const pipDoc = pipWin && !pipWin.closed ? pipWin.document : null;
+    const inDocPip = !!(pipDoc && video?.ownerDocument === pipDoc);
+    const win = inDocPip ? pipWin : this.ctx.win;
+    const doc = inDocPip ? pipDoc : this.ctx.doc;
+    const isPip = inDocPip || video === this.ctx.doc.pictureInPictureElement;
+    const area = viewArea(win, doc, video);
     if (this.ctx.config.smartVideo && !isPip) {
-      if (area < MIN_VISIBLE_AREA || !isVideoRendered(this.ctx.win, this.ctx.doc, video)) return -1;
+      if (area < MIN_VISIBLE_AREA || !isVideoRendered(win, doc, video)) return -1;
     }
     const playing = !video.paused && !video.ended;
     const ad = isAdVideo(video, this.ctx.doc);
@@ -241,6 +272,10 @@ export class VideoRegistry {
       }
       const next = this.findActiveVideo();
       if (!next) {
+        const pipWin = this.ctx.win?.documentPictureInPicture?.window;
+        if (pipWin && !pipWin.closed && this.ctx.currentSession?.video === this.activeVideo) {
+          return this.activeVideo;
+        }
         if (this.activeVideo && this.activeVideo.isConnected === false && this.ctx.currentSession?.video === this.activeVideo) {
           try { this.ctx.currentSession.destroy?.(); } catch {}
         }
@@ -267,6 +302,7 @@ export class VideoRegistry {
     this.ctx.win.addEventListener('click', this._onClick, true);
     this.ctx.win.addEventListener('focus', this._onResume);
     this.ctx.doc.addEventListener?.('visibilitychange', this._onResume);
+    this.ctx.win.documentPictureInPicture?.addEventListener?.('enter', this._onDocPipEnter);
     this._timer = setInterval(() => {
       if (this.ctx.doc?.visibilityState === 'hidden') return;
       this.scan();
@@ -291,6 +327,7 @@ export class VideoRegistry {
     this.ctx.win.removeEventListener('click', this._onClick, true);
     this.ctx.win.removeEventListener('focus', this._onResume);
     this.ctx.doc.removeEventListener?.('visibilitychange', this._onResume);
+    this.ctx.win.documentPictureInPicture?.removeEventListener?.('enter', this._onDocPipEnter);
     for (const [root, observer] of this._observers) {
       observer.disconnect();
       for (const type of MEDIA_READY_EVENTS) root.removeEventListener?.(type, this._onReady, true);

@@ -1,3 +1,5 @@
+import { findVideoRenderCanvas } from '../core/player-detect.js';
+
 const sameBox = (a, b) =>
   !!(a && b && Math.abs(a.width - b.width) <= 1.5 && Math.abs(a.height - b.height) <= 1.5);
 
@@ -84,11 +86,6 @@ export class VideoRotator {
     const v = this.video;
     const box = this.measure(v);
     if (!box || box.width <= 0 || box.height <= 0) return 1;
-    if (frame && frame !== v) {
-      const r = this.measure(frame);
-      if (!r || r.width <= 0 || r.height <= 0) return 1;
-      return Math.max(0.1, Math.min(1, Math.min(r.width / box.height, r.height / box.width)));
-    }
     const vw = Number(v.videoWidth) || 0;
     const vh = Number(v.videoHeight) || 0;
     const natural = vw > 0 && vh > 0 ? vw / vh : 0;
@@ -96,6 +93,18 @@ export class VideoRotator {
     try {
       fit = (v.style?.objectFit || this.ctx.win?.getComputedStyle?.(v)?.objectFit || 'contain').trim().toLowerCase();
     } catch {}
+    let contentW = box.width;
+    let contentH = box.height;
+    if (natural > 0 && fit !== 'cover' && fit !== 'fill') {
+      const boxRatio = box.width / box.height;
+      if (natural < boxRatio) contentW = box.height * natural;
+      else if (natural > boxRatio) contentH = box.width / natural;
+    }
+    if (frame && frame !== v) {
+      const r = this.measure(frame);
+      if (!r || r.width <= 0 || r.height <= 0) return 1;
+      return Math.max(0.1, Math.min(1, Math.min(r.width / contentH, r.height / contentW)));
+    }
     const visibleRatio = fit === 'cover' || !natural ? box.width / box.height : natural;
     return Math.max(0.1, Math.min(1, box.width / (box.height * visibleRatio)));
   }
@@ -152,9 +161,20 @@ export class VideoRotator {
     st.maxHeight = f.maxHeight;
   }
 
+  restoreProxyState(p) {
+    if (!p?.el?.style) return;
+    p.el.style.transform = p.transform;
+    p.el.style.transformOrigin = p.origin;
+    if (p.wrap?.style) {
+      p.wrap.style.overflow = p.wrapOverflow;
+      p.wrap.style.contain = p.wrapContain;
+    }
+  }
+
   restoreState(state) {
     this.restoreVideoState(state);
     this.restoreFrameState(state?.frame);
+    this.restoreProxyState(state?.proxy);
   }
 
   disableTransition() {
@@ -339,6 +359,7 @@ export class VideoRotator {
     this._applying = true;
     try {
       if (this.applied?.video === v) {
+        this.restoreProxyState(this.applied.proxy);
         if (overrideOriginal) this.restoreFrameState(this.applied.frame);
         else this.restoreState(this.applied);
       }
@@ -366,6 +387,28 @@ export class VideoRotator {
       const scale = quarter ? Math.min(1, this.fitScale(frame)) : 1;
       const rot = `rotate(${normalized}deg)`;
       const scalePart = scale < 1 ? `scale(${+scale.toFixed(4)})` : '';
+      let proxyState = null;
+      const proxyCanvas = findVideoRenderCanvas(this.ctx.win, v);
+      if (proxyCanvas && proxyCanvas !== v && proxyCanvas.style) {
+        const wrap = proxyCanvas.closest?.('tt-vod-sr-wrap') || proxyCanvas.parentElement;
+        proxyState = {
+          el: proxyCanvas,
+          transform: proxyCanvas.style.transform || '',
+          origin: proxyCanvas.style.transformOrigin || '',
+          wrap,
+          wrapOverflow: wrap?.style?.overflow || '',
+          wrapContain: wrap?.style?.contain || ''
+        };
+      }
+      let baseCsTransform = '';
+      if (snap.prop !== 'rotate' && !snap.value.trim()) {
+        try {
+          const csTransform = this.ctx.win?.getComputedStyle?.(v)?.transform;
+          if (csTransform && csTransform !== 'none' && !/\brotate\(/i.test(csTransform)) {
+            baseCsTransform = csTransform.trim();
+          }
+        } catch {}
+      }
       let writtenTransform = '';
       let writtenRotate = '';
       let writtenScale = '';
@@ -378,7 +421,7 @@ export class VideoRotator {
           v.style.scale = writtenScale;
         }
       } else {
-        const kept = snap.value.trim();
+        const kept = snap.value.trim() || baseCsTransform;
         writtenSuffix = [scalePart, rot].filter(Boolean).join(' ');
         const parts = [kept && kept !== 'none' ? kept : '', writtenSuffix].filter(Boolean);
         writtenTransform = parts.join(' ');
@@ -395,11 +438,36 @@ export class VideoRotator {
           frame.style.maxHeight = 'none';
         }
       }
+      if (proxyState?.el?.style) {
+        if (proxyState.wrap?.style) {
+          proxyState.wrap.style.overflow = 'visible';
+          proxyState.wrap.style.contain = 'none';
+        }
+        let proxyBase = proxyState.transform.trim();
+        if (!proxyBase) {
+          try {
+            const pcs = this.ctx.win?.getComputedStyle?.(proxyState.el)?.transform;
+            if (pcs && pcs !== 'none' && !/\brotate\(/i.test(pcs)) proxyBase = pcs.trim();
+          } catch {}
+        }
+        let proxyScale = scale;
+        if (quarter && frame && frame !== v) {
+          const pBox = this.measure(proxyState.el);
+          const fBox = this.measure(frame);
+          if (pBox && fBox && pBox.width > 0 && pBox.height > 0 && fBox.width > 0 && fBox.height > 0) {
+            proxyScale = Math.max(0.1, Math.min(1, Math.min(fBox.width / pBox.height, fBox.height / pBox.width)));
+          }
+        }
+        const proxyScalePart = proxyScale < 1 ? `scale(${+proxyScale.toFixed(4)})` : '';
+        proxyState.el.style.transform = [proxyBase && proxyBase !== 'none' ? proxyBase : '', proxyScalePart, rot].filter(Boolean).join(' ');
+        proxyState.el.style.transformOrigin = 'center center';
+      }
       this.applied = {
         video: v,
         angle: normalized,
         original: snap,
         frame: photo,
+        proxy: proxyState,
         parent: v.parentElement,
         videoBox: this.measure(v),
         frameBox: frame && frame !== v ? this.measure(frame) : null,

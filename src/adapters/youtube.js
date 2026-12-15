@@ -1,8 +1,11 @@
+import { clamp } from '../core/config.js';
 import { closest, doClick, polling } from '../core/dom.js';
 
 export const YT_AUTO_WEBFS_KEY = 'autoYoutubeWebFullscreen';
 export const YT_SCROLL_WEBFS_KEY = 'youtubeWebFullscreenScroll';
 const WATCH_PATH_RE = /^\/(?:watch|live)(?:\/|$)/i;
+const SPEED_MENU_LABEL_RE = /^(?:播放速度|倍速|Playback speed|Speed|再生速度|재생 속도|Velocidad|Vitesse|Geschwindigkeit|Velocità|Скорость)$/i;
+const NORMAL_SPEED_TEXT_RE = /^(?:正常|Normal|通常|일반)$/i;
 
 const YT_CSS = `
 html.h5ve-yt-scroll,
@@ -77,8 +80,143 @@ body.gm-fp-body :is(.ytp-chrome-bottom, .ytp-chrome-top) { width: calc(100% - 24
 
 export const createYoutubeAdapter = ctx => {
   let webFull = false;
+  let normalSpeedLabel = '';
+  let syncingRateUi = false;
   let scheduleAutoEnter = () => {};
   let syncRoute = () => {};
+
+  const normRate = rate => {
+    const num = Number(rate);
+    return Number.isFinite(num) && num > 0 ? Math.round(clamp(num, 0.05, 32) * 100) / 100 : 1;
+  };
+  const formatRateText = rate => String(normRate(rate));
+  const formatPanelRateText = rate => `${normRate(rate).toFixed(2)}x`;
+  const getNativeRateBounds = player => {
+    let avail = null;
+    try {
+      avail = typeof player?.getAvailablePlaybackRates === 'function' ? player.getAvailablePlaybackRates() : null;
+    } catch {}
+    const nums = Array.isArray(avail) ? avail.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
+    return nums.length ? [Math.min(...nums), Math.max(...nums)] : [0.25, 2];
+  };
+  const findSpeedMenuItem = root => {
+    const items = ctx.queryAll('.ytp-settings-menu .ytp-panel-menu .ytp-menuitem, .ytp-settings-menu .ytp-menuitem[aria-haspopup="true"]', root);
+    for (const el of items) {
+      const d = ctx.query('svg path', el)?.getAttribute?.('d') || '';
+      if (d.startsWith('M12 1c1.44 0')) return el;
+      const lbl = String(ctx.query('.ytp-menuitem-label', el)?.textContent || '').trim();
+      if (lbl && SPEED_MENU_LABEL_RE.test(lbl) && ctx.query('.ytp-menuitem-content', el)) return el;
+    }
+    return null;
+  };
+  const getMenuScope = session => {
+    const p = getPlayer(session);
+    return (p && ctx.query('.ytp-settings-menu', p)) ? p : (ctx.doc || p);
+  };
+  const syncRateUi = (session, explicitRate) => {
+    if (syncingRateUi) return;
+    const raw = explicitRate ?? session?.video?.playbackRate;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return;
+    const safeRate = normRate(num);
+    const rateText = formatRateText(safeRate);
+    const panelText = formatPanelRateText(safeRate);
+    const menuScope = getMenuScope(session);
+    if (!menuScope || !ctx.query('.ytp-settings-menu', menuScope)) return;
+
+    const p = getPlayer(session);
+    syncingRateUi = true;
+    try {
+      const speedItem = findSpeedMenuItem(menuScope);
+      const contentEl = speedItem ? ctx.query('.ytp-menuitem-content', speedItem) : null;
+      if (contentEl) {
+        const curText = String(contentEl.textContent || '').trim();
+        let nativePlayerRate = NaN;
+        try { nativePlayerRate = Number(p?.getPlaybackRate?.()); } catch {}
+        if (curText && !/^[\d.]+x?$/i.test(curText) && (!Number.isFinite(nativePlayerRate) || Math.abs(nativePlayerRate - 1) < 0.001)) {
+          normalSpeedLabel = curText;
+        }
+        if (Math.abs(safeRate - 1) < 0.001) {
+          const wanted = curText && !/^[\d.]+x?$/i.test(curText) ? curText : (normalSpeedLabel || '1');
+          if (curText !== wanted) contentEl.textContent = wanted;
+        } else if (curText !== rateText) {
+          contentEl.textContent = rateText;
+        }
+      }
+
+      const varPanel = ctx.query('.ytp-variable-speed-panel-content', menuScope);
+      if (varPanel) {
+        const disp = ctx.query('.ytp-variable-speed-panel-display span', varPanel);
+        if (disp && disp.textContent !== panelText) disp.textContent = panelText;
+        const sliderText = ctx.query('.ytp-speedslider-text', varPanel);
+        if (sliderText && sliderText.textContent !== panelText) sliderText.textContent = panelText;
+        const slider = ctx.query('.ytp-varispeed-input-slider, input.ytp-speedslider', varPanel);
+        if (slider) {
+          const sMin = Number(slider.getAttribute?.('min') ?? slider.min) || 0.25;
+          const sMax = Number(slider.getAttribute?.('max') ?? slider.max) || 2;
+          const clamped = clamp(safeRate, sMin, sMax);
+          const pct = sMax > sMin ? ((clamped - sMin) / (sMax - sMin)) * 100 : 0;
+          const valueText = safeRate.toFixed(2);
+          if (slider.getAttribute?.('aria-valuetext') !== valueText) {
+            try { slider.value = String(clamped); } catch {}
+            slider.setAttribute?.('value', String(clamped));
+            slider.setAttribute?.('aria-valuenow', String(clamped));
+            slider.setAttribute?.('aria-valuetext', valueText);
+            try { slider.style?.setProperty?.('--yt-slider-shape-gradient-percent', `${pct}%`); } catch {}
+          }
+        }
+      }
+
+      const radios = ctx.queryAll('.ytp-settings-menu .ytp-menuitem[role="menuitemradio"]', menuScope);
+      if (radios.length) {
+        const title = String(ctx.query('.ytp-settings-menu .ytp-panel-title', menuScope)?.textContent || '').trim();
+        const parseRadioRate = el => {
+          const lbl = String(ctx.query('.ytp-menuitem-label', el)?.textContent || el.textContent || '').trim();
+          if (NORMAL_SPEED_TEXT_RE.test(lbl)) return 1;
+          const m = lbl.match(/^(\d+(?:\.\d+)?)\s*x?$/i);
+          return m ? Number(m[1]) : NaN;
+        };
+        const numericCount = radios.filter(el => Number.isFinite(parseRadioRate(el))).length;
+        if (SPEED_MENU_LABEL_RE.test(title) || (numericCount >= 3 && numericCount === radios.length)) {
+          for (const el of radios) {
+            const val = parseRadioRate(el);
+            const active = Number.isFinite(val) && Math.abs(val - safeRate) < 0.005;
+            const nextState = active ? 'true' : 'false';
+            if (el.getAttribute?.('aria-checked') !== nextState) {
+              el.setAttribute?.('aria-checked', nextState);
+            }
+          }
+        }
+      }
+    } finally {
+      syncingRateUi = false;
+    }
+  };
+
+  const syncPlayerNativeRate = (session, targetRate, { restoreVideo = false, exactOnly = false } = {}) => {
+    const p = getPlayer(session);
+    if (!p || typeof p.setPlaybackRate !== 'function') return;
+    const safeRate = normRate(targetRate);
+    const [minRate, maxRate] = getNativeRateBounds(p);
+    const clamped = clamp(safeRate, minRate, maxRate);
+    const rounded = Math.round(clamped * 20) / 20;
+    const isExact = Math.abs(safeRate - rounded) < 0.001;
+    let curPlayerRate = NaN;
+    try { curPlayerRate = Number(p.getPlaybackRate?.()); } catch {}
+    if (isExact) {
+      if (!exactOnly || !Number.isFinite(curPlayerRate) || Math.abs(curPlayerRate - rounded) >= 0.001) {
+        p.setPlaybackRate(rounded);
+      }
+      return;
+    }
+    if (!Number.isFinite(curPlayerRate) || Math.abs(curPlayerRate - rounded) >= 0.001) {
+      const v = session?.video;
+      p.setPlaybackRate(rounded);
+      if (restoreVideo && v && Number.isFinite(v.playbackRate) && Math.abs(v.playbackRate - safeRate) >= 0.001) {
+        try { v.playbackRate = safeRate; } catch {}
+      }
+    }
+  };
   const isShortsPage = () => /^\/shorts(?:\/|$)/.test(ctx.path || ctx.loc?.pathname || '');
   const isWatchPage = () => !isShortsPage() && WATCH_PATH_RE.test(String(ctx.loc?.pathname || ctx.path || ''));
   const pageKeyOf = () => {
@@ -147,8 +285,121 @@ export const createYoutubeAdapter = ctx => {
 
     isWebFullscreen: () => webFull,
 
-    onVideoChange() {
+    onVideoChange(session) {
       syncRoute();
+      const v = session?.video;
+      if (!v) return;
+      let deferredTimer = 0;
+      let presetTimer = 0;
+      let observedMenu = null;
+      let menuObs = null;
+      let playerObs = null;
+
+      const clearTimers = () => {
+        clearTimeout(deferredTimer);
+        clearTimeout(presetTimer);
+        deferredTimer = presetTimer = 0;
+      };
+
+      const scheduleRateUiSync = () => {
+        syncRateUi(session);
+        clearTimeout(deferredTimer);
+        deferredTimer = setTimeout(() => {
+          deferredTimer = 0;
+          syncRateUi(session);
+        }, 0);
+        deferredTimer?.unref?.();
+      };
+
+      const attachMenuObserver = () => {
+        const player = getPlayer(session);
+        const menu = (player && ctx.query('.ytp-settings-menu', player)) || ctx.query('.ytp-settings-menu');
+        if (!menu || menu === observedMenu) return !!menu;
+        menuObs?.disconnect?.();
+        observedMenu = menu;
+        const MO = ctx.win?.MutationObserver || globalThis.MutationObserver;
+        if (typeof MO === 'function') {
+          menuObs = new MO(() => {
+            if (!syncingRateUi) syncRateUi(session);
+          });
+          try {
+            menuObs.observe(menu, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['style', 'aria-checked'] });
+          } catch {}
+        }
+        syncRateUi(session);
+        return true;
+      };
+
+      const onReady = () => {
+        if (session?.supportsPlaybackRate?.() !== false) {
+          session.rateMemory?.ignoreFor?.(80);
+          syncPlayerNativeRate(session, v.playbackRate, { restoreVideo: true, exactOnly: true });
+        }
+        attachMenuObserver();
+        syncRateUi(session);
+      };
+
+      const player = getPlayer(session);
+      const MO = ctx.win?.MutationObserver || globalThis.MutationObserver;
+      if (!attachMenuObserver() && player && typeof MO === 'function') {
+        playerObs = new MO(() => {
+          if (attachMenuObserver()) {
+            playerObs?.disconnect?.();
+            playerObs = null;
+          }
+        });
+        try { playerObs.observe(player, { childList: true }); } catch {}
+      }
+
+      const onMenuClick = ev => {
+        const preset = ev.target?.closest?.('.ytp-variable-speed-panel-preset-button, .ytp-settings-menu .ytp-menuitem[role="menuitemradio"]');
+        if (!preset || preset.closest?.('.ytp-settings-menu') == null) return;
+        if (ctx.query('.ytp-variable-speed-panel-premium-upsell-icon', preset)) return;
+        const txt = String(ctx.query('.ytp-menuitem-label, span', preset)?.textContent || preset.textContent || '').trim();
+        let wanted = NaN;
+        if (NORMAL_SPEED_TEXT_RE.test(txt)) wanted = 1;
+        else {
+          const m = txt.match(/^(\d+(?:\.\d+)?)\s*x?$/i);
+          if (m) wanted = Number(m[1]);
+        }
+        if (!Number.isFinite(wanted) || wanted <= 0) return;
+        const p = getPlayer(session);
+        const [minRate, maxRate] = getNativeRateBounds(p);
+        if (wanted < minRate - 0.001 || wanted > maxRate + 0.001) return;
+        clearTimeout(presetTimer);
+        presetTimer = setTimeout(() => {
+          presetTimer = 0;
+          attachMenuObserver();
+          if (Math.abs(Number(v.playbackRate) - wanted) >= 0.005) {
+            if (typeof session.setPlaybackRate === 'function') session.setPlaybackRate(wanted, '', { persist: true });
+            else {
+              v.playbackRate = wanted;
+              syncRateUi(session, wanted);
+            }
+          } else {
+            syncRateUi(session);
+          }
+        }, 0);
+        presetTimer?.unref?.();
+      };
+
+      v.addEventListener('ratechange', scheduleRateUiSync);
+      v.addEventListener('loadedmetadata', onReady);
+      v.addEventListener('canplay', onReady);
+      v.addEventListener('playing', onReady);
+      player?.addEventListener?.('click', onMenuClick, true);
+      syncRateUi(session);
+
+      return () => {
+        clearTimers();
+        menuObs?.disconnect?.();
+        playerObs?.disconnect?.();
+        v.removeEventListener('ratechange', scheduleRateUiSync);
+        v.removeEventListener('loadedmetadata', onReady);
+        v.removeEventListener('canplay', onReady);
+        v.removeEventListener('playing', onReady);
+        player?.removeEventListener?.('click', onMenuClick, true);
+      };
     },
 
     getShell(video) {
@@ -185,13 +436,9 @@ export const createYoutubeAdapter = ctx => {
     },
 
     syncRate(session, rate) {
-      const p = getPlayer(session);
-      if (!p || typeof p.setPlaybackRate !== 'function') return;
-      const avail = typeof p.getAvailablePlaybackRates === 'function' ? p.getAvailablePlaybackRates() : null;
-      const ok = Array.isArray(avail) && avail.length
-        ? avail.some(r => Math.abs(Number(r) - rate) < 0.001)
-        : (rate >= 0.25 && rate <= 2);
-      if (ok) p.setPlaybackRate(rate);
+      const safeRate = normRate(rate ?? session?.video?.playbackRate);
+      syncPlayerNativeRate(session, safeRate, { restoreVideo: true });
+      syncRateUi(session, safeRate);
     },
 
     syncVolume(session, { volume, unmute } = {}) {

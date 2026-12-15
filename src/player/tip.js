@@ -1,8 +1,12 @@
 import { climbUp, closest, containsDeep, getStyle } from '../core/dom.js';
 
-const MAX_TIP_ITEMS = 5;
+const MAX_TIP_ITEMS = 3;
 const TIP_DURATION = 1500;
-const TIP_LEAVE_MS = 240;
+const TIP_LEAVE_MS = 300;
+const FLIP_SNAP_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const ITEM_ENTER_CURVE = '0.34s cubic-bezier(0.18, 0.88, 0.28, 1)';
+const ITEM_ENTER_FADE = '0.34s cubic-bezier(0.2, 0.9, 0.3, 1)';
+const ITEM_LEAVE_CURVE = '0.28s cubic-bezier(0.4, 0, 0.8, 0.6)';
 const BASE_BOTTOM = 16;
 const BASE_LEFT = 16;
 const BAR_GAP = 10;
@@ -55,13 +59,13 @@ const TIP_CSS = `
   visibility: visible !important;
   opacity: 1 !important;
   transform: translate3d(0, 0, 0) !important;
-  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transition: transform 0.30s ${FLIP_SNAP_EASE} !important;
   will-change: transform !important;
   contain: layout style !important;
 }
 .h5-video-tip-stack.h5-tip-overlay {
   position: fixed !important;
-  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transition: transform 0.30s ${FLIP_SNAP_EASE} !important;
   will-change: transform !important;
 }
 .h5-video-tip-stack.h5-tip-no-anim {
@@ -91,9 +95,13 @@ const TIP_CSS = `
   backdrop-filter: blur(8px) !important;
   -webkit-backdrop-filter: blur(8px) !important;
   opacity: 0 !important;
-  transform: translate3d(calc(-26px * var(--h5-tip-scale, 1)), 0, 0) !important;
-  will-change: transform, opacity !important;
-  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  transform: translate3d(calc(-36px * var(--h5-tip-scale, 1)), 0, 0) !important;
+  translate: 0 var(--h5-tip-flip-y, 0px) !important;
+  will-change: transform, translate, opacity !important;
+  transition: opacity ${ITEM_ENTER_FADE}, transform ${ITEM_ENTER_CURVE}, translate 0.32s ${FLIP_SNAP_EASE} !important;
+}
+.h5-video-tip-item.h5-tip-flip-prep {
+  transition: opacity ${ITEM_ENTER_FADE}, transform ${ITEM_ENTER_CURVE} !important;
 }
 .h5-video-tip-item.show {
   opacity: 1 !important;
@@ -101,8 +109,11 @@ const TIP_CSS = `
 }
 .h5-video-tip-item.is-leaving {
   opacity: 0 !important;
-  transform: translate3d(calc(-30px * var(--h5-tip-scale, 1)), 0, 0) !important;
-  transition: opacity 0.22s cubic-bezier(0.55, 0, 1, 0.45), transform 0.22s cubic-bezier(0.55, 0, 1, 0.45) !important;
+  transform: translate3d(calc(-40px * var(--h5-tip-scale, 1)), 0, 0) !important;
+  transition: opacity ${ITEM_LEAVE_CURVE}, transform ${ITEM_LEAVE_CURVE}, translate 0.32s ${FLIP_SNAP_EASE} !important;
+}
+.h5-video-tip-item.is-leaving.h5-tip-flip-prep {
+  transition: opacity ${ITEM_LEAVE_CURVE}, transform ${ITEM_LEAVE_CURVE} !important;
 }
 `;
 
@@ -158,7 +169,13 @@ const KNOWN_BAR_SELECTOR = [
   'media-time-range',
   '.txp_bottom',
   '.txp_progress',
-  '.kui-dashboard-0',
+  '.kui-dashboard-dashboard-panel',
+  '.kui-dashboard-bar-container',
+  '.kui-dashboard-timer-container',
+  '[class*="XPlayer_bottom"]',
+  '[class*="defaultController_playCtrl"]',
+  '[class*="progressBar_playProg"]',
+  '[class*="progressEx_container"]',
   '[data-e2e="video-progress-bar"]',
   '[data-testid="scrubber"]',
   '[role="slider"]',
@@ -523,6 +540,8 @@ export class TipManager {
     this.barCache = null;
     this.trackCleanups = [];
     this.nativeActivity = new WeakMap();
+    this.flipTokens = new WeakMap();
+    this.flipSeq = 0;
   }
 
   invalidateBarCache() {
@@ -721,6 +740,10 @@ export class TipManager {
         add(cur);
       }
     }
+    try {
+      const extra = this.ctx.adapter?.getControlScopes?.(video, shell, this.ctx);
+      if (Array.isArray(extra)) for (const el of extra) add(el);
+    } catch {}
     return scopes;
   }
 
@@ -1154,6 +1177,11 @@ export class TipManager {
           this.scheduleSync();
         });
         obs.observe(observeRoot, { attributes: true, attributeFilter: TRACK_ATTRS, childList: true, subtree: true });
+        for (const sc of scopes) {
+          if (sc && sc !== body && sc !== docEl && sc !== observeRoot && !containsDeep(observeRoot, sc)) {
+            obs.observe(sc, { attributes: true, attributeFilter: TRACK_ATTRS, childList: true, subtree: true });
+          }
+        }
         this.trackObserver = obs;
       } catch {}
     }
@@ -1224,14 +1252,86 @@ export class TipManager {
     return stack;
   }
 
+  snapshotItemTops(stack, excludeEl = null) {
+    const tops = new Map();
+    if (!stack || !this.entries.length) return tops;
+    for (const prev of this.entries) {
+      const el = prev?.el;
+      if (!el || el === excludeEl || el.parentNode !== stack) continue;
+      const r = readRect(el);
+      if (r && r.height > 0) tops.set(el, r.top);
+    }
+    return tops;
+  }
+
+  prepareVerticalFlip(tops) {
+    const flipped = [];
+    if (!tops.size) return null;
+    const raf = this.ctx.win?.requestAnimationFrame;
+    if (typeof raf !== 'function') return null;
+    for (const el of tops.keys()) {
+      el.classList?.add?.('h5-tip-flip-prep');
+      this.setStyleProp(el, '--h5-tip-flip-y', '0px');
+    }
+    return {
+      flipped,
+      token: ++this.flipSeq,
+      commitMeasure: () => {
+        for (const [el, prevTop] of tops.entries()) {
+          const after = readRect(el);
+          const dy = after ? prevTop - after.top : 0;
+          if (Math.abs(dy) >= 0.5) {
+            this.setStyleProp(el, '--h5-tip-flip-y', `${dy.toFixed(1)}px`);
+            flipped.push(el);
+          } else {
+            el.classList?.remove?.('h5-tip-flip-prep');
+            el.style?.removeProperty?.('--h5-tip-flip-y');
+          }
+        }
+        return flipped;
+      }
+    };
+  }
+
+  runVerticalFlip(flipped, token, onCommit = null) {
+    if ((!flipped.length || !token) && !onCommit) return;
+    if (flipped.length && token) {
+      for (const el of flipped) this.flipTokens.set(el, token);
+    }
+    const commit = () => {
+      if (flipped.length && token) {
+        for (const el of flipped) {
+          if (this.flipTokens.get(el) !== token || el.isConnected === false) continue;
+          el.classList?.remove?.('h5-tip-flip-prep');
+          el.style?.removeProperty?.('--h5-tip-flip-y');
+        }
+      }
+      onCommit?.();
+    };
+    const raf = this.ctx.win?.requestAnimationFrame;
+    if (typeof raf === 'function') {
+      raf(() => raf(commit));
+    } else {
+      commit();
+    }
+  }
+
   removeEntry(entry) {
     if (!entry) return;
     clearTimeout(entry.hideTimer);
     clearTimeout(entry.removeTimer);
     entry.hideTimer = entry.removeTimer = null;
+    const stack = this.activeStack;
+    const remainingCount = this.entries.length - 1;
+    const tops = stack && remainingCount > 0 ? this.snapshotItemTops(stack, entry.el) : new Map();
+    const prep = tops.size ? this.prepareVerticalFlip(tops) : null;
     try { entry.el?.remove?.(); } catch {}
     const idx = this.entries.indexOf(entry);
     if (idx !== -1) this.entries.splice(idx, 1);
+    if (prep) {
+      const flipped = prep.commitMeasure();
+      this.runVerticalFlip(flipped, prep.token);
+    }
     if (!this.entries.length) {
       this.stopTracking();
       this.activeHost = null;
@@ -1271,29 +1371,27 @@ export class TipManager {
     const bottom = this.computeBottomOffset(host, video, shell, styleCache, rectCache);
     this.applyStackPosition(stack, bottom, rectCache);
 
+    const prevTops = this.snapshotItemTops(stack);
+    const prep = prevTops.size ? this.prepareVerticalFlip(prevTops) : null;
+
     const item = this.ctx.doc.createElement('div');
     item.className = 'h5-video-tip-item';
     item.textContent = msg;
     stack.appendChild(item);
+
+    const flipped = prep ? prep.commitMeasure() : [];
+    const flipToken = prep ? prep.token : 0;
 
     const entry = { el: item, host, mount, leaving: false, hideTimer: null, removeTimer: null };
     entry.hideTimer = setTimeout(() => this.dismiss(entry), TIP_DURATION);
     entry.hideTimer?.unref?.();
     this.entries.push(entry);
 
-    // Trigger enter slide-in transition without synchronous forced reflow (`offsetHeight`) on rapid hotkeys:
-    // double-rAF guarantees the initial `-24px` frame is painted before adding `.show` in real browsers.
-    const raf = this.ctx.win?.requestAnimationFrame;
-    if (typeof raf === 'function') {
-      raf(() => {
-        if (entry.leaving || item.isConnected === false) return;
-        raf(() => {
-          if (!entry.leaving && item.isConnected !== false) item.classList.add('show');
-        });
-      });
-    } else {
-      item.classList.add('show');
-    }
+    // Trigger enter slide-in & FLIP vertical glide together on the same painted frame:
+    // double-rAF guarantees both `-36px` initial x and `--h5-tip-flip-y` are committed before transitioning.
+    this.runVerticalFlip(flipped, flipToken, () => {
+      if (!entry.leaving && item.isConnected !== false) item.classList.add('show');
+    });
 
     // Keep at most MAX_TIP_ITEMS active entries; fade out oldest upward.
     const active = this.entries.filter(e => !e.leaving);

@@ -153,9 +153,16 @@ export class FullPage {
 
   shouldFillNode(el, baseRect, baseArea) {
     if (!el || el.nodeType !== 1) return false;
-    if (FILL_TAGS.test(el.tagName)) return true;
+    const tag = String(el.tagName || '').toUpperCase();
     const st = this.ctx.win.getComputedStyle?.(el);
     if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+    if (tag === 'IFRAME') {
+      if (st?.pointerEvents === 'none' || /magicdanmaku|danmaku|barrage|comment|bullet/i.test(nodeMetaText(el))) {
+        return false;
+      }
+      return true;
+    }
+    if (FILL_TAGS.test(tag)) return true;
     const r = el.getBoundingClientRect();
     const minArea = Math.max(MIN_VISIBLE_AREA, baseArea * 0.35);
     if (r.width * r.height < minArea || r.width < Math.max(80, baseRect.width * 0.35) || r.height < Math.max(60, baseRect.height * 0.35)) {

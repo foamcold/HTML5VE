@@ -1,47 +1,4 @@
-import { doClick } from '../core/dom.js';
-
 export const createSimpleAdapters = ctx => {
-  const clickOrHover = (primary, fallback) => {
-    const btn = ctx.query(primary);
-    if (btn) return doClick(ctx.doc, btn);
-    const more = ctx.query('.kui-more-0, more-control');
-    if (more) {
-      more.dispatchEvent(new MouseEvent('mouseenter'));
-      setTimeout(() => doClick(ctx.doc, ctx.query(fallback)), 50);
-    }
-  };
-
-  const youku = {
-    id: 'youku',
-    match: () => ctx.domain === 'youku',
-    selectors: { shell: '.youku-film-player, #ykPlayer, #youku-player, .yk-player' },
-    controls: {
-      webFullscreen: () => clickOrHover('.kui-webfullscreen-icon-0, #webfullscreen-icon, .kui-webfullscreen2-icon-0', '.kui-webfullscreen2-icon-0'),
-      fullscreen: () => clickOrHover('.kui-fullscreen-icon-0, #fullscreen-icon, .kui-fullscreen2-icon-0', '.kui-fullscreen2-icon-0')
-    },
-    onVideoChange(session) {
-      const sync = () => {
-        if (!session.video) return;
-        const pct = `${Math.round(session.video.volume * 100)}%`;
-        const cur = ctx.query('.kui-volumecontrol-volume-current');
-        const thumb = ctx.query('.kui-volumecontrol-input-range-thumb');
-        const tip = ctx.query('.kui-volumecontrol-volume-tip, #volume-tip');
-        if (cur) cur.style.height = cur.style.width = pct;
-        if (thumb) thumb.style.bottom = thumb.style.left = pct;
-        if (tip) tip.textContent = pct;
-      };
-      session.video.addEventListener('volumechange', sync);
-      sync();
-      return () => session.video.removeEventListener('volumechange', sync);
-    }
-  };
-
-  const douyin = {
-    id: 'douyin',
-    match: () => ctx.domain === 'douyin',
-    setup() { ctx.mergeConfig({ smartVideo: true }); }
-  };
-
   const vod115 = {
     id: '115vod',
     match: () => ctx.domain === '115' || ctx.host.includes('115vod'),
@@ -81,25 +38,5 @@ export const createSimpleAdapters = ctx => {
     }
   };
 
-  const iqiyi = {
-    id: 'iqiyi',
-    match: () => ctx.domain === 'iqiyi',
-    selectors: {
-      shell: '.XPlayer_root__eWzab',
-      webFullscreen: 'div[class*="playerButtons_videofullBtn"]',
-      fullscreen: 'div[class*="playerButtons_fullScreenBtn"], div[data-ai-entity="全屏按钮"]'
-    },
-    hotkeys: { delete: [38, 40] },
-    onVideoChange(session) {
-      const sync = () => {
-        const el = ctx.query('.playerButtons_txtBtn__3p85H #text, div[class*="playerButtons_txtBtn"] #text');
-        if (el) el.textContent = session.video.playbackRate === 1 ? '倍速' : `${session.video.playbackRate.toFixed(1)}X`;
-      };
-      session.video.addEventListener('ratechange', sync);
-      sync();
-      return () => session.video.removeEventListener('ratechange', sync);
-    }
-  };
-
-  return [youku, douyin, vod115, iqiyi];
+  return [vod115];
 };

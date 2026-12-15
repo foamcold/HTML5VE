@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AdapterRegistry } from '../src/adapters/index.js';
 import { RuntimeContext } from '../src/core/context.js';
+import { VideoRegistry } from '../src/core/video-registry.js';
 import { SHIFT_MASK, mouseDblKeyId, mouseKeyId } from '../src/core/keys.js';
 import { ActionRegistry } from '../src/input/actions.js';
+import { HotkeyManager } from '../src/input/hotkeys.js';
+import { MouseHotkeyManager } from '../src/input/mouse.js';
+import { captureVideoScreenshot } from '../src/player/screenshot.js';
 import { PlayerSession } from '../src/player/session.js';
 import { SettingsPanel } from '../src/ui/settings-panel.js';
 import { createEnv } from './helpers/fake-dom.mjs';
@@ -164,7 +168,7 @@ test('settings-panel: search, pagination, page size, shortcut append/cancel/mous
   ctx.currentSession.destroy();
 });
 
-test('adapters: YouTube, Bilibili, TikTok (scoped cards, cinema, React fiber volume), X/Twitter & Tencent', () => {
+test('adapters: YouTube, Bilibili, TikTok (scoped cards, cinema, React fiber volume), X/Twitter & Tencent', async () => {
   // 1. Bilibili keeps Space active and marks live.* as isLive
   {
     const env = createEnv({ href: 'https://live.bilibili.com/123' });
@@ -388,21 +392,316 @@ test('adapters: YouTube, Bilibili, TikTok (scoped cards, cinema, React fiber vol
     reg.destroy();
   }
 
-  // 4. Tencent deletes conflicting keys & activates fake session
+  // 4. Tencent supports full PlayerSession on fake-iframe-video (no deleted hotkeys, WASM rate clamp, volumeGain, webFullscreen, next, pip, DRM screenshot)
   {
-    const env = createEnv({ href: 'https://v.qq.com/x/cover/123.html' });
+    const env = createEnv({ href: 'https://v.qq.com/x/cover/mzc00200aaogpgh/r0047gdjpw6.html' });
+    env.win.ThumbPlayerKernelWasm = { MIN_PLAYBACK_RATE: 0.5, MAX_PLAYBACK_RATE: 3 };
     const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
     const actions = new ActionRegistry(ctx);
+    const pc = env.doc.createElement('div');
+    pc.id = 'player-component';
+    const vc = env.doc.createElement('div');
+    vc.className = 'txp_videos_container';
     const fakePlayer = env.doc.createElement('fake-iframe-video');
-    env.doc.body.appendChild(fakePlayer);
+    fakePlayer.readyState = 4;
+    fakePlayer.playbackRate = 1;
+    fakePlayer.volume = 0.5;
+    fakePlayer.muted = false;
+    fakePlayer.volumeGain = 1;
+    fakePlayer.duration = 1200;
+    fakePlayer.currentTime = 45;
+    fakePlayer._rect = { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 };
+    fakePlayer.setAttribute('capturetype', 'none');
+    let pipCalls = [];
+    fakePlayer.requestPictureInPicture = async () => { pipCalls.push('enter'); };
+    fakePlayer.exitPictureInPicture = async () => { pipCalls.push('exit'); };
+    fakePlayer.captureVideo = async () => { throw new Error('captureType must be set'); };
+
+    const volBtn = env.doc.createElement('div');
+    volBtn.className = 'txp_btn_volume';
+    const volText = env.doc.createElement('span');
+    volText.className = 'txp_volume_text';
+    const volBar = env.doc.createElement('div');
+    volBar.className = 'txp_volume_range_current';
+    const gainCur = env.doc.createElement('div');
+    gainCur.className = 'txp_audio_gain_range_cur';
+    const webBtn = env.doc.createElement('div');
+    webBtn.className = 'txp_btn_fake';
+    const dmIframe = env.doc.createElement('iframe');
+    dmIframe.id = 'magicdanmaku-iframe-wrapper';
+    dmIframe._rect = { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 };
+    const innerMsgs = [];
+    const innerWin = {
+      postMessage(msg) {
+        innerMsgs.push(msg);
+        if (msg?.id === 'h5ve:tencent-capture') {
+          env.win.dispatchEvent({
+            type: 'message',
+            data: { id: 'h5ve:tencent-capture-result', reqId: msg.reqId, ok: true, dataUrl: 'data:image/png;base64,iVBORw0KGgo=' }
+          });
+        }
+      }
+    };
+    const wasmIframe = env.doc.createElement('iframe');
+    wasmIframe.setAttribute('src', 'https://vm.gtimg.cn/thumbplayer/txv/wasm/1.0.56/fake-video-element-iframe.html');
+    wasmIframe.contentWindow = innerWin;
+    vc.appendChild(fakePlayer);
+    pc.appendChild(vc);
+    pc.appendChild(dmIframe);
+    pc.appendChild(wasmIframe);
+    pc.appendChild(volBtn);
+    pc.appendChild(volText);
+    pc.appendChild(volBar);
+    pc.appendChild(gainCur);
+    pc.appendChild(webBtn);
+    env.doc.body.appendChild(pc);
+
+    // Episode list for next episode lookup
+    const ep1 = env.doc.createElement('div');
+    ep1.className = 'episode-item selected normal-font';
+    ep1.setAttribute('dt-params', 'cid=mzc00200aaogpgh&vid=r0047gdjpw6');
+    const ep2 = env.doc.createElement('div');
+    ep2.className = 'episode-item normal-font';
+    ep2.setAttribute('dt-params', 'cid=mzc00200aaogpgh&vid=l0047g4rd5u');
+    env.doc.body.appendChild(ep1);
+    env.doc.body.appendChild(ep2);
+
     const reg = new AdapterRegistry(ctx, actions);
     const ad = reg.apply();
     assert.equal(ad.id, 'tencent');
-    assert.equal(actions.has(37), false); // Left arrow removed
-    assert.equal(actions.has(32), true);  // Space kept
-    assert.equal(ctx.currentSession?._h5veTencentFake, true);
+    assert.ok(env.gm.styles.some(s => s.includes('#magicdanmaku-iframe-wrapper')));
+    // No core hotkeys deleted
+    for (const k of [37, 38, 39, 40, 32, 68, 70, 77, 80]) assert.equal(actions.has(k), true);
+
+    const vreg = new VideoRegistry(ctx);
+    assert.equal(vreg.findActiveVideo(), fakePlayer);
+
+    const session = new PlayerSession(ctx, fakePlayer, ad);
+    assert.equal(session.shell, pc);
+
+    // Playback rate clamping to WASM [0.5, 3]
+    session.setPlaybackRate(4);
+    assert.equal(fakePlayer.playbackRate, 3);
+    session.setPlaybackRate(0.2);
+    assert.equal(fakePlayer.playbackRate, 0.5);
+    session.armHoldSpeed(5);
+    assert.equal(fakePlayer.playbackRate, 3);
+    session.endHoldSpeed();
+
+    // Native volumeGain boost (Tencent dB scale [0, 2]: 0 = 1.0x/0dB, 2*log10(gain) for >100%) + UI sync
+    ctx.GM.setValue('volumeLimit', 300);
+    session.setVolume(2.0, { unmute: true, showTip: true });
+    assert.equal(fakePlayer.volume, 1);
+    assert.equal(fakePlayer.volumeGain, 0.602);
+    assert.equal(session.boostedLevel, 2);
+    assert.equal(volText.textContent, '100');
+    assert.equal(volBar.style.height, '100%');
+    assert.equal(gainCur.style.width, '30%');
+    session.setVolume(0.1);
+    assert.equal(fakePlayer.volumeGain, 0);
+    assert.equal(volText.textContent, '10');
+    assert.equal(gainCur.style.width, '0%');
+
+    // Web fullscreen toggle + Esc exit (danmaku iframe stays transparent and NOT marked gm-fp-fillBox)
+    assert.ok(env.gm.styles.some(s => s.includes('#magicdanmaku-iframe-wrapper') && s.includes('background: transparent !important')));
+    session.toggleWebFullscreen();
+    assert.equal(session.fullPage._isFull, true);
+    assert.equal(dmIframe.classList.contains('gm-fp-fillBox'), false);
+    assert.equal(webBtn.dataset.status, 'true');
+    session.exitFullscreenOrWebFullscreen();
+    assert.equal(session.fullPage._isFull, false);
+
+    // Document Picture-in-Picture fallback when documentPictureInPicture exists, plus legacy toggle fallback
+    let docPipClosed = false;
+    // Tencent native .txp_btn_pip (inside auto-hidden bar, inside doc-pip window & when main video detaches) works via I key on both windows
+    const nativeBtn = env.doc.createElement('div');
+    nativeBtn.className = 'txp_btn txp_btn_pip';
+    let nativePipClicks = 0;
+    const pipDocEnv = createEnv({ href: 'about:blank' });
+    const nativePipDoc = pipDocEnv.doc;
+    const nativeExitBtn = nativePipDoc.createElement('div');
+    nativeExitBtn.className = 'txp_btn txp_btn_pip';
+    nativePipDoc.body.appendChild(nativeExitBtn);
+    const nativePipWin = Object.assign(pipDocEnv.win, { closed: false, close() { nativePipWin.closed = true; } });
+    const docPipListeners = new Map();
+    env.win.documentPictureInPicture = {
+      window: null,
+      addEventListener(type, fn) { docPipListeners.set(type, fn); },
+      removeEventListener(type, fn) { if (docPipListeners.get(type) === fn) docPipListeners.delete(type); }
+    };
+    nativeBtn.click = () => {
+      nativePipClicks++;
+      env.win.documentPictureInPicture.window = nativePipWin;
+      nativePipWin.closed = false;
+      pc.removeChild(fakePlayer);
+      docPipListeners.get('enter')?.({ window: nativePipWin });
+    };
+    nativeExitBtn.click = () => {
+      nativePipClicks++;
+      env.win.documentPictureInPicture.window = null;
+      nativePipWin.closed = true;
+      pc.appendChild(fakePlayer);
+    };
+    pc.appendChild(nativeBtn);
+    ctx.currentSession = session;
+    const hk = new HotkeyManager(ctx, actions, () => ctx.currentSession);
+    hk.start();
+    const fireKeyI = targetWin => {
+      const ev = { keyCode: 73, key: 'i', code: 'KeyI', isTrusted: true, target: targetWin.document.body, preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} };
+      targetWin.dispatchEvent({ ...ev, type: 'keydown' });
+      targetWin.dispatchEvent({ ...ev, type: 'keyup' });
+    };
+    // Press I on main window -> enters native doc-pip, then press I inside doc-pip window -> exits!
+    fireKeyI(env.win);
+    assert.equal(nativePipClicks, 1);
+    fireKeyI(nativePipWin);
+    assert.equal(nativePipClicks, 2);
+    // Enter again -> press I on main window while fakePlayer is detached -> still exits!
+    fireKeyI(env.win);
+    assert.equal(nativePipClicks, 3);
+    fireKeyI(env.win);
+    assert.equal(nativePipClicks, 4);
+    hk.stop();
+    nativeBtn.classList.add('txp_disabled');
+
+    const pipDoc = createEnv({ href: 'about:blank' }).doc;
+    const pipWin = {
+      document: pipDoc,
+      closed: false,
+      addEventListener() {},
+      removeEventListener() {},
+      close() { docPipClosed = true; pipWin.closed = true; }
+    };
+    env.win.documentPictureInPicture = { requestWindow: async () => pipWin };
+    session.togglePip();
+    await new Promise(r => setTimeout(r, 15));
+    assert.ok(innerMsgs.some(m => m?.id === 'h5ve:tencent-pip-start'));
+    session.togglePip();
+    assert.equal(docPipClosed, true);
+    assert.ok(innerMsgs.some(m => m?.id === 'h5ve:tencent-pip-stop'));
+
+    delete env.win.documentPictureInPicture;
+    session.togglePip();
+    session.togglePip();
+    assert.deepEqual(pipCalls, ['enter', 'exit']);
+
+    // Next episode extraction
+    let navTarget = null;
+    ctx.loc.assign = u => { navTarget = u; };
+    session.playNext();
+    assert.equal(navTarget, '/x/cover/mzc00200aaogpgh/l0047g4rd5u.html');
+
+    // Cross-iframe WASM canvas screenshot capture succeeds cleanly; visible DRM notice blocks capture cleanly
+    const shotOk = await captureVideoScreenshot(session);
+    assert.equal(shotOk, true);
+    assert.ok(innerMsgs.some(m => m?.id === 'h5ve:tencent-capture'));
+
+    const drmNotice = env.doc.createElement('div');
+    drmNotice.className = 'drm-recording-notice';
+    drmNotice.style.display = 'block';
+    pc.appendChild(drmNotice);
+    const drmShot = await captureVideoScreenshot(session);
+    assert.equal(drmShot, false);
+
+    session.destroy();
     reg.destroy();
     assert.equal(ctx.currentSession, null);
+  }
+
+  // 4b. Tencent thumbplayer WASM iframe sets preserveDrawingBuffer on WebGL, finds Shadow DOM canvas & transfers PiP/capture frames
+  {
+    const env = createEnv({ href: 'https://vm.gtimg.cn/thumbplayer/txv/wasm/1.0.56/fake-video-element-iframe.html' });
+    let seenAttrs = null;
+    function FakeCanvas() {}
+    FakeCanvas.prototype.getContext = function origGetContext(type, attrs) {
+      seenAttrs = { type, attrs };
+      return {};
+    };
+    env.win.HTMLCanvasElement = FakeCanvas;
+    const parentMsgs = [];
+    const parentWin = { postMessage(msg, _origin, transfer) { parentMsgs.push({ msg, transfer }); } };
+    env.win.parent = env.win.top = parentWin;
+    env.win.createImageBitmap = async c => ({ width: c.width, height: c.height, close() {} });
+
+    // Mount WASM canvas inside custom element shadowRoot just like FakeVideoElement.createShadowRoot()
+    const container = env.doc.createElement('div');
+    container.id = 'fake-video-container';
+    const fakeCustom = env.doc.createElement('fake-video-element');
+    const shadow = env.doc.createElement('div');
+    shadow.nodeType = 11;
+    shadow.host = fakeCustom;
+    fakeCustom.shadowRoot = shadow;
+    const wasmCanvas = env.doc.createElement('canvas');
+    wasmCanvas.width = 864;
+    wasmCanvas.height = 368;
+    shadow.appendChild(wasmCanvas);
+    container.appendChild(fakeCustom);
+    env.doc.body.appendChild(container);
+
+    const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+    const actions = new ActionRegistry(ctx);
+    const reg = new AdapterRegistry(ctx, actions);
+    const ad = reg.apply();
+    assert.equal(ad.id, 'tencent');
+    new FakeCanvas().getContext('webgl', { preserveDrawingBuffer: false, antialias: false });
+    assert.equal(seenAttrs.attrs.preserveDrawingBuffer, true);
+    assert.equal(seenAttrs.attrs.antialias, false);
+
+    // Trigger PiP start from parent -> should find Shadow DOM canvas and post ImageBitmap back
+    env.win.dispatchEvent({ type: 'message', source: parentWin, origin: 'https://v.qq.com', data: { id: 'h5ve:tencent-pip-start' } });
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(parentMsgs.some(p => p.msg?.id === 'h5ve:tencent-pip-frame' && p.msg?.bitmap?.width === 864));
+    env.win.dispatchEvent({ type: 'message', source: parentWin, origin: 'https://v.qq.com', data: { id: 'h5ve:tencent-pip-stop' } });
+
+    reg.destroy();
+    FakeCanvas.prototype.getContext('webgl', { preserveDrawingBuffer: false });
+    assert.equal(seenAttrs.attrs.preserveDrawingBuffer, false);
+  }
+
+  // 4c. Tencent volume memory syncs native localStorage keys and defends non-zero volume against site 0-volume/mute restore on refresh
+  {
+    const env = createEnv({ href: 'https://v.qq.com/x/cover/mzc00200aaogpgh/r0047gdjpw6.html' });
+    const store = new Map([['thumbplayer-h5-volume', '0'], ['thumbplayer-h5-volume:muted', 'true']]);
+    env.win.localStorage = {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); }
+    };
+    env.gm.setValue('volumeLevel:qq', 0.1);
+    const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+    const actions = new ActionRegistry(ctx);
+    const fakePlayer = env.doc.createElement('fake-iframe-video');
+    fakePlayer.volume = 0;
+    fakePlayer.muted = true;
+    fakePlayer.readyState = 4;
+    env.doc.body.appendChild(fakePlayer);
+
+    const reg = new AdapterRegistry(ctx, actions);
+    const ad = reg.apply();
+    // setup() pre-syncs localStorage before SuperPlayer reads cache
+    assert.equal(store.get('thumbplayer-h5-volume'), '0.1');
+    assert.equal(store.get('thumbplayer-h5-volume:muted'), 'false');
+
+    const session = new PlayerSession(ctx, fakePlayer, ad);
+    assert.equal(fakePlayer.volume, 0.1);
+    assert.equal(fakePlayer.muted, false);
+
+    // Late site cache reset back to 0 + muted on playing triggers immediate restore + unmute
+    session.volumeMemory.ignoreUntil = 0;
+    fakePlayer.volume = 0;
+    fakePlayer.muted = true;
+    fakePlayer.dispatchEvent({ type: 'volumechange' });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(fakePlayer.volume, 0.1);
+    assert.equal(fakePlayer.muted, false);
+
+    // Explicit script volume change updates both GM and localStorage
+    session.setVolume(0.25, { persist: true, unmute: true });
+    assert.equal(env.gm.getValue('volumeLevel:qq'), 0.25);
+    assert.equal(store.get('thumbplayer-h5-volume'), '0.25');
+    assert.equal(store.get('thumbplayer-h5-volume:muted'), 'false');
+
+    session.destroy();
+    reg.destroy();
   }
 
   // 5. Baidu Pan prioritizes file player shell, ignores VIP ad promo video, and injects rotation centering CSS
@@ -885,4 +1184,1111 @@ test('youtube: auto-enters web fullscreen by default (toggleable), places masthe
 
   reg.destroy();
   assert.equal(env.doc.body.classList.contains('gm-fp-body'), false);
+});
+
+test('youtube: syncRate syncs non-preset speeds (1.3x), over-max speeds (3x), variable-speed & settings menu UI', async () => {
+  const env = createEnv({ href: 'https://www.youtube.com/watch?v=rateSyncTest' });
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+
+  const player = env.doc.createElement('div');
+  player.id = 'movie_player';
+  player.className = 'html5-video-player';
+  let playerRate = 1;
+  let menuSpeedContent = null;
+  player.getAvailablePlaybackRates = () => [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+  player.getPlaybackRate = () => playerRate;
+  player.setPlaybackRate = r => {
+    playerRate = Math.min(2, Math.max(0.25, Math.round(Number(r) * 20) / 20));
+    video.playbackRate = playerRate;
+    if (menuSpeedContent) menuSpeedContent.textContent = playerRate === 1 ? '正常' : String(playerRate);
+  };
+
+  const video = env.doc.createElement('video');
+  video.playbackRate = 1;
+  player.appendChild(video);
+  env.doc.body.appendChild(player);
+
+  const reg = new AdapterRegistry(ctx, actions);
+  const ad = reg.apply();
+  assert.equal(ad.id, 'youtube');
+  const session = {
+    video,
+    shell: player,
+    supportsPlaybackRate: () => true,
+    setPlaybackRate: (rate) => {
+      ad.syncRate(session, rate);
+      video.playbackRate = rate;
+      video.dispatchEvent({ type: 'ratechange' });
+    }
+  };
+  const cleanup = ad.onVideoChange(session);
+  try {
+
+  // Build YouTube settings menu lazily (simulating user opening settings later)
+  const settingsMenu = env.doc.createElement('div');
+  settingsMenu.className = 'ytp-settings-menu';
+  const panelMenu = env.doc.createElement('div');
+  panelMenu.className = 'ytp-panel-menu';
+  const speedItem = env.doc.createElement('div');
+  speedItem.className = 'ytp-menuitem';
+  speedItem.setAttribute('role', 'menuitem');
+  speedItem.setAttribute('aria-haspopup', 'true');
+  const speedIcon = env.doc.createElement('svg');
+  const speedPath = env.doc.createElement('path');
+  speedPath.setAttribute('d', 'M12 1c1.44 0 2.87.28');
+  speedIcon.appendChild(speedPath);
+  const speedLbl = env.doc.createElement('div');
+  speedLbl.className = 'ytp-menuitem-label';
+  speedLbl.textContent = '播放速度';
+  menuSpeedContent = env.doc.createElement('div');
+  menuSpeedContent.className = 'ytp-menuitem-content';
+  menuSpeedContent.textContent = '正常';
+  speedItem.appendChild(speedIcon);
+  speedItem.appendChild(speedLbl);
+  speedItem.appendChild(menuSpeedContent);
+  panelMenu.appendChild(speedItem);
+  settingsMenu.appendChild(panelMenu);
+
+  const varPanel = env.doc.createElement('div');
+  varPanel.className = 'ytp-variable-speed-panel-content';
+  const dispWrap = env.doc.createElement('div');
+  dispWrap.className = 'ytp-variable-speed-panel-display';
+  const dispSpan = env.doc.createElement('span');
+  dispSpan.textContent = '1.00x';
+  dispWrap.appendChild(dispSpan);
+  const sliderTxt = env.doc.createElement('p');
+  sliderTxt.className = 'ytp-speedslider-text';
+  sliderTxt.textContent = '1.00x';
+  const slider = env.doc.createElement('input');
+  slider.className = 'ytp-input-slider ytp-speedslider ytp-varispeed-input-slider';
+  slider.setAttribute('min', '0.25');
+  slider.setAttribute('max', '2');
+  const chip2 = env.doc.createElement('button');
+  chip2.className = 'ytp-button ytp-variable-speed-panel-preset-button ytp-variable-speed-panel-button';
+  chip2.textContent = '2.0';
+  const chip3Upsell = env.doc.createElement('button');
+  chip3Upsell.className = 'ytp-button ytp-variable-speed-panel-preset-button ytp-variable-speed-panel-button';
+  const upsellIcon = env.doc.createElement('div');
+  upsellIcon.className = 'ytp-variable-speed-panel-premium-upsell-icon';
+  const upsellSpan = env.doc.createElement('span');
+  upsellSpan.textContent = '3.0';
+  chip3Upsell.appendChild(upsellIcon);
+  chip3Upsell.appendChild(upsellSpan);
+  varPanel.appendChild(dispWrap);
+  varPanel.appendChild(sliderTxt);
+  varPanel.appendChild(slider);
+  varPanel.appendChild(chip2);
+  varPanel.appendChild(chip3Upsell);
+  settingsMenu.appendChild(varPanel);
+
+  // First set 3x BEFORE settings menu is attached; then attach settings menu lazily
+  session.setPlaybackRate(3);
+  assert.equal(playerRate, 2);
+  assert.equal(video.playbackRate, 3);
+  player.appendChild(settingsMenu);
+  for (const obs of env.observers) obs.trigger([{ target: player, type: 'childList' }]);
+  assert.equal(menuSpeedContent.textContent, '3');
+  assert.equal(dispSpan.textContent, '3.00x');
+  assert.equal(sliderTxt.textContent, '3.00x');
+  assert.equal(slider.getAttribute('aria-valuetext'), '3.00');
+
+  // Non-preset rate (1.3x) syncs through YouTube player.setPlaybackRate AND settings UI
+  session.setPlaybackRate(1.3);
+  assert.equal(playerRate, 1.3);
+  assert.equal(video.playbackRate, 1.3);
+  assert.equal(menuSpeedContent.textContent, '1.3');
+  assert.equal(dispSpan.textContent, '1.30x');
+
+  // At 3.0x (where playerRate is clamped at 2), clicking 2.0 preset lowers rate back to 2.0
+  session.setPlaybackRate(3);
+  assert.equal(video.playbackRate, 3);
+  chip2.dispatchEvent({ type: 'click', target: chip2, bubbles: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(video.playbackRate, 2);
+  assert.equal(menuSpeedContent.textContent, '2');
+
+  // Restoring to 1.0x preserves localized '正常' label
+  session.setPlaybackRate(1);
+  assert.equal(playerRate, 1);
+  assert.equal(menuSpeedContent.textContent, '正常');
+  assert.equal(dispSpan.textContent, '1.00x');
+  } finally {
+    cleanup?.();
+    reg.destroy();
+  }
+});
+
+test('iqiyi adapter: split DOM shell, rate button selector, volume UI/storage sync, webFullscreen/fullscreen/next', () => {
+  const lsStore = new Map([['QiyiPlayerVoice', '0'], ['QiyiPlayerMuted', '1']]);
+  const env = createEnv({
+    href: 'https://www.iqiyi.com/v_o5999g9dp0.html'
+  });
+  env.win.navigator.userActivation.hasBeenActive = false;
+  env.gm.setValue('volumeLevel:iqiyi', 0.35);
+  env.win.localStorage = {
+    getItem: k => (lsStore.has(k) ? lsStore.get(k) : null),
+    setItem: (k, v) => { lsStore.set(k, String(v)); },
+    removeItem: k => { lsStore.delete(k); }
+  };
+
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  const reg = new AdapterRegistry(ctx, actions);
+  const ad = reg.apply();
+  assert.equal(ad.id, 'iqiyi');
+  assert.equal(actions.getActionIdForKey(38, 'tap'), 'volumeUp');
+  assert.equal(actions.getActionIdForKey(40, 'tap'), 'volumeDown');
+  // setup() pre-syncs iQIYI localStorage from remembered volume
+  assert.equal(lsStore.get('QiyiPlayerVoice'), '0.35');
+  assert.equal(lsStore.get('QiyiPlayerMuted'), '0');
+
+  // Skeleton player tree holding real video
+  const areaLeft = env.doc.createElement('div');
+  areaLeft.id = 'areaLeftContainer';
+  const video = env.doc.createElement('video');
+  video.className = 'inner-video';
+  video.muted = true;
+  video.volume = 0;
+  areaLeft.appendChild(video);
+  env.doc.body.appendChild(areaLeft);
+
+  // Disabled outer video placeholder
+  const outerVideo = env.doc.createElement('video');
+  outerVideo.className = 'player_outer_video';
+  outerVideo.setAttribute('disabled', '');
+  env.doc.body.appendChild(outerVideo);
+  assert.equal(ad.isIgnoredVideo(outerVideo), true);
+  assert.equal(ad.isIgnoredVideo(video), false);
+
+  // Sibling #root > XPlayer_root with #video overlay chrome & #tvg sidebar
+  const xroot = env.doc.createElement('div');
+  xroot.className = 'XPlayer_root__eWzab';
+  const xState = { volume: 0, mute: true, webFull: false, nextCalled: 0 };
+  const xCtx = {
+    playerCtrl: {
+      get volume() { return xState.volume; },
+      get mute() { return xState.mute; },
+      setVolume(v) {
+        xState.volume = v;
+        if (v > 0) { xState.mute = false; video.muted = false; } // Mirrors real iQIYI setVolume() side effect
+      },
+      setMute(m) { xState.mute = m; }
+    },
+    uiCtrl: {
+      isVideoFull: () => xState.webFull,
+      videoFull: next => { xState.webFull = !!next; }
+    },
+    videoCtrl: {
+      next: () => { xState.nextCalled++; }
+    }
+  };
+  xroot.__reactFiber$test = { memoizedProps: { value: xCtx } };
+
+  const xVideoOverlay = env.doc.createElement('div');
+  xVideoOverlay.id = 'video';
+  const bottomBar = env.doc.createElement('div');
+  bottomBar.className = 'XPlayer_bottom__xzRnb';
+  const danmu = env.doc.createElement('div');
+  danmu.className = 'danmaku-item';
+
+  // Subtitle button comes BEFORE speed button in DOM order
+  const subBtn = env.doc.createElement('div');
+  subBtn.className = 'playerButtons_txtBtn__3p85H';
+  subBtn.setAttribute('data-ai-entity', '字幕按钮');
+  const subText = env.doc.createElement('span');
+  subText.id = 'text';
+  subText.textContent = '字幕';
+  subBtn.appendChild(subText);
+
+  const speedWrap = env.doc.createElement('div');
+  speedWrap.setAttribute('data-xplayer-control-key', 'speed');
+  const speedBtn = env.doc.createElement('div');
+  speedBtn.className = 'playerButtons_txtBtn__3p85H';
+  speedBtn.setAttribute('data-ai-entity', '倍速按钮');
+  const speedText = env.doc.createElement('span');
+  speedText.id = 'text';
+  speedText.textContent = '倍速';
+  speedBtn.appendChild(speedText);
+  speedWrap.appendChild(speedBtn);
+
+  const nextWrap = env.doc.createElement('div');
+  nextWrap.setAttribute('data-xplayer-control-key', 'next');
+  const nextBtn = env.doc.createElement('div');
+  nextBtn.className = 'playerButtons_playNext__-yjDA';
+  nextBtn.click = () => { xState.nextCalled++; };
+  nextWrap.appendChild(nextBtn);
+
+  const tvg = env.doc.createElement('div');
+  tvg.id = 'tvg';
+  const tvgItem = env.doc.createElement('div');
+  tvg.appendChild(tvgItem);
+
+  bottomBar.appendChild(subBtn);
+  bottomBar.appendChild(speedWrap);
+  bottomBar.appendChild(nextWrap);
+  xVideoOverlay.appendChild(danmu);
+  xVideoOverlay.appendChild(bottomBar);
+  xroot.appendChild(xVideoOverlay);
+  xroot.appendChild(tvg);
+  env.doc.body.appendChild(xroot);
+
+  const session = new PlayerSession(ctx, video, ad);
+  assert.equal(session.shell.id, 'areaLeftContainer');
+  assert.ok(ad.getControlScopes().some(el => el.id === 'video'));
+  assert.equal(session.isEventInPlayer({ target: danmu }), true);
+  assert.equal(session.isEventInPlayer({ target: tvgItem }), false);
+
+  // Cold-load muted autoplay without user activation preserves muted=true (never triggers Chrome autoplay pause)
+  // while restoring volume level; after user activation, unmutes and syncs playerCtrl (0..100) + localStorage
+  session.applyRememberedVolume();
+  assert.equal(video.muted, true);
+  assert.equal(video.volume, 0.35);
+
+  session.userActivated = true;
+  session.applyRememberedVolume();
+  assert.equal(video.muted, false);
+  assert.equal(video.volume, 0.35);
+  assert.equal(xState.volume, 35);
+  assert.equal(xState.mute, false);
+  assert.equal(lsStore.get('QiyiPlayerVoice'), '0.35');
+  assert.equal(lsStore.get('QiyiPlayerMuted'), '0');
+
+  session.setVolume(0.6, { persist: true, showTip: false });
+  assert.equal(xState.volume, 60);
+  assert.equal(lsStore.get('QiyiPlayerVoice'), '0.6');
+  session.toggleMute();
+  assert.equal(xState.mute, true);
+  assert.equal(lsStore.get('QiyiPlayerMuted'), '1');
+
+  // Rate updates only 倍速按钮, never 字幕按钮
+  session.setPlaybackRate(1.5, '', { persist: false });
+  assert.equal(speedText.textContent, '1.5X');
+  assert.equal(subText.textContent, '字幕');
+  session.setPlaybackRate(1, '', { persist: false });
+  assert.equal(speedText.textContent, '倍速');
+  assert.equal(subText.textContent, '字幕');
+
+  // Web fullscreen toggle + exit via uiCtrl
+  assert.equal(session.isWebFullscreen(), false);
+  session.toggleWebFullscreen();
+  assert.equal(xState.webFull, true);
+  assert.equal(session.isWebFullscreen(), true);
+  session.exitFullscreenOrWebFullscreen();
+  assert.equal(xState.webFull, false);
+  assert.equal(session.isWebFullscreen(), false);
+
+  // Fullscreen fallback fullscreens document.body (keeping #root controls visible) & exits cleanly
+  let fsRequestedOn = null;
+  let fsExited = 0;
+  env.doc.body.requestFullscreen = () => { fsRequestedOn = env.doc.body; env.doc.fullscreenElement = env.doc.body; };
+  env.doc.exitFullscreen = () => { fsExited++; env.doc.fullscreenElement = null; };
+  session.toggleFullscreen();
+  assert.equal(fsRequestedOn, env.doc.body);
+  session.exitFullscreenOrWebFullscreen();
+  assert.equal(fsExited, 1);
+
+  // Next episode triggers playNext control
+  session.playNext();
+  assert.equal(xState.nextCalled, 1);
+
+  session.destroy();
+  reg.destroy();
+});
+
+test('youku adapter: left-hold speed on playerMouseWheel/message-layer, custom/preset rate UI, vertical volume & mute sync, fullscreen/webFullscreen/next & ad guard', () => {
+  const env = createEnv({ href: 'https://v.youku.com/v_show/id_XNTk3MzA5NzgzMg==.html' });
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+  const reg = new AdapterRegistry(ctx, actions);
+  const ad = reg.apply();
+  assert.equal(ad?.id, 'youku');
+
+  const yk = env.doc.createElement('div');
+  yk.id = 'ykPlayer';
+  yk.className = 'youku-player';
+  yk._rect = { left: 40, top: 76, width: 960, height: 540, right: 1000, bottom: 616 };
+
+  const videoLayer = env.doc.createElement('div');
+  videoLayer.className = 'video-layer';
+  videoLayer._rect = { left: 40, top: 76, width: 960, height: 540, right: 1000, bottom: 616 };
+  const video = env.doc.createElement('video');
+  video.src = 'blob:https://v.youku.com/main-stream';
+  video.playbackRate = 1;
+  video.volume = 0.2;
+  video.muted = false;
+  video._rect = { left: 40, top: 76, width: 960, height: 540, right: 1000, bottom: 616 };
+  videoLayer.appendChild(video);
+
+  const dash = env.doc.createElement('dashboard');
+  dash.id = 'youku-dashboard';
+  dash.className = 'kui-dashboard-0';
+  dash._rect = { left: 40, top: 76, width: 960, height: 540, right: 1000, bottom: 616 };
+
+  const wheel = env.doc.createElement('div');
+  wheel.id = 'playerMouseWheel';
+  wheel.className = 'kui-dashboard-display-panel';
+  wheel._rect = { left: 40, top: 76, width: 960, height: 480, right: 1000, bottom: 556 };
+
+  const msgLayer = env.doc.createElement('message-layer');
+  msgLayer.className = 'kui-message-layer-0';
+  msgLayer._rect = { left: 40, top: 120, width: 320, height: 420, right: 360, bottom: 540 };
+  const msgInfo = env.doc.createElement('div');
+  msgInfo.className = 'kui-message-information';
+  msgInfo._rect = { left: 64, top: 120, width: 296, height: 420, right: 360, bottom: 540 };
+  const msgItem = env.doc.createElement('div');
+  msgItem.className = 'kui-message-information-item';
+  msgItem._rect = { left: 64, top: 120, width: 260, height: 32, right: 324, bottom: 152 };
+  msgInfo.appendChild(msgItem);
+  msgLayer.appendChild(msgInfo);
+
+  const panel = env.doc.createElement('div');
+  panel.className = 'kui-dashboard-dashboard-panel';
+  panel._rect = { left: 40, top: 556, width: 960, height: 60, right: 1000, bottom: 616 };
+
+  const playRate = env.doc.createElement('play-rate');
+  playRate.className = 'dashboard-control kui-rate-control-0';
+  const rateLabel = env.doc.createElement('span');
+  rateLabel.className = 'control-label';
+  rateLabel.textContent = '1.0X';
+  const item1 = env.doc.createElement('div');
+  item1.className = 'control-item active';
+  item1.setAttribute('data-val', '1');
+  item1.dataset.val = '1';
+  item1.textContent = '1.0X';
+  const item15 = env.doc.createElement('div');
+  item15.className = 'control-item';
+  item15.setAttribute('data-val', '1.5');
+  item15.dataset.val = '1.5';
+  item15.textContent = '1.5X';
+  playRate.appendChild(rateLabel);
+  playRate.appendChild(item1);
+  playRate.appendChild(item15);
+
+  const volCtrl = env.doc.createElement('volume-control');
+  volCtrl.className = 'kui-volume-control-0';
+  const volSlider = env.doc.createElement('div');
+  volSlider.className = 'kui-volumecontrol-control-volume-slider';
+  volSlider._rect = { left: 1100, top: 520, width: 4, height: 136, right: 1104, bottom: 656 };
+  const volCur = env.doc.createElement('div');
+  volCur.className = 'kui-volumecontrol-control-volume-current';
+  volCur._rect = { left: 1100, top: 600, width: 4, height: 27, right: 1104, bottom: 627 };
+  const volThumb = env.doc.createElement('div');
+  volThumb.className = 'kui-volumecontrol-input-range-thumb';
+  const volTip = env.doc.createElement('div');
+  volTip.id = 'volume-tip';
+  volTip.className = 'kui-volumecontrol-volume-tip';
+  volSlider.appendChild(volCur);
+  volSlider.appendChild(volThumb);
+  volCtrl.appendChild(volSlider);
+  volCtrl.appendChild(volTip);
+
+  panel.appendChild(playRate);
+  panel.appendChild(volCtrl);
+  dash.appendChild(wheel);
+  dash.appendChild(msgLayer);
+  dash.appendChild(panel);
+  yk.appendChild(videoLayer);
+  yk.appendChild(dash);
+
+  const adLayer = env.doc.createElement('div');
+  adLayer.id = 'youku-advertise';
+  adLayer.className = 'youku-advertise-layer';
+  adLayer._rect = { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
+  const adVideo = env.doc.createElement('video');
+  adLayer.appendChild(adVideo);
+  yk.appendChild(adLayer);
+  env.doc.body.appendChild(yk);
+
+  const kuiState = {
+    mediaRate: 1,
+    rateList: [{ name: '1.5X', rate: 1.5 }, { name: '1.0X', rate: 1 }],
+    currentRate: null,
+    player: { volume: 20, muted: false, webfullscreen: false },
+    webFullCalls: [],
+    fsEnter: 0,
+    fsExit: 0,
+    nextCalled: 0,
+    adPlaying: false
+  };
+  const rateCom = {
+    name: 'dashboard.rate-control',
+    setState: next => { if (next?.currentRate) kuiState.currentRate = next.currentRate; }
+  };
+  yk.__reactFiber$yk = {
+    memoizedProps: {
+      videoPlayer: {
+        webFullscreen: val => { kuiState.webFullCalls.push(!!val); kuiState.player.webfullscreen = !!val; },
+        enterFullscreen: () => { kuiState.fsEnter++; env.doc.fullscreenElement = yk; },
+        exitFullscreen: () => { kuiState.fsExit++; env.doc.fullscreenElement = null; },
+        _player: {
+          get adPlaying() { return kuiState.adPlaying; },
+          playNext: () => { kuiState.nextCalled++; },
+          ui: {
+            ui: {
+              components: { 0: { childComponents: { 0: rateCom } } },
+              concept: {
+                get media() { return { rate: kuiState.mediaRate, rateList: kuiState.rateList }; },
+                set media(v) { if (v && v.rate !== undefined) kuiState.mediaRate = v.rate; },
+                get player() { return kuiState.player; },
+                set player(v) { Object.assign(kuiState.player, v || {}); }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+
+  assert.equal(ad.isIgnoredVideo(adVideo), true);
+  assert.equal(ad.isIgnoredVideo(video), false);
+
+  const session = new PlayerSession(ctx, video, ad);
+  ctx.currentSession = session;
+  const hotkeys = new HotkeyManager(ctx, actions, () => session);
+  const mouse = new MouseHotkeyManager(hotkeys);
+
+  // Gesture surfaces inside #youku-dashboard (#playerMouseWheel & empty .kui-message-information) allow left hold/click;
+  // bottom bar (.kui-dashboard-dashboard-panel) and toast items (.kui-message-information-item) remain controls.
+  assert.equal(mouse.isControlTarget({ target: wheel, clientX: 600, clientY: 300 }), false);
+  assert.equal(mouse.isControlTarget({ target: msgInfo, clientX: 120, clientY: 300 }), false);
+  assert.equal(mouse.isControlTarget({ target: msgItem, clientX: 120, clientY: 75 }), true);
+  assert.equal(mouse.isControlTarget({ target: playRate, clientX: 900, clientY: 690 }), true);
+
+  // When an ad is playing, left-click takeover is disabled
+  kuiState.adPlaying = true;
+  assert.equal(mouse.startGesture({ type: 'pointerdown', button: 0, clientX: 600, clientY: 300, target: wheel, isTrusted: true }), null);
+  kuiState.adPlaying = false;
+
+  // Custom & preset playback rate syncs play-rate label, active item, and KUI state
+  session.setPlaybackRate(1.1, '', { persist: false });
+  assert.equal(rateLabel.textContent, '1.1X');
+  assert.equal(kuiState.mediaRate, 1.1);
+  assert.equal(kuiState.currentRate?.name, '1.1X');
+  assert.equal(item1.classList.contains('active'), false);
+  assert.equal(item15.classList.contains('active'), false);
+
+  session.setPlaybackRate(1.5, '', { persist: false });
+  assert.equal(rateLabel.textContent, '1.5X');
+  assert.equal(item15.classList.contains('active'), true);
+
+  session.setPlaybackRate(1, '', { persist: false });
+  assert.equal(rateLabel.textContent, '1.0X');
+  assert.equal(item1.classList.contains('active'), true);
+
+  // Volume updates vertical height without clobbering 4px width, plus thumb, tip & KUI mute state
+  session.setVolume(0.45, { persist: false, showTip: false });
+  assert.equal(volCur.style.height, '45%');
+  assert.equal(volCur.style.width || '', '');
+  assert.equal(volThumb.style.bottom, '45%');
+  assert.equal(volTip.textContent, '45%');
+  assert.equal(kuiState.player.volume, 45);
+  assert.equal(kuiState.player.muted, false);
+
+  session.toggleMute();
+  assert.equal(kuiState.player.muted, true);
+  assert.equal(volCur.style.height, '0%');
+  assert.equal(volTip.textContent, '0%');
+
+  session.toggleMute();
+  assert.equal(kuiState.player.muted, false);
+  assert.equal(volCur.style.height, '45%');
+  assert.equal(volTip.textContent, '45%');
+
+  // Web fullscreen, fullscreen & next controls delegate to Youku player APIs cleanly
+  assert.equal(session.isWebFullscreen(), false);
+  session.toggleWebFullscreen();
+  assert.deepEqual(kuiState.webFullCalls, [true]);
+  assert.equal(session.isWebFullscreen(), true);
+  session.exitFullscreenOrWebFullscreen();
+  assert.deepEqual(kuiState.webFullCalls, [true, false]);
+  assert.equal(session.isWebFullscreen(), false);
+
+  session.toggleFullscreen();
+  assert.equal(kuiState.fsEnter, 1);
+  session.exitFullscreenOrWebFullscreen();
+  assert.equal(kuiState.fsExit, 1);
+
+  session.playNext();
+  assert.equal(kuiState.nextCalled, 1);
+
+  session.destroy();
+  reg.destroy();
+});
+
+test('tiktok: full For You feed and Explore modal/grid support plus CSS transform rotation preservation', () => {
+  // A. For You feed with anchored chrome host, collapsed xgplayer-container, DivMediaCardOverlay & CSS transform centering
+  {
+    const env = createEnv({ href: 'https://www.tiktok.com/foryou' });
+    const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+    const actions = new ActionRegistry(ctx);
+    const reg = new AdapterRegistry(ctx, actions);
+    const ad = reg.apply();
+    assert.equal(ad.id, 'tiktok');
+
+    const col = env.doc.createElement('div');
+    col.setAttribute('data-e2e', 'anchoring-player-column');
+    const colList = env.doc.createElement('div');
+    colList.id = 'column-list-container';
+    const article = env.doc.createElement('article');
+    article.setAttribute('data-scroll-index', '0');
+    const sec = env.doc.createElement('section');
+    sec.setAttribute('data-e2e', 'feed-video');
+    sec.setAttribute('aria-label', '全屏观看');
+    sec._rect = { left: 0, top: 0, width: 1280, height: 900, right: 1280, bottom: 900 };
+
+    const wrapper = env.doc.createElement('div');
+    wrapper.setAttribute('class', 'css-wrapper--DivBasicPlayerWrapper');
+    wrapper._rect = { left: 0, top: 0, width: 1280, height: 900, right: 1280, bottom: 900 };
+    const xg = env.doc.createElement('div');
+    xg.setAttribute('class', 'xgplayer-container tiktok-web-player');
+    xg._rect = { left: 0, top: 450, width: 1280, height: 0, right: 1280, bottom: 450 }; // Collapsed 0px!
+    const vHost = env.doc.createElement('div');
+    vHost._rect = { left: 0, top: 450, width: 1280, height: 0, right: 1280, bottom: 450 };
+
+    const srWrap = env.doc.createElement('tt-vod-sr-wrap');
+    srWrap._rect = { left: 0, top: 0, width: 1280, height: 900, right: 1280, bottom: 900 };
+    const srCanvas = env.doc.createElement('canvas');
+    srCanvas._rect = { left: 390, top: 0, width: 500, height: 900, right: 890, bottom: 900 };
+    srCanvas._computed = { transform: 'matrix(1, 0, 0, 1, -250, -450)' };
+    srWrap.appendChild(srCanvas);
+
+    const video = env.doc.createElement('video');
+    video.readyState = 4;
+    video.src = 'blob:https://www.tiktok.com/feed0';
+    video.currentTime = 1;
+    video.volume = 0.2;
+    video.muted = true;
+    video.paused = false;
+    video.playbackRate = 1;
+    video._rect = { left: 390, top: 0, width: 500, height: 900, right: 890, bottom: 900 };
+    video._computed = { opacity: '0', transform: 'matrix(1, 0, 0, 1, -250, -450)' };
+
+    // Preloaded offscreen next card with opacity: 1 should NOT steal active session from SR active video 0
+    const nextArticle = env.doc.createElement('article');
+    nextArticle.setAttribute('data-scroll-index', '1');
+    const nextVideo = env.doc.createElement('video');
+    nextVideo.readyState = 4;
+    nextVideo.src = 'blob:https://www.tiktok.com/feed1';
+    nextVideo.paused = true;
+    nextVideo._rect = { left: 0, top: 880, width: 1280, height: 20, right: 1280, bottom: 900 };
+    nextVideo._computed = { opacity: '1' };
+    nextArticle.appendChild(nextVideo);
+
+    const cardOverlay = env.doc.createElement('div');
+    cardOverlay.setAttribute('class', 'css-overlay--DivMediaCardOverlay');
+    cardOverlay._rect = { left: 0, top: 0, width: 1280, height: 900, right: 1280, bottom: 900 };
+    cardOverlay._computed = { cursor: 'pointer' };
+
+    vHost.appendChild(video);
+    vHost.appendChild(srWrap);
+    xg.appendChild(vHost);
+    wrapper.appendChild(xg);
+    wrapper.appendChild(cardOverlay);
+    sec.appendChild(wrapper);
+    article.appendChild(sec);
+    colList.appendChild(article);
+    colList.appendChild(nextArticle);
+
+    // Sibling chrome host + scroll controls under anchoring-player-column
+    const chromeHost = env.doc.createElement('div');
+    chromeHost.setAttribute('data-e2e', 'anchoring-chrome-host');
+    const playbackChrome = env.doc.createElement('div');
+    playbackChrome.setAttribute('data-e2e', 'anchoring-playback-chrome');
+    const playBtn = env.doc.createElement('button');
+    playBtn.setAttribute('data-e2e', 'anchoring-playback-control-play');
+    const speedWrap = env.doc.createElement('div');
+    speedWrap.setAttribute('data-e2e', 'cinema-playback-control-speed');
+    const speedBtn = env.doc.createElement('button');
+    speedWrap.appendChild(speedBtn);
+    const volWrap = env.doc.createElement('div');
+    volWrap.setAttribute('data-e2e', 'cinema-playback-control-volume');
+    const volBtn = env.doc.createElement('button');
+    volWrap.appendChild(volBtn);
+
+    const scrollCtrls = env.doc.createElement('div');
+    scrollCtrls.setAttribute('data-e2e', 'anchoring-scroll-controls');
+    const nextBtn = env.doc.createElement('button');
+    nextBtn.setAttribute('data-e2e', 'feed-navigation-next');
+
+    playbackChrome.appendChild(playBtn);
+    playbackChrome.appendChild(speedWrap);
+    playbackChrome.appendChild(volWrap);
+    chromeHost.appendChild(playbackChrome);
+    scrollCtrls.appendChild(nextBtn);
+    col.appendChild(colList);
+    col.appendChild(chromeHost);
+    col.appendChild(scrollCtrls);
+    env.doc.body.appendChild(col);
+
+    // Attach deep (>10 levels from video) basic player state & chrome callbacks
+    const playerState = { volume: 0.2, mute: true };
+    const chromeCalls = { rates: [], volumes: [], muteToggles: 0 };
+    const basicApi = {
+      getStaticBasicPlayerState: () => ({ ...playerState }),
+      setVolume: v => { playerState.volume = v; },
+      setMute: m => { playerState.mute = m; }
+    };
+    col.__reactFiber$t = { memoizedState: { memoizedState: [basicApi], next: null }, return: null };
+    const chromeProps = {
+      playbackRate: 1,
+      volume: 0.2,
+      isMuted: true,
+      onPlaybackRateChange: r => { chromeProps.playbackRate = r; chromeCalls.rates.push(r); },
+      onVolumeChange: v => { chromeProps.volume = v; chromeCalls.volumes.push(v); },
+      onToggleMute: () => { chromeProps.isMuted = !chromeProps.isMuted; chromeCalls.muteToggles++; },
+      onTogglePlay: () => {}
+    };
+    speedWrap.__reactFiber$t = { return: { memoizedProps: chromeProps, return: null } };
+
+    const vreg = new VideoRegistry(ctx);
+    assert.ok(vreg.findActiveVideo() === video);
+
+    const session = new PlayerSession(ctx, video, ad);
+    try {
+      assert.ok(session.shell === wrapper); // Skips 0px-high xgplayer-container
+
+      // Controls: play & next use sibling chrome controls inside anchoring-player-column
+      assert.equal(ad.controls.play(session), true);
+      assert.equal(playBtn.clicked, 1);
+      assert.equal(ad.controls.next(session), true);
+      assert.equal(nextBtn.clicked, 1);
+
+      // Speed & hold-speed syncs TikTok React playbackRate UI cleanly
+      session.setPlaybackRate(1.3, '', { persist: false });
+      assert.equal(chromeProps.playbackRate, 1.3);
+      assert.equal(video.playbackRate, 1.3);
+
+      // Volume & mute syncs BOTH deep column API and chrome controls
+      session.setVolume(0.55, { unmute: true, persist: false });
+      assert.equal(playerState.volume, 0.55);
+      assert.equal(playerState.mute, false);
+      assert.equal(chromeProps.volume, 0.55);
+      assert.equal(chromeProps.isMuted, false);
+      session.toggleMute();
+      assert.equal(playerState.mute, true);
+      assert.equal(chromeProps.isMuted, true);
+
+      // Fullscreen skips <section aria-label="全屏观看"> and calls native session.fullScreen
+      let fsReq = 0;
+      wrapper.requestFullscreen = async () => { fsReq++; };
+      assert.equal(ad.controls.fullscreen(session), true);
+      assert.equal(fsReq, 1);
+
+      // Mouse gestures recognize DivMediaCardOverlay as clickable surface, ignoring chrome bars
+      const hk = new HotkeyManager(ctx, actions, () => session);
+      const mouse = hk.mouse;
+      assert.equal(mouse.isControlTarget({ target: cardOverlay, clientX: 640, clientY: 450, button: 0, composedPath: () => [cardOverlay, wrapper, sec] }), false);
+      assert.equal(mouse.isControlTarget({ target: speedBtn, clientX: 900, clientY: 880, button: 0, composedPath: () => [speedBtn, speedWrap, playbackChrome] }), true);
+
+      // Rotation preserves stylesheet computed transform matrix AND mirrors rotation to tt-vod-sr-wrap canvas
+      session.rotateVideo(90);
+      assert.ok(video.style.transform.startsWith('matrix(1, 0, 0, 1, -250, -450) '));
+      assert.ok(video.style.transform.includes('rotate(90deg)'));
+      assert.ok(srCanvas.style.transform.startsWith('matrix(1, 0, 0, 1, -250, -450) '));
+      assert.ok(srCanvas.style.transform.includes('rotate(90deg)'));
+      assert.equal(srWrap.style.overflow, 'visible');
+      session.rotateVideo(270);
+      assert.equal(video.style.transform, '');
+      assert.equal(srCanvas.style.transform, '');
+    } finally {
+      session.destroy();
+      reg.destroy();
+    }
+  }
+
+  // B. Explore hero preview preserves card-open click; Explore modal ([data-e2e="browse-video"]) gets full controls
+  {
+    const env = createEnv({ href: 'https://www.tiktok.com/explore' });
+    const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+    const actions = new ActionRegistry(ctx);
+    const reg = new AdapterRegistry(ctx, actions);
+    const ad = reg.apply();
+
+    const heroPreview = env.doc.createElement('div');
+    heroPreview.setAttribute('data-e2e', 'explore-hero-preview');
+    const heroVideo = env.doc.createElement('video');
+    heroVideo.src = 'blob:https://www.tiktok.com/hero0';
+    heroVideo.readyState = 4;
+    heroPreview.appendChild(heroVideo);
+    env.doc.body.appendChild(heroPreview);
+    const heroSession = new PlayerSession(ctx, heroVideo, ad);
+    assert.ok(heroSession.shell === heroPreview);
+    assert.equal(ad.shouldTakeOverLeftClick({ target: heroVideo }, heroSession), false);
+    heroSession.destroy();
+
+    const dlg = env.doc.createElement('div');
+    dlg.setAttribute('role', 'dialog');
+    const bv = env.doc.createElement('div');
+    bv.setAttribute('data-e2e', 'browse-video');
+    bv._rect = { left: 0, top: 0, width: 1000, height: 800, right: 1000, bottom: 800 };
+    const xg = env.doc.createElement('div');
+    xg.setAttribute('class', 'xgplayer-container tiktok-web-player');
+    xg._rect = { left: 0, top: 400, width: 1000, height: 0, right: 1000, bottom: 400 };
+    const bvVideo = env.doc.createElement('video');
+    bvVideo.src = 'blob:https://www.tiktok.com/browse0';
+    bvVideo.readyState = 4;
+    bvVideo.muted = false;
+    bvVideo._rect = { left: 0, top: 0, width: 1000, height: 800, right: 1000, bottom: 800 };
+    const arrowNext = env.doc.createElement('button');
+    arrowNext.setAttribute('data-e2e', 'arrow-right');
+    const soundBtn = env.doc.createElement('button');
+    soundBtn.setAttribute('data-e2e', 'browse-sound');
+    const exploreState = { volume: 0.1, mute: true, sliderVal: 0.1, sndClicks: 0 };
+    const volSlider = env.doc.createElement('div');
+    volSlider.setAttribute('role', 'slider');
+    volSlider.setAttribute('aria-label', 'volume-progress');
+    const modalVolApi = {
+      getStaticBasicPlayerState: () => ({ volume: exploreState.volume, mute: exploreState.mute }),
+      setVolume: val => { exploreState.volume = val; },
+      setMute: m => { exploreState.mute = m; }
+    };
+    volSlider.__reactFiber$m = {
+      return: {
+        memoizedState: {
+          memoizedState: [modalVolApi],
+          next: { memoizedState: 0.1, queue: { dispatch: val => { exploreState.sliderVal = val; } }, next: null }
+        },
+        return: null
+      }
+    };
+    soundBtn.__reactProps$m = {
+      onClick: () => {
+        exploreState.sndClicks++;
+        exploreState.mute = !exploreState.mute;
+      }
+    };
+
+    xg.appendChild(bvVideo);
+    bv.appendChild(xg);
+    dlg.appendChild(bv);
+    dlg.appendChild(arrowNext);
+    dlg.appendChild(volSlider);
+    dlg.appendChild(soundBtn);
+    env.doc.body.appendChild(dlg);
+
+    const bvSession = new PlayerSession(ctx, bvVideo, ad);
+    try {
+      assert.ok(bvSession.shell === bv);
+      assert.equal(ad.shouldTakeOverLeftClick({ target: bvVideo }, bvSession), true);
+      assert.equal(ad.controls.next(bvSession), true);
+      assert.equal(arrowNext.clicked, 1);
+
+      bvSession.setVolume(0.72, { unmute: true, persist: false });
+      assert.equal(exploreState.volume, 0.72);
+      assert.equal(exploreState.sliderVal, 0.72);
+      assert.equal(exploreState.mute, false);
+      assert.equal(exploreState.sndClicks, 1);
+
+      bvSession.toggleMute();
+      assert.equal(exploreState.mute, true);
+      assert.equal(exploreState.sndClicks, 2);
+
+      // Web fullscreen expands browse-video via FullPage fixedMode without turning dialog into relative zTop
+      assert.equal(ad.controls.webFullscreen(bvSession, ctx), true);
+      assert.equal(bvSession.isWebFullscreen(), true);
+      assert.equal(dlg.classList.contains('h5ve-fixed-ancestor'), true);
+      assert.equal(dlg.classList.contains('gm-fp-zTop'), false);
+      bvSession.exitFullscreenOrWebFullscreen();
+      assert.equal(bvSession.isWebFullscreen(), false);
+    } finally {
+      bvSession.destroy();
+      reg.destroy();
+    }
+  }
+});
+
+test('douyin adapter: handles Recommend, Jingxuan grid/modal, Series modal, XGPlayer React/fiber APIs, and portrait rotation', () => {
+  // A. Recommend feed (?recommend=1): ignored previews, basePlayerContainer wrapper, XGPlayer sync & controls
+  {
+    const env = createEnv({ href: 'https://www.douyin.com/?recommend=1' });
+    const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+    const actions = new ActionRegistry(ctx);
+    const reg = new AdapterRegistry(ctx, actions);
+    reg.apply();
+    const vids = new VideoRegistry(ctx);
+
+    const routeWrap = env.doc.createElement('div');
+    routeWrap.setAttribute('class', 'parent-route-container');
+    routeWrap._rect = { left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800 };
+
+    const slidelist = env.doc.createElement('div');
+    slidelist.id = 'slidelist';
+    slidelist.setAttribute('class', 'slidelist recommend-slidelist');
+    slidelist._rect = { left: 160, top: 56, width: 1120, height: 744, right: 1280, bottom: 800 };
+
+    const activeSlide = env.doc.createElement('div');
+    activeSlide.id = 'sliderVideo';
+    activeSlide.setAttribute('data-e2e', 'feed-active-video');
+    activeSlide._rect = { left: 160, top: 56, width: 1120, height: 744, right: 1280, bottom: 800 };
+
+    const basePlayer = env.doc.createElement('div');
+    basePlayer.setAttribute('class', 'basePlayerContainer');
+    basePlayer._rect = { left: 160, top: 56, width: 1120, height: 744, right: 1280, bottom: 800 };
+
+    const xgEl = env.doc.createElement('div');
+    xgEl.setAttribute('class', 'xgplayer xgplayer-pc xgplayer-playing');
+    xgEl._rect = { left: 160, top: 56, width: 1120, height: 744, right: 1280, bottom: 800 };
+
+    const xgVideoContainer = env.doc.createElement('xg-video-container');
+    xgVideoContainer._rect = { left: 160, top: 56, width: 1120, height: 700, right: 1280, bottom: 756 };
+
+    const video = env.doc.createElement('video');
+    video.readyState = 4;
+    video.src = 'blob:https://www.douyin.com/rec0';
+    video.paused = false;
+    video.volume = 0.1;
+    video.muted = true;
+    video._rect = { left: 160, top: 56, width: 1120, height: 700, right: 1280, bottom: 756 };
+
+    // Controls inside xgEl
+    const controlsBar = env.doc.createElement('xg-controls');
+    controlsBar.setAttribute('class', 'xgplayer-controls');
+    controlsBar._rect = { left: 160, top: 756, width: 1120, height: 44, right: 1280, bottom: 800 };
+
+    const rateLabel = env.doc.createElement('div');
+    rateLabel.setAttribute('class', 'xgplayer-setting-playbackRatio');
+    rateLabel.textContent = '倍速';
+
+    const volWrap = env.doc.createElement('xg-icon');
+    volWrap.setAttribute('class', 'xgplayer-volume');
+    volWrap.setAttribute('data-state', 'mute');
+    const volDrag = env.doc.createElement('xg-drag');
+    volDrag.setAttribute('class', 'xgplayer-drag');
+    const volText = env.doc.createElement('div');
+    volText.setAttribute('class', 'xgplayer-value-label');
+    volText.textContent = '0';
+    volWrap.appendChild(volDrag);
+    volWrap.appendChild(volText);
+
+    const soundGuide = env.doc.createElement('xg-icon');
+    soundGuide.setAttribute('class', 'xgplayer-sound-guide');
+
+    let pageFsClicks = 0;
+    const pageFsHost = env.doc.createElement('xg-icon');
+    pageFsHost.setAttribute('data-e2e', 'xgplayer-page-full-screen');
+    pageFsHost.setAttribute('class', 'xgplayer-page-full-screen');
+    pageFsHost.setAttribute('data-state', 'normal');
+    const pageFsIcon = env.doc.createElement('div');
+    pageFsIcon.setAttribute('class', 'xgplayer-icon');
+    pageFsIcon.__reactProps$dy = {
+      onClick: () => {
+        pageFsClicks += 1;
+        const next = pageFsHost.getAttribute('data-state') !== 'full';
+        pageFsHost.setAttribute('data-state', next ? 'full' : 'normal');
+        if (next) slidelist.setAttribute('class', 'slidelist recommend-slidelist isCssFullScreen');
+        else slidelist.setAttribute('class', 'slidelist recommend-slidelist');
+      }
+    };
+    pageFsHost.appendChild(pageFsIcon);
+
+    let fsClicks = 0;
+    const fsHost = env.doc.createElement('xg-icon');
+    fsHost.setAttribute('class', 'xgplayer-fullscreen');
+    const fsIcon = env.doc.createElement('div');
+    fsIcon.setAttribute('class', 'xgplayer-icon');
+    fsIcon.click = () => { fsClicks += 1; };
+    fsHost.appendChild(fsIcon);
+
+    controlsBar.appendChild(rateLabel);
+    controlsBar.appendChild(volWrap);
+    controlsBar.appendChild(soundGuide);
+    controlsBar.appendChild(pageFsHost);
+    controlsBar.appendChild(fsHost);
+
+    // Interactive right-side chrome inside activeSlide
+    const diggBtn = env.doc.createElement('div');
+    diggBtn.setAttribute('data-e2e', 'video-player-digg');
+    diggBtn._rect = { left: 1200, top: 400, width: 60, height: 80, right: 1260, bottom: 480 };
+
+    // Out-of-slide Recommend Next button
+    const outNext = env.doc.createElement('div');
+    outNext.setAttribute('data-e2e', 'video-switch-next-arrow');
+    outNext.setAttribute('class', 'xgplayer-playswitch-next');
+
+    // Ignored live preview & pre-create dummy videos
+    const liveWrap = env.doc.createElement('div');
+    liveWrap.setAttribute('data-e2e', 'feed-live');
+    liveWrap.setAttribute('class', 'LivePlayer_Preview');
+    const liveVideo = env.doc.createElement('video');
+    liveVideo.readyState = 4;
+    liveVideo._rect = { left: 1000, top: 100, width: 200, height: 300, right: 1200, bottom: 400 };
+    liveWrap.appendChild(liveVideo);
+
+    const preWrap = env.doc.createElement('div');
+    preWrap.setAttribute('class', '__pre_create_player__');
+    const preVideo = env.doc.createElement('video');
+    preVideo.readyState = 4;
+    preWrap.appendChild(preVideo);
+
+    let pipSwitched = 0;
+    let nextFuncCalls = 0;
+    const fakePlayer = {
+      videoConfig: {},
+      video,
+      paused: false,
+      volume: 0.1,
+      muted: true,
+      config: { defaultPlaybackRate: 1 },
+      play: () => { fakePlayer.paused = false; video.paused = false; },
+      pause: () => { fakePlayer.paused = true; video.paused = true; },
+      plugins: {
+        playbacksettingplugin: { config: { disable: false, loginBlock: true, playBackRatio: 1 } },
+        volume: {},
+        pip: { config: { disable: false }, switchPIP: () => { pipSwitched += 1; return true; } }
+      }
+    };
+    basePlayer.__reactFiber$dy = {
+      memoizedProps: {},
+      memoizedState: null,
+      return: {
+        memoizedProps: { playNextFunc: () => { nextFuncCalls += 1; } },
+        memoizedState: { memoizedState: fakePlayer, next: null },
+        return: null
+      }
+    };
+
+    xgVideoContainer.appendChild(video);
+    xgEl.appendChild(xgVideoContainer);
+    xgEl.appendChild(controlsBar);
+    basePlayer.appendChild(xgEl);
+    activeSlide.appendChild(basePlayer);
+    activeSlide.appendChild(diggBtn);
+    slidelist.appendChild(activeSlide);
+    routeWrap.appendChild(slidelist);
+    routeWrap.appendChild(outNext);
+    env.doc.body.appendChild(liveWrap);
+    env.doc.body.appendChild(preWrap);
+    env.doc.body.appendChild(routeWrap);
+
+    assert.equal(vids.isIgnored(liveVideo), true);
+    assert.equal(vids.isIgnored(preVideo), true);
+    assert.equal(vids.isIgnored(video), false);
+    assert.ok(vids.findActiveVideo() === video);
+
+    const session = new PlayerSession(ctx, video, ctx.activeAdapter);
+    ctx.currentSession = session;
+    assert.ok(session.shell === xgEl);
+    assert.equal(ctx.activeAdapter.isFixedShell(session.shell, video, ctx), false);
+
+    // Rate sync works even when loginBlock === true
+    session.userActivated = true;
+    session.setPlaybackRate(2, '', { persist: false });
+    assert.equal(video.playbackRate, 2);
+    assert.equal(fakePlayer.config.defaultPlaybackRate, 2);
+    assert.equal(fakePlayer.plugins.playbacksettingplugin.config.playBackRatio, 2);
+    assert.equal(rateLabel.textContent, '2x');
+    session.setPlaybackRate(1, '', { persist: false });
+    assert.equal(rateLabel.textContent, '倍速');
+
+    // Volume & mute sync updates XGPlayer UI & clears sound-guide
+    session.setVolume(0.65, { unmute: true });
+    assert.equal(video.muted, false);
+    assert.equal(fakePlayer.volume, 0.65);
+    assert.equal(fakePlayer.muted, false);
+    assert.equal(volDrag.style.height, '65%');
+    assert.equal(volText.textContent, '65');
+    assert.equal(volWrap.getAttribute('data-state'), 'normal');
+    assert.equal(soundGuide.style.display, 'none');
+    session.toggleMute();
+    assert.equal(video.muted, true);
+    assert.equal(fakePlayer.muted, true);
+    assert.equal(volWrap.getAttribute('data-state'), 'mute');
+
+    // WebFullscreen uses native page-full-screen React icon & exits cleanly on Esc
+    session.webFullscreenAction();
+    assert.equal(pageFsClicks, 1);
+    assert.equal(ctx.activeAdapter.isWebFullscreen(session), true);
+    session.exitFullscreenOrWebFullscreen();
+    assert.equal(pageFsClicks, 2);
+    assert.equal(ctx.activeAdapter.isWebFullscreen(session), false);
+
+    // Fullscreen, PiP, Play, Next delegate to Douyin XGPlayer / fiber
+    session.fullscreenAction();
+    assert.equal(fsClicks, 1);
+    session.togglePip();
+    assert.equal(pipSwitched, 1);
+    session.playPause();
+    assert.equal(video.paused, true);
+    session.playNext();
+    assert.equal(nextFuncCalls, 1);
+
+    // Control targets (like/comment/controls) pass through mouse gestures
+    const hotkeys = new HotkeyManager(ctx, actions, () => session);
+    const mouse = hotkeys.mouse;
+    assert.equal(mouse.isControlTarget({ target: diggBtn, clientX: 1230, clientY: 440, button: 0, composedPath: () => [diggBtn, activeSlide, env.doc.body] }, null), true);
+    assert.equal(mouse.isControlTarget({ target: controlsBar, clientX: 500, clientY: 775, button: 0, composedPath: () => [controlsBar, xgEl, env.doc.body] }, null), true);
+
+    session.destroy();
+    reg.destroy();
+  }
+
+  // B. Jingxuan grid card left-click preservation vs Modal + Portrait Rotation clarity
+  {
+    const env = createEnv({ href: 'https://www.douyin.com/jingxuan' });
+    const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+    const actions = new ActionRegistry(ctx);
+    const reg = new AdapterRegistry(ctx, actions);
+    reg.apply();
+
+    const gridCard = env.doc.createElement('div');
+    gridCard.setAttribute('class', 'jingxuanVideoCard discover-video-card-item');
+    gridCard._rect = { left: 180, top: 100, width: 1280, height: 670, right: 1460, bottom: 770 };
+    const cardXg = env.doc.createElement('div');
+    cardXg.setAttribute('class', 'xgplayer xgplayer-pc');
+    cardXg._rect = { left: 180, top: 100, width: 1280, height: 670, right: 1460, bottom: 770 };
+    const gridVideo = env.doc.createElement('video');
+    gridVideo.readyState = 4;
+    gridVideo._rect = { left: 180, top: 100, width: 1280, height: 670, right: 1460, bottom: 770 };
+    cardXg.appendChild(gridVideo);
+    gridCard.appendChild(cardXg);
+    env.doc.body.appendChild(gridCard);
+
+    const gridSession = new PlayerSession(ctx, gridVideo, ctx.activeAdapter);
+    assert.equal(ctx.activeAdapter.shouldTakeOverLeftClick({ target: gridVideo }, gridSession, ctx), false);
+    gridSession.destroy();
+
+    // Now test Series / Jingxuan Modal fixed shell + 9:16 portrait rotation inside 16:9 container
+    env.loc.href = 'https://www.douyin.com/series?modal_id=7702018481172057395';
+    const modal = env.doc.createElement('div');
+    modal.setAttribute('data-e2e', 'modal-video-container');
+    modal._computed.position = 'fixed';
+    const slidelist = env.doc.createElement('div');
+    slidelist.id = 'slidelist';
+    slidelist.setAttribute('class', 'slidelist isCssFullScreen');
+    slidelist._computed.position = 'fixed';
+    const modalXg = env.doc.createElement('div');
+    modalXg.setAttribute('class', 'basePlayerContainer xgplayer');
+    modalXg._rect = { left: 0, top: 0, width: 1600, height: 900, right: 1600, bottom: 900 };
+    const vc = env.doc.createElement('xg-video-container');
+    vc._rect = { left: 0, top: 0, width: 1600, height: 900, right: 1600, bottom: 900 };
+    vc._computed.overflowY = 'hidden';
+    const pv = env.doc.createElement('video');
+    pv.videoWidth = 1080;
+    pv.videoHeight = 1920;
+    pv._computed.objectFit = 'contain';
+    pv._rect = { left: 0, top: 0, width: 1600, height: 900, right: 1600, bottom: 900 };
+
+    vc.appendChild(pv);
+    modalXg.appendChild(vc);
+    slidelist.appendChild(modalXg);
+    modal.appendChild(slidelist);
+    env.doc.body.appendChild(modal);
+
+    const modalSession = new PlayerSession(ctx, pv, ctx.activeAdapter);
+    assert.equal(ctx.activeAdapter.isFixedShell(modalSession.shell, pv, ctx), true);
+    assert.equal(ctx.activeAdapter.isWebFullscreen(modalSession, ctx), false);
+    modalSession.webFullscreenAction();
+    assert.equal(modalSession.fullPage._isFull, true);
+    assert.equal(ctx.activeAdapter.isWebFullscreen(modalSession, ctx), true);
+    modalSession.exitFullscreenOrWebFullscreen();
+    assert.equal(modalSession.fullPage._isFull, false);
+
+    // 9:16 portrait video contained inside 1600x900 box rotates 90 deg at scale 1 (not tiny 0.5625)
+    assert.equal(modalSession.rotateVideo(90), 90);
+    assert.equal(pv.style.transform, 'rotate(90deg)');
+    modalSession.rotateVideo(0, { reset: true });
+    modalSession.destroy();
+    reg.destroy();
+  }
 });

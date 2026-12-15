@@ -66,14 +66,25 @@ const SKIP_AD_SEL = [
   '[id*="skip_ad"]'
 ].join(', ');
 
-// Video-surface gesture / blank click layers used by modern players (e.g. Vidstack).
+// Video-surface gesture / blank click layers used by modern players (e.g. Vidstack, Youku).
 export const GESTURE_SURFACE_SELECTOR = [
   '[data-h5ve-surface]',
   'media-gesture',
   '.vds-gesture',
   '.vds-gestures',
   '.vds-blocker',
-  '.vds-controls-spacer'
+  '.vds-controls-spacer',
+  '#playerMouseWheel',
+  '.kui-dashboard-display-panel',
+  '.kui-message-layer-0',
+  '.kui-message-information',
+  '.kui-watermark-0',
+  '.kui-aiinfo-layer-0',
+  '[class*="DivMediaCardOverlay"]',
+  '[class*="DivBasicPlayerWrapper"]',
+  '[data-e2e="browse-video"]',
+  '[data-cinema-mode-player-interaction-layer]',
+  '.xg-video-container'
 ].join(', ');
 
 // Token-bounded matching to avoid false positives on words like "header", "shadow", "ready", "load", "pad", "vds-blocker", "vds-poster".
@@ -91,14 +102,16 @@ const matchesSafe = (el, sel) => {
   try { return !!(el && el.nodeType === 1 && el.matches?.(sel)); } catch { return false; }
 };
 
-export const isElementRendered = (win, el) => {
+export const isElementRendered = (win, el, { ignoreOpacity = false } = {}) => {
   if (!el || el.nodeType !== 1 || el.isConnected === false || el.hidden) return false;
   try {
     const st = win?.getComputedStyle?.(el);
     if (st) {
       if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return false;
-      const op = parseFloat(st.opacity);
-      if (Number.isFinite(op) && op <= 0.01) return false;
+      if (!ignoreOpacity) {
+        const op = parseFloat(st.opacity);
+        if (Number.isFinite(op) && op <= 0.01) return false;
+      }
     }
   } catch {}
   try {
@@ -106,6 +119,29 @@ export const isElementRendered = (win, el) => {
     if (r && Number.isFinite(r.width) && Number.isFinite(r.height)) return r.width > 1 && r.height > 1;
   } catch {}
   return (Number(el.offsetWidth) || 0) > 1 && (Number(el.offsetHeight) || 0) > 1;
+};
+
+export const findVideoRenderCanvas = (win, video) => {
+  if (!video || video.nodeType !== 1) return null;
+  const check = node => {
+    if (!node || !isElementRendered(win, node)) return null;
+    if (String(node.tagName || '').toUpperCase() === 'CANVAS') return node;
+    try {
+      for (const c of node.querySelectorAll?.('canvas') || []) {
+        if (isElementRendered(win, c)) return c;
+      }
+    } catch {}
+    return null;
+  };
+  for (let p = climbUp(video), d = 0; p && d < 2; p = climbUp(p), d++) {
+    try {
+      for (const sr of p.querySelectorAll?.('tt-vod-sr-wrap') || []) {
+        const c = check(sr);
+        if (c) return c;
+      }
+    } catch {}
+  }
+  return null;
 };
 
 export const isClickableRendered = (win, el) => {
@@ -119,7 +155,11 @@ export const isClickableRendered = (win, el) => {
 export const isVideoRendered = (win, doc, video) => {
   if (!video || video.isConnected === false) return false;
   if (doc?.pictureInPictureElement === video) return true;
-  if (!isElementRendered(win, video)) return false;
+  if (!isElementRendered(win, video)) {
+    if (!(isElementRendered(win, video, { ignoreOpacity: true }) && findVideoRenderCanvas(win, video))) {
+      return false;
+    }
+  }
   // Also guard against hidden ancestor container (e.g. hidden ad/inactive wrapper)
   const stop = doc?.body || doc?.documentElement;
   for (let p = climbUp(video), d = 0; p && p !== stop && d < 5; p = climbUp(p), d++) {
@@ -134,8 +174,8 @@ export const isVideoRendered = (win, doc, video) => {
 
 export const hasVideoSource = video => {
   if (!video) return false;
-  if (video.srcObject) return true;
-  if (String(video.currentSrc || video.src || '').trim()) return true;
+  if (video.srcObject || video.srcConfig) return true;
+  if (String(video.currentSrc || video.src || video._currentSrc || '').trim()) return true;
   try {
     if (video.querySelector?.('source[src]')) return true;
   } catch {}

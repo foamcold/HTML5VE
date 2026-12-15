@@ -88,7 +88,7 @@ const findFallbackCanvas = (shell, video) => {
   return best;
 };
 
-const drawToCanvas = (doc, source, width, height, angle = 0) => {
+export const drawToCanvas = (doc, source, width, height, angle = 0) => {
   const canvas = doc.createElement('canvas');
   const norm = (((Math.round(Number(angle) / 90) * 90) % 360) + 360) % 360;
   const quarter = norm === 90 || norm === 270;
@@ -108,7 +108,7 @@ const drawToCanvas = (doc, source, width, height, angle = 0) => {
   return canvas;
 };
 
-const exportCanvas = canvas => new Promise((resolve, reject) => {
+export const exportCanvas = canvas => new Promise((resolve, reject) => {
   let settled = false;
   const finish = (err, res) => {
     if (settled) return;
@@ -290,6 +290,14 @@ export const captureVideoScreenshot = async session => {
   const angle = Number(session.getRotation?.()) || 0;
 
   try {
+    if (typeof session.adapter?.captureScreenshot === 'function') {
+      const custom = await session.adapter.captureScreenshot(session, {
+        drawAndExport,
+        deliver: exported => deliverScreenshot(ctx, exported, buildScreenshotFilename(ctx.doc, video))
+      });
+      if (typeof custom === 'boolean') return custom;
+    }
+
     let source = video;
     let dims = measureSource(video, Number(video.readyState) >= 2);
     if (!dims) {
@@ -358,7 +366,8 @@ export const captureVideoScreenshot = async session => {
     }
 
     if (!exported) {
-      const tip = video.mediaKeys
+      const drm = !!(video.mediaKeys || session.adapter?.isDrmProtected?.(session));
+      const tip = drm
         ? (MSG.screenshotDrm || MSG.screenshotFailed)
         : (isSecurityError(lastErr) ? (MSG.screenshotCors || MSG.screenshotFailed) : (MSG.screenshotFailed || 'Screenshot failed'));
       ctx.debug?.('screenshot failed:', lastErr);

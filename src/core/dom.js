@@ -75,6 +75,7 @@ export const polling = (doc, cb, cond, stop = true, interval = 300) => {
     if (stop) clearInterval(timer);
     cb(res);
   }, interval);
+  timer?.unref?.();
   return timer;
 };
 

@@ -30,6 +30,8 @@ export class HotkeyManager {
     this.onKeyPress = this.onKeyPress.bind(this);
     this.onKeyUp = this.onKeyUp.bind(this);
     this.resetTransientState = this.resetTransientState.bind(this);
+    this._docPipWins = new Map();
+    this._onDocPipEnter = e => this.bindDocPipWindow(e?.window || this.ctx.win?.documentPictureInPicture?.window);
     try {
       this.mouse = new MouseHotkeyManager(this);
     } catch {
@@ -37,9 +39,39 @@ export class HotkeyManager {
     }
   }
 
+  getActiveDocPipWindow() {
+    const pipWin = this.ctx.win?.documentPictureInPicture?.window;
+    return pipWin && !pipWin.closed ? pipWin : null;
+  }
+
+  bindDocPipWindow(pipWin) {
+    if (!pipWin || pipWin.closed || this._docPipWins.has(pipWin)) return;
+    const cleanup = () => {
+      pipWin.removeEventListener?.('keydown', this.onKeyDown, true);
+      pipWin.removeEventListener?.('keypress', this.onKeyPress, true);
+      pipWin.removeEventListener?.('keyup', this.onKeyUp, true);
+      pipWin.removeEventListener?.('blur', this.resetTransientState);
+      pipWin.removeEventListener?.('pagehide', onHide);
+      this._docPipWins.delete(pipWin);
+    };
+    const onHide = () => {
+      cleanup();
+      this.resetTransientState();
+    };
+    this._docPipWins.set(pipWin, cleanup);
+    pipWin.addEventListener?.('keydown', this.onKeyDown, true);
+    pipWin.addEventListener?.('keypress', this.onKeyPress, true);
+    pipWin.addEventListener?.('keyup', this.onKeyUp, true);
+    pipWin.addEventListener?.('blur', this.resetTransientState);
+    pipWin.addEventListener?.('pagehide', onHide);
+  }
+
   isUsableSession(session) {
-    if (!session?.video || !session.isConnected?.()) return null;
-    const ok = (typeof session.isVisible !== 'function' || session.isVisible()) ||
+    if (!session?.video) return null;
+    const inDocPip = !!this.getActiveDocPipWindow();
+    if (!inDocPip && !session.isConnected?.()) return null;
+    const ok = inDocPip ||
+      (typeof session.isVisible !== 'function' || session.isVisible()) ||
       this.ctx.doc.pictureInPictureElement === session.video ||
       session.isWebFullscreen?.() ||
       session.fullScreen?.isFull?.();
@@ -59,9 +91,10 @@ export class HotkeyManager {
     const code = getKeyCode(event);
     const key = this.actions.keyId(event);
     const hasAction = this.actions.has(key);
+    const doc = event?.target?.ownerDocument || this.ctx.doc;
     if (!code || event.isComposing || code === 229 || event.defaultPrevented || (event.isTrusted === false && !event.h5veForwarded)) return true;
     if ((event.ctrlKey || event.metaKey || event.altKey) && !hasAction) return true;
-    if (isTypingContext(this.ctx.doc, event)) return true;
+    if (isTypingContext(doc, event)) return true;
     if (event.shiftKey && !hasAction && ![13, 37, 39].includes(code)) return true;
     return false;
   }
@@ -346,8 +379,9 @@ export class HotkeyManager {
       const key = this.actions.keyId(event);
       const hasAction = this.actions.has(key);
       const digitKey = getDigitKeyIndex(event);
+      const eventDoc = event?.target?.ownerDocument || this.ctx.doc;
       const canResolve = !event.defaultPrevented && !event.isComposing &&
-        !isTypingContext(this.ctx.doc, event) &&
+        !isTypingContext(eventDoc, event) &&
         (hasAction || (isPlainDigit(event) && digitKey !== null));
       const session = this.getUsableSession(canResolve);
       const skip = this.shouldSkip(event);
@@ -378,7 +412,7 @@ export class HotkeyManager {
 
       if (!hasAction && !hasPercentFallback) return;
       this.mouse?.cancelPendingClick?.();
-      releasePlayerControlFocus(this.ctx.doc, session);
+      releasePlayerControlFocus(eventDoc, session);
 
       if (isSeekRuleTap && !this.actions.getActionIdForKey(key, 'hold') && !this.actions.getActionIdForKey(key, 'dbl')) {
         if (event.repeat) {
@@ -481,6 +515,9 @@ export class HotkeyManager {
     this.target.addEventListener('keyup', this.onKeyUp, true);
     this.target.addEventListener('blur', this.resetTransientState);
     this.ctx.doc.addEventListener('visibilitychange', this.resetTransientState);
+    this.ctx.win?.documentPictureInPicture?.addEventListener?.('enter', this._onDocPipEnter);
+    const existingPip = this.getActiveDocPipWindow();
+    if (existingPip) this.bindDocPipWindow(existingPip);
     this.mouse?.start();
   }
 
@@ -493,6 +530,11 @@ export class HotkeyManager {
     this.target?.removeEventListener('blur', this.resetTransientState);
     this.target = null;
     this.ctx.doc.removeEventListener('visibilitychange', this.resetTransientState);
+    this.ctx.win?.documentPictureInPicture?.removeEventListener?.('enter', this._onDocPipEnter);
+    for (const cleanup of Array.from(this._docPipWins.values())) {
+      try { cleanup(); } catch {}
+    }
+    this._docPipWins.clear();
     this.mouse?.stop();
     this.resetTransientState();
   }
