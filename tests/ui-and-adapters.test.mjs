@@ -445,15 +445,64 @@ test('settings-panel: unified Shortcuts tab merges custom speed & seek rules wit
   const panel = new SettingsPanel(ctx, actions);
   panel.open();
 
-  // Separate speed/seek rule cards no longer clutter #panel-settings; buttons live inside #panel-hotkeys
+  // Separate speed/seek/control cards no longer clutter #panel-settings; buttons & inline params live inside #panel-hotkeys
   const panelSettings = panel.sidebar.querySelector('#panel-settings');
   assert.equal(panelSettings.querySelectorAll('.h5-sr-row').length, 0);
   const settingsCards = panelSettings.querySelectorAll('.h5-card');
-  assert.equal(settingsCards.length, 3);
-  assert.ok(settingsCards[2].querySelector('#checkbox-bili-auto-webfs'));
-  assert.ok(settingsCards[2].querySelector('#checkbox-bili-scroll-webfs'));
-  assert.ok(settingsCards[2].querySelector('#checkbox-yt-auto-webfs'));
-  assert.ok(settingsCards[2].querySelector('#checkbox-yt-scroll-webfs'));
+  assert.equal(settingsCards.length, 2);
+  assert.ok(settingsCards[1].querySelector('#checkbox-bili-auto-webfs'));
+  assert.ok(settingsCards[1].querySelector('#checkbox-bili-scroll-webfs'));
+  assert.ok(settingsCards[1].querySelector('#checkbox-yt-auto-webfs'));
+  assert.ok(settingsCards[1].querySelector('#checkbox-yt-scroll-webfs'));
+
+  // Speed rules, volume up/down, seek forward/back, and Shift large-seek forward/back lead Page 1 in order
+  assert.deepEqual(
+    panel.getHotkeyEntries().slice(0, 7).map(e => e.definition.id),
+    ['holdSpeed', 'volumeUp', 'volumeDown', 'seekForward', 'seekBack', 'seekForwardLarge', 'seekBackLarge']
+  );
+
+  // Volume step, seek seconds, and Shift large-seek seconds live inline inside their respective hotkey rows on Page 1
+  const volDownInput = panel.hotkeyTableBody.querySelector('#input-volume-down-step');
+  const volUpInput = panel.hotkeyTableBody.querySelector('#input-volume-up-step');
+  const seekBackInput = panel.hotkeyTableBody.querySelector('#input-seek-back-seconds');
+  const seekFwdInput = panel.hotkeyTableBody.querySelector('#input-seek-forward-seconds');
+  const seekBackLgInput = panel.hotkeyTableBody.querySelector('#input-seek-back-large-seconds');
+  const seekFwdLgInput = panel.hotkeyTableBody.querySelector('#input-seek-forward-large-seconds');
+  assert.ok(volDownInput && volUpInput && seekBackInput && seekFwdInput && seekBackLgInput && seekFwdLgInput);
+  seekBackInput.value = '3';
+  seekBackInput.dispatchEvent({ type: 'change' });
+  seekFwdInput.value = '9';
+  seekFwdInput.dispatchEvent({ type: 'change' });
+  seekBackLgInput.value = '15';
+  seekBackLgInput.dispatchEvent({ type: 'change' });
+  seekFwdLgInput.value = '45';
+  seekFwdLgInput.dispatchEvent({ type: 'change' });
+  volDownInput.value = '5';
+  volDownInput.dispatchEvent({ type: 'change' });
+  volUpInput.value = '15';
+  volUpInput.dispatchEvent({ type: 'change' });
+
+  const testVideo = env.doc.createElement('video');
+  testVideo.currentTime = 50;
+  testVideo.duration = 200;
+  testVideo.volume = 0.5;
+  env.doc.body.appendChild(testVideo);
+  const sess = new PlayerSession(ctx, testVideo, actions);
+  assert.equal(sess.getSeekSeconds(false, -1), 3);
+  assert.equal(sess.getSeekSeconds(false, 1), 9);
+  assert.equal(sess.getSeekSeconds(true, -1), 15);
+  assert.equal(sess.getSeekSeconds(true, 1), 45);
+  assert.equal(sess.getVolumeStep(-1), 5);
+  assert.equal(sess.getVolumeStep(1), 15);
+  actions.handle({ h5veKeyId: 39, pressType: 'tap' }, sess);
+  assert.equal(testVideo.currentTime, 59);
+  actions.handle({ h5veKeyId: 37, pressType: 'tap' }, sess);
+  assert.equal(testVideo.currentTime, 56);
+  actions.handle({ h5veKeyId: 38, pressType: 'tap' }, sess);
+  assert.ok(Math.abs(testVideo.volume - 0.65) < 0.001);
+  actions.handle({ h5veKeyId: 40, pressType: 'tap' }, sess);
+  assert.ok(Math.abs(testVideo.volume - 0.60) < 0.001);
+  sess.destroy();
   const addSpeedBtn = panel.sidebar.querySelector('#button-speed-rule-add');
   const addSeekBtn = panel.sidebar.querySelector('#button-seek-rule-add');
   assert.ok(addSpeedBtn && addSeekBtn);

@@ -1,13 +1,22 @@
 export const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
 
+const makeSpec = (key, def, min, max, step, dec, pos = true, posFb = true, fbKey = null) =>
+  ({ key, def, min, max, step, dec, pos, posFb, fbKey });
+
 export const SPECS = Object.freeze({
-  seekSeconds: { key: 'seekSeconds', def: 5, min: 0.1, max: 3600, step: 0.1, dec: 2, pos: true, posFb: true },
-  seekLargeSeconds: { key: 'seekLargeSeconds', def: 20, min: 0.1, max: 3600, step: 0.1, dec: 2, pos: true, posFb: true },
-  volumeStep: { key: 'volumeStep', def: 10, min: 1, max: 100, step: 1, dec: 0, pos: true, posFb: true },
-  volumeLimit: { key: 'volumeLimit', def: 100, min: 100, max: 300, step: 10, dec: 0, pos: true, posFb: false },
-  defaultRate: { key: 'defaultRate', def: 1, min: 0.1, max: 16, step: 0.1, dec: 2, pos: true, posFb: true },
-  longPressRate: { key: 'longPressRate', def: 3, min: 0.5, max: 16, step: 0.1, dec: 2, pos: true, posFb: true },
-  digitPercent: { key: 'digitSeekPercents', def: 0, min: 0, max: 100, step: 1, dec: 2, pos: false, posFb: false }
+  seekSeconds: makeSpec('seekSeconds', 5, 0.1, 3600, 0.1, 2),
+  seekLargeSeconds: makeSpec('seekLargeSeconds', 20, 0.1, 3600, 0.1, 2),
+  seekBackSeconds: makeSpec('seekBackSeconds', 5, 0.1, 3600, 0.1, 2, true, true, 'seekSeconds'),
+  seekForwardSeconds: makeSpec('seekForwardSeconds', 5, 0.1, 3600, 0.1, 2, true, true, 'seekSeconds'),
+  seekBackLargeSeconds: makeSpec('seekBackLargeSeconds', 20, 0.1, 3600, 0.1, 2, true, true, 'seekLargeSeconds'),
+  seekForwardLargeSeconds: makeSpec('seekForwardLargeSeconds', 20, 0.1, 3600, 0.1, 2, true, true, 'seekLargeSeconds'),
+  volumeStep: makeSpec('volumeStep', 10, 1, 100, 1, 0),
+  volumeDownStep: makeSpec('volumeDownStep', 10, 1, 100, 1, 0, true, true, 'volumeStep'),
+  volumeUpStep: makeSpec('volumeUpStep', 10, 1, 100, 1, 0, true, true, 'volumeStep'),
+  volumeLimit: makeSpec('volumeLimit', 100, 100, 300, 10, 0, true, false),
+  defaultRate: makeSpec('defaultRate', 1, 0.1, 16, 0.1, 2),
+  longPressRate: makeSpec('longPressRate', 3, 0.5, 16, 0.1, 2),
+  digitPercent: makeSpec('digitSeekPercents', 0, 0, 100, 1, 2, false, false)
 });
 
 export const DEFAULT_DIGIT_PERCENTS = Object.freeze(Array.from({ length: 10 }, (_, i) => i * 10));
@@ -52,7 +61,9 @@ export const writeRaw = (storage, key, value) => {
 
 export const getSetting = (storage, name) => {
   const spec = SPECS[name];
-  return normalizeSetting(name, readRaw(storage, spec.key, spec.def), spec.def);
+  const fb = spec.fbKey ? getSetting(storage, spec.fbKey) : spec.def;
+  const raw = readRaw(storage, spec.key, null);
+  return raw !== null && raw !== undefined && raw !== '' ? normalizeSetting(name, raw, fb) : fb;
 };
 
 export const setSetting = (storage, name, value) => {

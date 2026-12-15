@@ -195,11 +195,14 @@ test('bundle e2e: readable & extreme-minified userscripts run full playback, boo
   env.gm.menus[0].cb();
   const sidebar = env.doc.querySelector('.h5-enhanced-sidebar');
   assert.ok(sidebar?.classList.contains('active'));
-  const seekInput = env.doc.querySelector('#input-seek-seconds');
+  const seekInput = env.doc.querySelector('#input-seek-forward-seconds');
   assert.equal(String(seekInput.value), '5');
   seekInput.value = '12';
   seekInput.dispatchEvent({ type: 'change' });
-  assert.equal(env.gm.getValue('seekSeconds'), 12);
+  assert.equal(env.gm.getValue('seekForwardSeconds'), 12);
+  const beforeSeek = video.currentTime;
+  pressKey(39, 'ArrowRight');
+  assert.equal(video.currentTime, beforeSeek + 12);
 
   // Wait for any pending short timers and clean up intervals via a fresh GC-safe exit
   await new Promise(r => setTimeout(r, 20));

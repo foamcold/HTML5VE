@@ -88,10 +88,12 @@ const createSeekRuleDefinition = rule => {
   };
 };
 
-const getSeekSecs = (session, large = false) => {
-  const name = large ? 'seekLargeSeconds' : 'seekSeconds';
+const getSeekSecs = (session, large = false, dir = 1) => {
+  const name = large
+    ? (dir < 0 ? 'seekBackLargeSeconds' : 'seekForwardLargeSeconds')
+    : (dir < 0 ? 'seekBackSeconds' : 'seekForwardSeconds');
   try {
-    const v = session?.getSeekSeconds?.(large);
+    const v = session?.getSeekSeconds?.(large, dir);
     if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) > 0) {
       return normalizeSetting(name, v);
     }
@@ -99,33 +101,34 @@ const getSeekSecs = (session, large = false) => {
   return getSetting(session?.ctx?.GM || session?.GM, name);
 };
 
-const getVolStep = session => {
+const getVolStep = (session, dir = 1) => {
+  const name = dir < 0 ? 'volumeDownStep' : 'volumeUpStep';
   try {
-    const v = session?.getVolumeStep?.();
+    const v = session?.getVolumeStep?.(dir);
     if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) > 0) {
-      return normalizeSetting('volumeStep', v);
+      return normalizeSetting(name, v);
     }
   } catch {}
-  return getSetting(session?.ctx?.GM || session?.GM, 'volumeStep');
+  return getSetting(session?.ctx?.GM || session?.GM, name);
 };
 
 export const ACTION_DEFINITIONS = [
-  { id: 'resetRate', defaultKey: 90, handler: s => s.resetOrRestoreRate() },
-  { id: 'decreaseRate', defaultKey: 88, handler: s => s.adjustRate(-0.1) },
-  { id: 'increaseRate', defaultKey: 67, handler: s => s.adjustRate(0.1) },
-  { id: 'volumeDown', defaultKey: 40, repeatable: true, handler: s => s.adjustVolume(-getVolStep(s) / 100) },
-  { id: 'volumeUp', defaultKey: 38, repeatable: true, handler: s => s.adjustVolume(getVolStep(s) / 100) },
-  { id: 'mute', defaultKey: 77, handler: s => s.toggleMute() },
-  { id: 'seekBack', defaultKey: 37, repeatable: true, handler: s => s.seek(-getSeekSecs(s)) },
-  { id: 'seekBackLarge', defaultKey: 37 + SHIFT_MASK, repeatable: true, handler: s => s.seek(-getSeekSecs(s, true)) },
+  { id: 'volumeUp', defaultKey: 38, repeatable: true, handler: s => s.adjustVolume(getVolStep(s, 1) / 100) },
+  { id: 'volumeDown', defaultKey: 40, repeatable: true, handler: s => s.adjustVolume(-getVolStep(s, -1) / 100) },
   {
     id: 'seekForward',
     defaultKey: 39,
     repeatable: true,
     pressType: 'tap',
-    handler: s => (typeof s.seekForward === 'function' ? s.seekForward() : s.seek(getSeekSecs(s)))
+    handler: s => (typeof s.seekForward === 'function' ? s.seekForward() : s.seek(getSeekSecs(s, false, 1)))
   },
-  { id: 'seekForwardLarge', defaultKey: 39 + SHIFT_MASK, repeatable: true, handler: s => s.seek(getSeekSecs(s, true)) },
+  { id: 'seekBack', defaultKey: 37, repeatable: true, handler: s => s.seek(-getSeekSecs(s, false, -1)) },
+  { id: 'seekForwardLarge', defaultKey: 39 + SHIFT_MASK, repeatable: true, handler: s => s.seek(getSeekSecs(s, true, 1)) },
+  { id: 'seekBackLarge', defaultKey: 37 + SHIFT_MASK, repeatable: true, handler: s => s.seek(-getSeekSecs(s, true, -1)) },
+  { id: 'resetRate', defaultKey: 90, handler: s => s.resetOrRestoreRate() },
+  { id: 'decreaseRate', defaultKey: 88, handler: s => s.adjustRate(-0.1) },
+  { id: 'increaseRate', defaultKey: 67, handler: s => s.adjustRate(0.1) },
+  { id: 'mute', defaultKey: 77, handler: s => s.toggleMute() },
   { id: 'previousFrame', defaultKey: 68, handler: s => s.previousFrame() },
   { id: 'nextFrame', defaultKey: 70, handler: s => s.nextFrame() },
   { id: 'rotateLeft', defaultKey: 81, handler: s => s.rotateVideo(-90) },
@@ -179,13 +182,11 @@ export class ActionRegistry {
 
   _syncDefinitionsOrder() {
     const nextDefs = new Map();
+    for (const rule of this.speedRules.values()) {
+      nextDefs.set(rule.id, createSpeedRuleDefinition(rule));
+    }
     for (const def of ACTION_DEFINITIONS) {
       nextDefs.set(def.id, { ...def, pressType: toPress(def.pressType) });
-      if (def.id === 'increaseRate') {
-        for (const rule of this.speedRules.values()) {
-          nextDefs.set(rule.id, createSpeedRuleDefinition(rule));
-        }
-      }
     }
     for (const rule of this.seekRules.values()) {
       nextDefs.set(rule.id, createSeekRuleDefinition(rule));

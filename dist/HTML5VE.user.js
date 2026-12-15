@@ -2,7 +2,7 @@
 // @name             HTML5视频增强
 // @name:en          HTML5 Video Enhancement
 // @namespace        https://greasyfork.org/users/1015451
-// @version          5.2.1
+// @version          5.2.2
 // @description      面向全站点的 HTML5 视频增强：截图、画中画、缓存、网页全屏、静音切换、默认播放速度与按站点倍速/音量记忆、每个功能可绑定多个键盘按键或鼠标左右中侧键（含长按/短按两套独立设置）、可自定义快进与音量跨度、可突破 100% 的音量上限（最高 300%）、0-9 数字键跳转、自定义进度比例、快捷键搜索翻页、跨框架扩展，并保留主流视频网站专项适配（含 YouTube / TikTok）。
 // @description:en   Global HTML5 video enhancer: screenshots, picture-in-picture, caching, web fullscreen, mute toggle, default playback speed with per-site speed & volume memory, multiple keyboard or mouse shortcuts per action (separate tap and hold bindings), customizable seek/volume intervals and a volume ceiling above 100% (up to 300%), configurable 0-9 digit seeking targets, searchable paginated shortcut settings, cross-iframe support, and site-specific adapters including YouTube and TikTok.
 // @author           foamcold
@@ -5106,14 +5106,23 @@ const mod_core_video_registry = (() => {
 // === core/config.js ===
 const mod_core_config = (() => {
   const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
+
+  const makeSpec = (key, def, min, max, step, dec, pos = true, posFb = true, fbKey = null) =>
+    ({ key, def, min, max, step, dec, pos, posFb, fbKey });
   const SPECS = Object.freeze({
-    seekSeconds: { key: 'seekSeconds', def: 5, min: 0.1, max: 3600, step: 0.1, dec: 2, pos: true, posFb: true },
-    seekLargeSeconds: { key: 'seekLargeSeconds', def: 20, min: 0.1, max: 3600, step: 0.1, dec: 2, pos: true, posFb: true },
-    volumeStep: { key: 'volumeStep', def: 10, min: 1, max: 100, step: 1, dec: 0, pos: true, posFb: true },
-    volumeLimit: { key: 'volumeLimit', def: 100, min: 100, max: 300, step: 10, dec: 0, pos: true, posFb: false },
-    defaultRate: { key: 'defaultRate', def: 1, min: 0.1, max: 16, step: 0.1, dec: 2, pos: true, posFb: true },
-    longPressRate: { key: 'longPressRate', def: 3, min: 0.5, max: 16, step: 0.1, dec: 2, pos: true, posFb: true },
-    digitPercent: { key: 'digitSeekPercents', def: 0, min: 0, max: 100, step: 1, dec: 2, pos: false, posFb: false }
+    seekSeconds: makeSpec('seekSeconds', 5, 0.1, 3600, 0.1, 2),
+    seekLargeSeconds: makeSpec('seekLargeSeconds', 20, 0.1, 3600, 0.1, 2),
+    seekBackSeconds: makeSpec('seekBackSeconds', 5, 0.1, 3600, 0.1, 2, true, true, 'seekSeconds'),
+    seekForwardSeconds: makeSpec('seekForwardSeconds', 5, 0.1, 3600, 0.1, 2, true, true, 'seekSeconds'),
+    seekBackLargeSeconds: makeSpec('seekBackLargeSeconds', 20, 0.1, 3600, 0.1, 2, true, true, 'seekLargeSeconds'),
+    seekForwardLargeSeconds: makeSpec('seekForwardLargeSeconds', 20, 0.1, 3600, 0.1, 2, true, true, 'seekLargeSeconds'),
+    volumeStep: makeSpec('volumeStep', 10, 1, 100, 1, 0),
+    volumeDownStep: makeSpec('volumeDownStep', 10, 1, 100, 1, 0, true, true, 'volumeStep'),
+    volumeUpStep: makeSpec('volumeUpStep', 10, 1, 100, 1, 0, true, true, 'volumeStep'),
+    volumeLimit: makeSpec('volumeLimit', 100, 100, 300, 10, 0, true, false),
+    defaultRate: makeSpec('defaultRate', 1, 0.1, 16, 0.1, 2),
+    longPressRate: makeSpec('longPressRate', 3, 0.5, 16, 0.1, 2),
+    digitPercent: makeSpec('digitSeekPercents', 0, 0, 100, 1, 2, false, false)
   });
   const DEFAULT_DIGIT_PERCENTS = Object.freeze(Array.from({ length: 10 }, (_, i) => i * 10));
 
@@ -5153,7 +5162,9 @@ const mod_core_config = (() => {
   };
   const getSetting = (storage, name) => {
     const spec = SPECS[name];
-    return normalizeSetting(name, readRaw(storage, spec.key, spec.def), spec.def);
+    const fb = spec.fbKey ? getSetting(storage, spec.fbKey) : spec.def;
+    const raw = readRaw(storage, spec.key, null);
+    return raw !== null && raw !== undefined && raw !== '' ? normalizeSetting(name, raw, fb) : fb;
   };
   const setSetting = (storage, name, value) => {
     const spec = SPECS[name];
@@ -5303,10 +5314,12 @@ const mod_input_actions = (() => {
     };
   };
 
-  const getSeekSecs = (session, large = false) => {
-    const name = large ? 'seekLargeSeconds' : 'seekSeconds';
+  const getSeekSecs = (session, large = false, dir = 1) => {
+    const name = large
+      ? (dir < 0 ? 'seekBackLargeSeconds' : 'seekForwardLargeSeconds')
+      : (dir < 0 ? 'seekBackSeconds' : 'seekForwardSeconds');
     try {
-      const v = session?.getSeekSeconds?.(large);
+      const v = session?.getSeekSeconds?.(large, dir);
       if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) > 0) {
         return normalizeSetting(name, v);
       }
@@ -5314,32 +5327,33 @@ const mod_input_actions = (() => {
     return getSetting(session?.ctx?.GM || session?.GM, name);
   };
 
-  const getVolStep = session => {
+  const getVolStep = (session, dir = 1) => {
+    const name = dir < 0 ? 'volumeDownStep' : 'volumeUpStep';
     try {
-      const v = session?.getVolumeStep?.();
+      const v = session?.getVolumeStep?.(dir);
       if (v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v)) && Number(v) > 0) {
-        return normalizeSetting('volumeStep', v);
+        return normalizeSetting(name, v);
       }
     } catch {}
-    return getSetting(session?.ctx?.GM || session?.GM, 'volumeStep');
+    return getSetting(session?.ctx?.GM || session?.GM, name);
   };
   const ACTION_DEFINITIONS = [
-    { id: 'resetRate', defaultKey: 90, handler: s => s.resetOrRestoreRate() },
-    { id: 'decreaseRate', defaultKey: 88, handler: s => s.adjustRate(-0.1) },
-    { id: 'increaseRate', defaultKey: 67, handler: s => s.adjustRate(0.1) },
-    { id: 'volumeDown', defaultKey: 40, repeatable: true, handler: s => s.adjustVolume(-getVolStep(s) / 100) },
-    { id: 'volumeUp', defaultKey: 38, repeatable: true, handler: s => s.adjustVolume(getVolStep(s) / 100) },
-    { id: 'mute', defaultKey: 77, handler: s => s.toggleMute() },
-    { id: 'seekBack', defaultKey: 37, repeatable: true, handler: s => s.seek(-getSeekSecs(s)) },
-    { id: 'seekBackLarge', defaultKey: 37 + SHIFT_MASK, repeatable: true, handler: s => s.seek(-getSeekSecs(s, true)) },
+    { id: 'volumeUp', defaultKey: 38, repeatable: true, handler: s => s.adjustVolume(getVolStep(s, 1) / 100) },
+    { id: 'volumeDown', defaultKey: 40, repeatable: true, handler: s => s.adjustVolume(-getVolStep(s, -1) / 100) },
     {
       id: 'seekForward',
       defaultKey: 39,
       repeatable: true,
       pressType: 'tap',
-      handler: s => (typeof s.seekForward === 'function' ? s.seekForward() : s.seek(getSeekSecs(s)))
+      handler: s => (typeof s.seekForward === 'function' ? s.seekForward() : s.seek(getSeekSecs(s, false, 1)))
     },
-    { id: 'seekForwardLarge', defaultKey: 39 + SHIFT_MASK, repeatable: true, handler: s => s.seek(getSeekSecs(s, true)) },
+    { id: 'seekBack', defaultKey: 37, repeatable: true, handler: s => s.seek(-getSeekSecs(s, false, -1)) },
+    { id: 'seekForwardLarge', defaultKey: 39 + SHIFT_MASK, repeatable: true, handler: s => s.seek(getSeekSecs(s, true, 1)) },
+    { id: 'seekBackLarge', defaultKey: 37 + SHIFT_MASK, repeatable: true, handler: s => s.seek(-getSeekSecs(s, true, -1)) },
+    { id: 'resetRate', defaultKey: 90, handler: s => s.resetOrRestoreRate() },
+    { id: 'decreaseRate', defaultKey: 88, handler: s => s.adjustRate(-0.1) },
+    { id: 'increaseRate', defaultKey: 67, handler: s => s.adjustRate(0.1) },
+    { id: 'mute', defaultKey: 77, handler: s => s.toggleMute() },
     { id: 'previousFrame', defaultKey: 68, handler: s => s.previousFrame() },
     { id: 'nextFrame', defaultKey: 70, handler: s => s.nextFrame() },
     { id: 'rotateLeft', defaultKey: 81, handler: s => s.rotateVideo(-90) },
@@ -5392,13 +5406,11 @@ const mod_input_actions = (() => {
 
     _syncDefinitionsOrder() {
       const nextDefs = new Map();
+      for (const rule of this.speedRules.values()) {
+        nextDefs.set(rule.id, createSpeedRuleDefinition(rule));
+      }
       for (const def of ACTION_DEFINITIONS) {
         nextDefs.set(def.id, { ...def, pressType: toPress(def.pressType) });
-        if (def.id === 'increaseRate') {
-          for (const rule of this.speedRules.values()) {
-            nextDefs.set(rule.id, createSpeedRuleDefinition(rule));
-          }
-        }
       }
       for (const rule of this.seekRules.values()) {
         nextDefs.set(rule.id, createSeekRuleDefinition(rule));
@@ -9756,8 +9768,15 @@ const mod_player_session = (() => {
     hasFiniteDuration() { return Number.isFinite(this.video?.duration) && this.video.duration > 0; }
     supportsPlaybackRate() { return !this.isForcedLive(); }
     getDefaultRate() { return getSetting(this.ctx?.GM, 'defaultRate'); }
-    getSeekSeconds(large = false) { return getSetting(this.ctx?.GM, large ? 'seekLargeSeconds' : 'seekSeconds'); }
-    getVolumeStep() { return getSetting(this.ctx?.GM, 'volumeStep'); }
+    getSeekSeconds(large = false, dir = 1) {
+      const name = large
+        ? (dir < 0 ? 'seekBackLargeSeconds' : 'seekForwardLargeSeconds')
+        : (dir < 0 ? 'seekBackSeconds' : 'seekForwardSeconds');
+      return getSetting(this.ctx?.GM, name);
+    }
+    getVolumeStep(dir = 1) {
+      return getSetting(this.ctx?.GM, dir < 0 ? 'volumeDownStep' : 'volumeUpStep');
+    }
     getVolumeLimitRatio() { return getSetting(this.ctx?.GM, 'volumeLimit') / 100; }
     getDigitSeekPercent(digit) { return getDigitPercent(this.ctx?.GM, digit); }
 
@@ -10110,7 +10129,7 @@ const mod_player_session = (() => {
       this.showTip((amount >= 0 ? this.ctx.MSG.forward : this.ctx.MSG.rewind).replace('%s', Math.abs(amount)));
     }
 
-    seekForward() { return this.seek(this.getSeekSeconds()); }
+    seekForward() { return this.seek(this.getSeekSeconds(false, 1)); }
     hasPendingSeek() { return this.seeker.hasPending(); }
 
     seekToPercent(percent) {
@@ -10459,6 +10478,15 @@ const mod_ui_settings_panel = (() => {
   const HOLD_CAPTURE_MS = 450;
   const STATUS_TOAST_MS = 2000;
   const STATUS_TOAST_ERROR_MS = 3200;
+
+  const ACTION_PARAM_MAP = {
+    volumeDown: { name: 'volumeDownStep', unit: '%', id: 'input-volume-down-step' },
+    volumeUp: { name: 'volumeUpStep', unit: '%', id: 'input-volume-up-step' },
+    seekBack: { name: 'seekBackSeconds', unit: 's', id: 'input-seek-back-seconds' },
+    seekForward: { name: 'seekForwardSeconds', unit: 's', id: 'input-seek-forward-seconds' },
+    seekBackLarge: { name: 'seekBackLargeSeconds', unit: 's', id: 'input-seek-back-large-seconds' },
+    seekForwardLarge: { name: 'seekForwardLargeSeconds', unit: 's', id: 'input-seek-forward-large-seconds' }
+  };
   class SettingsPanel {
     constructor(ctx, actions) {
       this.ctx = ctx;
@@ -10693,6 +10721,7 @@ const mod_ui_settings_panel = (() => {
         const conflict = conflicts.find(c => c.id === id || c.winner === id);
         const speedRule = this.actions.getSpeedRule?.(id);
         const seekRule = this.actions.getSeekRule?.(id);
+        const paramCfg = ACTION_PARAM_MAP[id];
 
         const toggle = h(doc, 'input', {
           type: 'checkbox', className: 'h5-switch', checked: enabled,
@@ -10732,6 +10761,22 @@ const mod_ui_settings_panel = (() => {
           titleNodes = [
             h(doc, 'span', { className: 'h5-hk-name-text', text: MSG.seekRuleLabelPrefix || 'Seek to' }),
             h(doc, 'span', { className: 'h5-hk-param-wrap' }, [pctInput, h(doc, 'span', { className: 'h5-unit', text: '%' })])
+          ];
+        } else if (paramCfg) {
+          const spec = SPECS[paramCfg.name];
+          const paramInput = h(doc, 'input', {
+            type: 'number', id: paramCfg.id, className: 'h5-input h5-hk-param', value: getSetting(this.ctx.GM, paramCfg.name),
+            min: String(spec.min), max: String(spec.max), step: String(spec.step),
+            'aria-label': `${info.label || id} (${paramCfg.unit})`
+          });
+          paramInput.addEventListener('change', () => {
+            const val = normalizeSetting(paramCfg.name, paramInput.value, getSetting(this.ctx.GM, paramCfg.name));
+            paramInput.value = val;
+            setSetting(this.ctx.GM, paramCfg.name, val);
+          });
+          titleNodes = [
+            h(doc, 'span', { className: 'h5-hk-name-text', text: info.label || id, title: info.label || id }),
+            h(doc, 'span', { className: 'h5-hk-param-wrap' }, [paramInput, h(doc, 'span', { className: 'h5-unit', text: paramCfg.unit })])
           ];
         } else {
           titleNodes = [
@@ -11496,12 +11541,6 @@ const mod_ui_settings_panel = (() => {
         switchRow('checkbox-remember-volume', 'rememberVolume', MSG.rememberVolume, null, on => { if (on) this.ctx.currentSession?.restoreRememberedVolume?.(0); })
       ]);
 
-      const controlsCard = card(MSG.settingsControls, null, [
-        numRow('input-volume-step', 'volumeStep', MSG.volumeStepLabel, null, '%'),
-        numRow('input-seek-seconds', 'seekSeconds', MSG.seekSecondsLabel, null, 's'),
-        numRow('input-seek-large-seconds', 'seekLargeSeconds', MSG.seekLargeSecondsLabel, null, 's')
-      ]);
-
       const webFullscreenCard = card(MSG.settingsWebFullscreen, null, [
         switchRow('checkbox-bili-auto-webfs', 'autoBilibiliWebFullscreen', MSG.autoBilibiliWebFullscreen, MSG.autoBilibiliWebFullscreenHint, on => { if (on) this.ctx.bus.emit('bilibiliAutoWebFullscreen'); }),
         switchRow('checkbox-bili-scroll-webfs', 'bilibiliWebFullscreenScroll', MSG.bilibiliWebFullscreenScroll, MSG.bilibiliWebFullscreenScrollHint, on => { this.ctx.bus.emit('bilibiliScrollWebFullscreen', on); }),
@@ -11509,7 +11548,7 @@ const mod_ui_settings_panel = (() => {
         switchRow('checkbox-yt-scroll-webfs', 'youtubeWebFullscreenScroll', MSG.youtubeWebFullscreenScroll, MSG.youtubeWebFullscreenScrollHint, on => { this.ctx.bus.emit('youtubeScrollWebFullscreen', on); })
       ]);
 
-      const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, controlsCard, webFullscreenCard]);
+      const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, webFullscreenCard]);
 
       this.hotkeyStatus = h(doc, 'div', { className: 'h5-panel-toast', role: 'status', 'aria-live': 'polite' });
       this.hotkeySearchInput = h(doc, 'input', {

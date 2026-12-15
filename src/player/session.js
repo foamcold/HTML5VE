@@ -139,8 +139,15 @@ export class PlayerSession {
   hasFiniteDuration() { return Number.isFinite(this.video?.duration) && this.video.duration > 0; }
   supportsPlaybackRate() { return !this.isForcedLive(); }
   getDefaultRate() { return getSetting(this.ctx?.GM, 'defaultRate'); }
-  getSeekSeconds(large = false) { return getSetting(this.ctx?.GM, large ? 'seekLargeSeconds' : 'seekSeconds'); }
-  getVolumeStep() { return getSetting(this.ctx?.GM, 'volumeStep'); }
+  getSeekSeconds(large = false, dir = 1) {
+    const name = large
+      ? (dir < 0 ? 'seekBackLargeSeconds' : 'seekForwardLargeSeconds')
+      : (dir < 0 ? 'seekBackSeconds' : 'seekForwardSeconds');
+    return getSetting(this.ctx?.GM, name);
+  }
+  getVolumeStep(dir = 1) {
+    return getSetting(this.ctx?.GM, dir < 0 ? 'volumeDownStep' : 'volumeUpStep');
+  }
   getVolumeLimitRatio() { return getSetting(this.ctx?.GM, 'volumeLimit') / 100; }
   getDigitSeekPercent(digit) { return getDigitPercent(this.ctx?.GM, digit); }
 
@@ -502,7 +509,7 @@ export class PlayerSession {
     this.showTip((amount >= 0 ? this.ctx.MSG.forward : this.ctx.MSG.rewind).replace('%s', Math.abs(amount)));
   }
 
-  seekForward() { return this.seek(this.getSeekSeconds()); }
+  seekForward() { return this.seek(this.getSeekSeconds(false, 1)); }
   hasPendingSeek() { return this.seeker.hasPending(); }
 
   seekToPercent(percent) {

@@ -19,6 +19,15 @@ const HOLD_CAPTURE_MS = 450;
 const STATUS_TOAST_MS = 2000;
 const STATUS_TOAST_ERROR_MS = 3200;
 
+const ACTION_PARAM_MAP = {
+  volumeDown: { name: 'volumeDownStep', unit: '%', id: 'input-volume-down-step' },
+  volumeUp: { name: 'volumeUpStep', unit: '%', id: 'input-volume-up-step' },
+  seekBack: { name: 'seekBackSeconds', unit: 's', id: 'input-seek-back-seconds' },
+  seekForward: { name: 'seekForwardSeconds', unit: 's', id: 'input-seek-forward-seconds' },
+  seekBackLarge: { name: 'seekBackLargeSeconds', unit: 's', id: 'input-seek-back-large-seconds' },
+  seekForwardLarge: { name: 'seekForwardLargeSeconds', unit: 's', id: 'input-seek-forward-large-seconds' }
+};
+
 export class SettingsPanel {
   constructor(ctx, actions) {
     this.ctx = ctx;
@@ -257,6 +266,7 @@ export class SettingsPanel {
       const conflict = conflicts.find(c => c.id === id || c.winner === id);
       const speedRule = this.actions.getSpeedRule?.(id);
       const seekRule = this.actions.getSeekRule?.(id);
+      const paramCfg = ACTION_PARAM_MAP[id];
 
       const toggle = h(doc, 'input', {
         type: 'checkbox', className: 'h5-switch', checked: enabled,
@@ -296,6 +306,22 @@ export class SettingsPanel {
         titleNodes = [
           h(doc, 'span', { className: 'h5-hk-name-text', text: MSG.seekRuleLabelPrefix || 'Seek to' }),
           h(doc, 'span', { className: 'h5-hk-param-wrap' }, [pctInput, h(doc, 'span', { className: 'h5-unit', text: '%' })])
+        ];
+      } else if (paramCfg) {
+        const spec = SPECS[paramCfg.name];
+        const paramInput = h(doc, 'input', {
+          type: 'number', id: paramCfg.id, className: 'h5-input h5-hk-param', value: getSetting(this.ctx.GM, paramCfg.name),
+          min: String(spec.min), max: String(spec.max), step: String(spec.step),
+          'aria-label': `${info.label || id} (${paramCfg.unit})`
+        });
+        paramInput.addEventListener('change', () => {
+          const val = normalizeSetting(paramCfg.name, paramInput.value, getSetting(this.ctx.GM, paramCfg.name));
+          paramInput.value = val;
+          setSetting(this.ctx.GM, paramCfg.name, val);
+        });
+        titleNodes = [
+          h(doc, 'span', { className: 'h5-hk-name-text', text: info.label || id, title: info.label || id }),
+          h(doc, 'span', { className: 'h5-hk-param-wrap' }, [paramInput, h(doc, 'span', { className: 'h5-unit', text: paramCfg.unit })])
         ];
       } else {
         titleNodes = [
@@ -1067,12 +1093,6 @@ export class SettingsPanel {
       switchRow('checkbox-remember-volume', 'rememberVolume', MSG.rememberVolume, null, on => { if (on) this.ctx.currentSession?.restoreRememberedVolume?.(0); })
     ]);
 
-    const controlsCard = card(MSG.settingsControls, null, [
-      numRow('input-volume-step', 'volumeStep', MSG.volumeStepLabel, null, '%'),
-      numRow('input-seek-seconds', 'seekSeconds', MSG.seekSecondsLabel, null, 's'),
-      numRow('input-seek-large-seconds', 'seekLargeSeconds', MSG.seekLargeSecondsLabel, null, 's')
-    ]);
-
     const webFullscreenCard = card(MSG.settingsWebFullscreen, null, [
       switchRow('checkbox-bili-auto-webfs', 'autoBilibiliWebFullscreen', MSG.autoBilibiliWebFullscreen, MSG.autoBilibiliWebFullscreenHint, on => { if (on) this.ctx.bus.emit('bilibiliAutoWebFullscreen'); }),
       switchRow('checkbox-bili-scroll-webfs', 'bilibiliWebFullscreenScroll', MSG.bilibiliWebFullscreenScroll, MSG.bilibiliWebFullscreenScrollHint, on => { this.ctx.bus.emit('bilibiliScrollWebFullscreen', on); }),
@@ -1080,7 +1100,7 @@ export class SettingsPanel {
       switchRow('checkbox-yt-scroll-webfs', 'youtubeWebFullscreenScroll', MSG.youtubeWebFullscreenScroll, MSG.youtubeWebFullscreenScrollHint, on => { this.ctx.bus.emit('youtubeScrollWebFullscreen', on); })
     ]);
 
-    const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, controlsCard, webFullscreenCard]);
+    const panelSettings = h(doc, 'div', { id: 'panel-settings' }, [playbackCard, webFullscreenCard]);
 
     this.hotkeyStatus = h(doc, 'div', { className: 'h5-panel-toast', role: 'status', 'aria-live': 'polite' });
     this.hotkeySearchInput = h(doc, 'input', {
