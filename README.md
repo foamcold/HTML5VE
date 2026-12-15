@@ -14,24 +14,31 @@ src/
 ├── ui/                   # 设置侧栏面板与独立样式
 └── adapters/             # 按站点拆分适配器
 scripts/
-└── build.mjs             # 零依赖 ESM 打包器 + CSS 压缩 + 作用域级变量压缩器
+└── build.mjs             # 双产物 ESM 打包器：输出可读版及 esbuild+terser 极致压缩版
 tests/                    # node:test 自动化测试
 dist/
-└── HTML5VE.user.js       # 最终可安装脚本产物
+├── HTML5VE.user.js       # 可读版（保留模块索引与格式，适合 GreasyFork / 审阅）
+└── HTML5VE.min.user.js   # 极致压缩版（作用域打平 + CSS 压缩 + 安全内部属性混淆）
 ```
 
 ## 常用命令
 
 ```bash
-# 构建压缩版产物 dist/HTML5VE.user.js
+# 安装开发依赖（esbuild / terser，用于极简压缩产物；未安装时自动回退内置压缩器）
+npm install
+
+# 双产物构建：同时生成 dist/HTML5VE.user.js 与 dist/HTML5VE.min.user.js
 npm run build
 
-# 构建可读调试版产物
+# 仅构建极致压缩版 dist/HTML5VE.min.user.js
+npm run build:min
+
+# 构建未压缩源码格式（可读调试版 + 压缩版）
 npm run build:pretty
 
-# 运行自动化测试（ESM 源码单元测试 + 压缩产物端到端测试）
+# 运行自动化测试（ESM 源码单元测试 + 双产物端到端测试）
 npm test
 
-# 校验产物同步、语法检查并执行全部测试
+# 校验双产物同步、语法检查并执行全部测试
 npm run check
 ```

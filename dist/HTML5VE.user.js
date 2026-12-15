@@ -2,7 +2,7 @@
 // @name             HTML5视频增强
 // @name:en          HTML5 Video Enhancement
 // @namespace        https://greasyfork.org/users/1015451
-// @version          5.2.0
+// @version          5.2.1
 // @description      面向全站点的 HTML5 视频增强：截图、画中画、缓存、网页全屏、静音切换、默认播放速度与按站点倍速/音量记忆、每个功能可绑定多个键盘按键或鼠标左右中侧键（含长按/短按两套独立设置）、可自定义快进与音量跨度、可突破 100% 的音量上限（最高 300%）、0-9 数字键跳转、自定义进度比例、快捷键搜索翻页、跨框架扩展，并保留主流视频网站专项适配（含 YouTube / TikTok）。
 // @description:en   Global HTML5 video enhancer: screenshots, picture-in-picture, caching, web fullscreen, mute toggle, default playback speed with per-site speed & volume memory, multiple keyboard or mouse shortcuts per action (separate tap and hold bindings), customizable seek/volume intervals and a volume ceiling above 100% (up to 300%), configurable 0-9 digit seeking targets, searchable paginated shortcut settings, cross-iframe support, and site-specific adapters including YouTube and TikTok.
 // @author           foamcold
@@ -7603,8 +7603,8 @@ const mod_input_mouse = (() => {
   const { GESTURE_SURFACE_SELECTOR, canTakeOverLeftClick, isOverlayInteractiveNode } = mod_core_player_detect;
 
   const SUPPRESS_WINDOW = 150;
-  const SINGLE_CLICK_DELAY = 220;
-  const DOUBLE_CLICK_WINDOW = 300;
+  const SINGLE_CLICK_DELAY = 200;
+  const DOUBLE_CLICK_WINDOW = 200;
   const CLICK_DRAG_TOLERANCE = 24;
   const STRONG_CONTROL_SEL =
     'input, progress, textarea, select, button, label, summary, option, fieldset, a[href], area[href], [contenteditable]:not([contenteditable="false"]), [aria-haspopup], [aria-valuenow], [aria-valuemin], [aria-expanded]';
@@ -8411,7 +8411,7 @@ const mod_input_hotkeys = (() => {
   const { MouseHotkeyManager } = mod_input_mouse;
 
   const isPlainDigit = ev => !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey;
-  const DOUBLE_PRESS_WINDOW = 260;
+  const DOUBLE_PRESS_WINDOW = 200;
   const getEventToken = ev => {
     if (!ev) return '';
     if (ev.h5veMouse === true) return `mouse:${ev.button}`;
@@ -10454,8 +10454,8 @@ const mod_ui_settings_panel = (() => {
   const HOTKEY_PAGE_SIZES = [5, 10, 15, 20, 25, 30];
 
   const GUARD_EVENTS = ['click', 'auxclick', 'contextmenu', 'dblclick'];
-  const DOUBLE_CLICK_CAPTURE_WINDOW = 350;
-  const DOUBLE_PRESS_CAPTURE_WINDOW = 320;
+  const DOUBLE_CLICK_CAPTURE_WINDOW = 300;
+  const DOUBLE_PRESS_CAPTURE_WINDOW = 300;
   const HOLD_CAPTURE_MS = 450;
   const STATUS_TOAST_MS = 2000;
   const STATUS_TOAST_ERROR_MS = 3200;

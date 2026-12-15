@@ -174,7 +174,7 @@ test('hotkeys: tap vs hold on shared key, repeat arming, resetSpeed timer cleanu
   hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 77, code: 'KeyM' }));
   assert.deepEqual(calls.filter(c => c !== 'resetTemp'), ['fullscreen']);
 
-  // Single tap on 77 waits 260ms then fires mute (not fullscreen)
+  // Single tap on 77 waits 200ms then fires mute (not fullscreen)
   calls.length = 0;
   hotkeys.onKeyDown(makeKeyEv('keydown', { keyCode: 77, code: 'KeyM' }));
   hotkeys.onKeyUp(makeKeyEv('keyup', { keyCode: 77, code: 'KeyM' }));

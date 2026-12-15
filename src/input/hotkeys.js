@@ -5,7 +5,7 @@ import { PREPARE_PRESS_TYPE } from './actions.js';
 import { MouseHotkeyManager } from './mouse.js';
 
 const isPlainDigit = ev => !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey;
-const DOUBLE_PRESS_WINDOW = 260;
+const DOUBLE_PRESS_WINDOW = 200;
 
 export const getEventToken = ev => {
   if (!ev) return '';

@@ -6,10 +6,11 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const srcDir = resolve(root, 'src');
 const distDir = resolve(root, 'dist');
 const outFile = resolve(distDir, 'HTML5VE.user.js');
+const minOutFile = resolve(distDir, 'HTML5VE.min.user.js');
 const checkOnly = process.argv.includes('--check');
-const minify = process.argv.includes('--minify');
+const minifyOnly = process.argv.includes('--minify');
 const pretty = process.argv.includes('--pretty');
-const mode = minify ? 'minified' : (pretty ? 'pretty' : 'readable');
+const mode = pretty ? 'pretty' : 'readable';
 
 const FORBIDDEN_PATTERNS = [
   'prototype.addEventListener =',
@@ -1064,92 +1065,284 @@ if (!metaVersion || pkg.version !== metaVersion) {
 
 const entryFile = resolve(srcDir, 'main.js');
 const { order, parsed, usedExports } = await collectGraph(entryFile);
-const modIds = new Map(order.map((f, idx) => {
-  const rel = relative(srcDir, f).replace(/\\/g, '/');
-  return [f, minify ? `_${shortName(idx)}` : readableModName(rel)];
-}));
-const allModIdSet = new Set(modIds.values());
-const exportAliases = new Map();
-const modBodies = new Map();
+const buildReadableBundle = ({ order, parsed, usedExports, meta }) => {
+  const modIds = new Map(order.map(f => [f, readableModName(relative(srcDir, f).replace(/\\/g, '/'))]));
+  const exportAliases = new Map();
+  const modBodies = new Map();
 
-for (const file of order) {
-  const { exported, body } = extractExports(parsed.get(file).cleaned);
-  modBodies.set(file, { exported, body });
-  const used = usedExports.get(file);
-  const aliasMap = new Map();
-  let idx = 0;
-  for (const { exportName } of exported) {
-    if (used !== '*' && !used?.has(exportName)) continue;
-    aliasMap.set(exportName, !minify || used === '*' ? exportName : shortName(idx++));
+  for (const file of order) {
+    const { exported, body } = extractExports(parsed.get(file).cleaned);
+    modBodies.set(file, { exported, body });
+    const used = usedExports.get(file);
+    const aliasMap = new Map();
+    for (const { exportName } of exported) {
+      if (used !== '*' && !used?.has(exportName)) continue;
+      aliasMap.set(exportName, exportName);
+    }
+    exportAliases.set(file, aliasMap);
   }
-  exportAliases.set(file, aliasMap);
-}
 
-const chunks = [];
-for (const file of order) {
-  const rel = relative(srcDir, file).replace(/\\/g, '/');
-  const { imports } = parsed.get(file);
-  const { exported, body } = modBodies.get(file);
-  const importLines = imports.map(imp => {
-    const id = modIds.get(imp.abs);
-    if (imp.kind === 'ns') return `const ${imp.local} = ${id};`;
-    const aliases = exportAliases.get(imp.abs);
-    const pairs = imp.items.map(({ imported, local }) => {
-      const key = aliases.get(imported) || imported;
-      return key === local ? local : `${key}: ${local}`;
+  const chunks = [];
+  for (const file of order) {
+    const rel = relative(srcDir, file).replace(/\\/g, '/');
+    const { imports } = parsed.get(file);
+    const { exported, body } = modBodies.get(file);
+    const importLines = imports.map(imp => {
+      const id = modIds.get(imp.abs);
+      if (imp.kind === 'ns') return `const ${imp.local} = ${id};`;
+      const pairs = imp.items.map(({ imported, local }) => (imported === local ? local : `${imported}: ${local}`));
+      return `const { ${pairs.join(', ')} } = ${id};`;
     });
-    return `const { ${pairs.join(', ')} } = ${id};`;
-  });
 
-  if (file === entryFile) {
-    const inner = `${importLines.join('\n')}\n\n${body}`;
-    if (minify) {
-      chunks.push(printTokens(optimizeTokens(mangleScopes(tokenizeJs(inner), allModIdSet))));
-    } else if (pretty) {
-      chunks.push(`// ============================================================================\n// Entry: ${rel}\n// ============================================================================\n${inner}`);
+    if (file === entryFile) {
+      const inner = `${importLines.join('\n')}\n\n${body}`;
+      chunks.push(pretty
+        ? `// ============================================================================\n// Entry: ${rel}\n// ============================================================================\n${inner}`
+        : `// ============================================================================\n// Entry: ${rel}\n// ============================================================================\n${formatReadableJs(inner)}`);
     } else {
-      chunks.push(`// ============================================================================\n// Entry: ${rel}\n// ============================================================================\n${formatReadableJs(inner)}`);
+      const aliases = exportAliases.get(file);
+      const retPairs = [];
+      for (const { exportName, localName } of exported) {
+        if (!aliases.has(exportName)) continue;
+        retPairs.push(exportName === localName ? localName : `${exportName}: ${localName}`);
+      }
+      const inner = `${importLines.join('\n')}\n\n${body}\n\nreturn { ${retPairs.join(', ')} };`;
+      const id = modIds.get(file);
+      chunks.push(pretty
+        ? `// === ${rel} ===\nconst ${id} = (() => {\n${indentLines(inner, 2)}\n})();`
+        : `// === ${rel} ===\nconst ${id} = (() => {\n${indentLines(formatReadableJs(inner), 2)}\n})();`);
     }
-  } else {
-    const aliases = exportAliases.get(file);
-    const retPairs = [];
-    for (const { exportName, localName } of exported) {
-      if (!aliases.has(exportName)) continue;
-      const key = aliases.get(exportName);
-      retPairs.push(key === localName ? localName : `${key}: ${localName}`);
+  }
+
+  const moduleIndex = order
+    .map((f, idx) => `//   ${String(idx + 1).padStart(2, '0')}. ${relative(srcDir, f).replace(/\\/g, '/')}`)
+    .join('\n');
+  const compiledBody = `// Built from ${order.length} ES modules (mode=${mode}).\n// Module index:\n${moduleIndex}\n\n(function () {\n'use strict';\n\n${chunks.join('\n\n')}\n})();`;
+  return `${meta}\n\n${compiledBody}\n`;
+};
+
+const collectSafeInternalPropRegex = async files => {
+  const SAFE_RECEIVERS = new Set([
+    'this', 'ctx', 'actions', 'session', 'panel', 'hotkeys', 'mouse', 'registry', 'bridge',
+    'rotator', 'tip', 'seeker', 'boost', 'actionsReg', 'SettingsPanel', 'ActionRegistry',
+    'PlayerSession', 'HotkeyManager', 'MouseHotkeyManager', 'VideoRegistry', 'RuntimeContext',
+    'RotationController', 'FrameBridge'
+  ]);
+  const BUILTIN_KEEP = new Set([
+    'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty', 'toJSON',
+    'responseType', 'overrideMimeType', 'hardwareAcceleration', 'optimizeForLatency',
+    'codedWidth', 'codedHeight', 'displayWidth', 'displayHeight', 'defaultPrevented',
+    'playbackRate', 'currentTime', 'documentElement', 'addEventListener', 'removeEventListener',
+    'getBoundingClientRect', 'requestFullscreen', 'exitFullscreen', 'requestPictureInPicture',
+    'exitPictureInPicture', 'pictureInPictureElement', 'fullscreenElement', 'webkitFullscreenElement',
+    'isConnected', 'textContent', 'querySelector', 'querySelectorAll', 'createElement',
+    'appendChild', 'removeChild', 'getAttribute', 'setAttribute', 'removeAttribute',
+    'dispatchEvent', 'getVideo', 'isWebFullscreen', 'onVideoChange', 'wakeControls',
+    'canBoostMediaSource', 'isForcedLive'
+  ]);
+  const thisProps = new Set();
+  const strWords = new Set();
+  const externalProps = new Set();
+
+  for (const file of files) {
+    const raw = await readFile(file, 'utf8');
+    // Strip comments using formatReadableJs before scanning receivers/strings
+    const text = formatReadableJs(raw);
+    for (const m of text.matchAll(/(['"`])(?:\\[\s\S]|(?!\1)[^\\])*\1/g)) {
+      for (const w of m[0].matchAll(/[A-Za-z_$][\w$]*/g)) strWords.add(w[0]);
     }
-    const inner = `${importLines.join('\n')}\n\n${body}\n\nreturn { ${retPairs.join(', ')} };`;
-    const id = modIds.get(file);
-    if (minify) {
+    for (const m of text.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\b/g)) thisProps.add(m[1]);
+    for (const m of text.matchAll(/([A-Za-z_$][\w$]*|\)|\]|\?)\s*\.([A-Za-z_$][\w$]*)/g)) {
+      if (!SAFE_RECEIVERS.has(m[1])) externalProps.add(m[2]);
+    }
+  }
+
+  const safe = [...thisProps].filter(p =>
+    (p.startsWith('_') || (p.length >= 8 && /[A-Z]/.test(p))) &&
+    !strWords.has(p) &&
+    !externalProps.has(p) &&
+    !BUILTIN_KEEP.has(p)
+  );
+  return safe.length ? new RegExp(`^(${safe.join('|')})$`) : null;
+};
+
+const minifySourceCssTemplates = async (code, esbuildMod) => {
+  const tokens = tokenizeJs(code);
+  let out = '';
+  let prev = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === 'tplFull') {
+      const inner = t.value.slice(1, -1);
+      if (looksLikeCss(inner)) {
+        const res = esbuildMod
+          ? (await esbuildMod.transform(inner, { loader: 'css', minify: true })).code.trim()
+          : minifyCss(inner);
+        out += `\`${res}\``;
+        prev = t;
+        continue;
+      }
+    }
+    if (prev) {
+      const needNl = t.nlBefore && (
+        (prev.type === 'ident' && NO_NL_AFTER_KW.has(prev.value) && t.value !== ';' && t.value !== '}') ||
+        (prev.value === '}' && AFTER_BRACE_NEEDS_SEP.has(t.value)) ||
+        (prev.value !== '}' && prev.type !== 'tplHead' && prev.type !== 'tplMid' && t.type !== 'tplMid' && t.type !== 'tplTail' &&
+          !NO_ASI_AFTER.has(prev.value) && !NO_ASI_BEFORE.has(t.value) &&
+          !(prev.type === 'ident' && DECL_OR_CTRL_KW.has(prev.value)))
+      );
+      if (needNl) out += '\n';
+      else if (
+        (isWord(prev) && isWord(t)) ||
+        (prev.type === 'ident' && t.type === 'regex') ||
+        ((prev.value === '+' || prev.value === '++') && (t.value === '+' || t.value === '++')) ||
+        ((prev.value === '-' || prev.value === '--') && (t.value === '-' || t.value === '--')) ||
+        (prev.value === '/' && t.value === '/') ||
+        (prev.type === 'number' && t.value === '.')
+      ) out += ' ';
+    }
+    out += t.value;
+    prev = t;
+  }
+  return out;
+};
+
+const buildBuiltinMinifiedBundle = ({ order, parsed, usedExports, meta }) => {
+  const modIds = new Map(order.map((f, idx) => [f, `_${shortName(idx)}`]));
+  const allModIdSet = new Set(modIds.values());
+  const exportAliases = new Map();
+  const modBodies = new Map();
+
+  for (const file of order) {
+    const { exported, body } = extractExports(parsed.get(file).cleaned);
+    modBodies.set(file, { exported, body });
+    const used = usedExports.get(file);
+    const aliasMap = new Map();
+    let idx = 0;
+    for (const { exportName } of exported) {
+      if (used !== '*' && !used?.has(exportName)) continue;
+      aliasMap.set(exportName, used === '*' ? exportName : shortName(idx++));
+    }
+    exportAliases.set(file, aliasMap);
+  }
+
+  const chunks = [];
+  for (const file of order) {
+    const { imports } = parsed.get(file);
+    const { exported, body } = modBodies.get(file);
+    const importLines = imports.map(imp => {
+      const id = modIds.get(imp.abs);
+      if (imp.kind === 'ns') return `const ${imp.local} = ${id};`;
+      const aliases = exportAliases.get(imp.abs);
+      const pairs = imp.items.map(({ imported, local }) => {
+        const key = aliases.get(imported) || imported;
+        return key === local ? local : `${key}: ${local}`;
+      });
+      return `const { ${pairs.join(', ')} } = ${id};`;
+    });
+
+    if (file === entryFile) {
+      const inner = `${importLines.join('\n')}\n\n${body}`;
+      chunks.push(printTokens(optimizeTokens(mangleScopes(tokenizeJs(inner), allModIdSet))));
+    } else {
+      const aliases = exportAliases.get(file);
+      const retPairs = [];
+      for (const { exportName, localName } of exported) {
+        if (!aliases.has(exportName)) continue;
+        const key = aliases.get(exportName);
+        retPairs.push(key === localName ? localName : `${key}: ${localName}`);
+      }
+      const inner = `${importLines.join('\n')}\n\n${body}\n\nreturn { ${retPairs.join(', ')} };`;
+      const id = modIds.get(file);
       const compiled = printTokens(optimizeTokens(mangleScopes(tokenizeJs(inner), allModIdSet)));
       chunks.push(`const ${id}=(()=>{${compiled}})();`);
-    } else if (pretty) {
-      chunks.push(`// === ${rel} ===\nconst ${id} = (() => {\n${indentLines(inner, 2)}\n})();`);
-    } else {
-      chunks.push(`// === ${rel} ===\nconst ${id} = (() => {\n${indentLines(formatReadableJs(inner), 2)}\n})();`);
     }
   }
-}
 
-const moduleIndex = order
-  .map((f, idx) => `//   ${String(idx + 1).padStart(2, '0')}. ${relative(srcDir, f).replace(/\\/g, '/')}`)
-  .join('\n');
-const compiledBody = minify
-  ? `(()=>{'use strict';${chunks.join('')}})();`
-  : `// Built from ${order.length} ES modules (mode=${mode}).\n// Module index:\n${moduleIndex}\n\n(function () {\n'use strict';\n\n${chunks.join('\n\n')}\n})();`;
-const output = `${meta}\n\n${compiledBody}\n`;
+  return `${meta}\n\n(()=>{'use strict';${chunks.join('')}})();\n`;
+};
 
-if (checkOnly) {
-  let existing = '';
-  try { existing = await readFile(outFile, 'utf8'); } catch {
-    throw new Error('dist/HTML5VE.user.js is missing; run npm run build.');
+const buildExtremeMinifiedBundle = async ({ order, parsed, usedExports, meta }) => {
+  let esbuildMod = null;
+  let terserMod = null;
+  try { esbuildMod = await import('esbuild'); } catch {}
+  try { terserMod = await import('terser'); } catch {}
+  if (!esbuildMod || !terserMod) {
+    return buildBuiltinMinifiedBundle({ order, parsed, usedExports, meta });
   }
-  if (existing !== output) throw new Error('dist/HTML5VE.user.js is stale; run npm run build.');
-} else {
-  await mkdir(distDir, { recursive: true });
-  await writeFile(outFile, output, 'utf8');
-}
 
-const lines = output.split('\n').length - 1;
-const kb = (Buffer.byteLength(output, 'utf8') / 1024).toFixed(1);
-console.log(`${checkOnly ? 'Verified' : 'Built'} ${relative(root, outFile)} (${order.length} modules, ${lines} lines, ${kb} KB, mode=${mode})`);
+  const cssPrepped = new Map();
+  for (const file of order) {
+    const raw = await readFile(file, 'utf8');
+    cssPrepped.set(resolve(file), await minifySourceCssTemplates(raw, esbuildMod));
+  }
+
+  const preppedPlugin = {
+    name: 'h5ve-prepped',
+    setup(build) {
+      build.onLoad({ filter: /\.js$/ }, args => {
+        const contents = cssPrepped.get(resolve(args.path));
+        return contents != null ? { contents, loader: 'js' } : null;
+      });
+    }
+  };
+
+  const bundled = await esbuildMod.build({
+    entryPoints: [entryFile],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    target: 'es2022',
+    charset: 'utf8',
+    plugins: [preppedPlugin]
+  });
+
+  const propRegex = await collectSafeInternalPropRegex(order);
+  const res = await terserMod.minify(bundled.outputFiles[0].text, {
+    ecma: 2022,
+    compress: {
+      passes: 5,
+      toplevel: true,
+      pure_getters: true,
+      unsafe_arrows: true,
+      unsafe_methods: true,
+      drop_debugger: true
+    },
+    mangle: {
+      toplevel: true,
+      ...(propRegex ? { properties: { regex: propRegex } } : {})
+    },
+    format: {
+      comments: false,
+      semicolons: true
+    }
+  });
+  if (!res.code) throw new Error('Terser returned empty code');
+  return `${meta}\n\n${res.code.trim()}\n`;
+};
+
+const verifyOrWrite = async (targetPath, output, label) => {
+  for (const forbidden of FORBIDDEN_PATTERNS) {
+    if (output.includes(forbidden)) throw new Error(`Forbidden pattern "${forbidden}" generated in ${relative(root, targetPath)}`);
+  }
+  if (checkOnly) {
+    let existing = '';
+    try { existing = await readFile(targetPath, 'utf8'); } catch {
+      throw new Error(`${relative(root, targetPath)} is missing; run npm run build.`);
+    }
+    if (existing !== output) throw new Error(`${relative(root, targetPath)} is stale; run npm run build.`);
+  } else {
+    await mkdir(distDir, { recursive: true });
+    await writeFile(targetPath, output, 'utf8');
+  }
+  const lines = output.split('\n').length - 1;
+  const kb = (Buffer.byteLength(output, 'utf8') / 1024).toFixed(1);
+  console.log(`${checkOnly ? 'Verified' : 'Built'} ${relative(root, targetPath)} (${order.length} modules, ${lines} lines, ${kb} KB, ${label})`);
+};
+
+if (!minifyOnly) {
+  const readableOutput = buildReadableBundle({ order, parsed, usedExports, meta });
+  await verifyOrWrite(outFile, readableOutput, `mode=${mode}`);
+}
+const minOutput = await buildExtremeMinifiedBundle({ order, parsed, usedExports, meta });
+await verifyOrWrite(minOutFile, minOutput, 'mode=extreme-minified');

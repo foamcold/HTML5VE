@@ -13,8 +13,8 @@ export const DEFAULT_HOTKEY_PAGE_SIZE = 10;
 export const HOTKEY_PAGE_SIZES = [5, 10, 15, 20, 25, 30];
 
 const GUARD_EVENTS = ['click', 'auxclick', 'contextmenu', 'dblclick'];
-const DOUBLE_CLICK_CAPTURE_WINDOW = 350;
-const DOUBLE_PRESS_CAPTURE_WINDOW = 320;
+const DOUBLE_CLICK_CAPTURE_WINDOW = 300;
+const DOUBLE_PRESS_CAPTURE_WINDOW = 300;
 const HOLD_CAPTURE_MS = 450;
 const STATUS_TOAST_MS = 2000;
 const STATUS_TOAST_ERROR_MS = 3200;

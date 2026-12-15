@@ -8,6 +8,7 @@ import { createEnv } from './helpers/fake-dom.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const distFile = resolve(root, 'dist/HTML5VE.user.js');
+const distMinFile = resolve(root, 'dist/HTML5VE.min.user.js');
 
 const listJsFiles = async dir => {
   const entries = await readdir(dir, { withFileTypes: true });
@@ -58,37 +59,48 @@ test('integrity: zero forbidden monkey-patching or innerHTML in src/ and dist/, 
     '.innerHTML ='
   ];
   const srcFiles = await listJsFiles(resolve(root, 'src'));
-  for (const file of [...srcFiles, distFile]) {
+  for (const file of [...srcFiles, distFile, distMinFile]) {
     const text = await readFile(file, 'utf8');
     for (const pat of forbidden) {
       assert.equal(text.includes(pat), false, `Forbidden pattern "${pat}" found in ${file}`);
     }
   }
   const dist = await readFile(distFile, 'utf8');
+  const distMin = await readFile(distMinFile, 'utf8');
   assert.ok(dist.startsWith('// ==UserScript=='));
+  assert.ok(distMin.startsWith('// ==UserScript=='));
   assert.match(dist, /@name\s+HTML5视频增强/);
+  assert.match(distMin, /@name\s+HTML5视频增强/);
   assert.match(dist, /@name:en\s+HTML5 Video Enhancement/);
   assert.match(dist, /@author\s+foamcold\s*$/m);
   assert.match(dist, /@exclude\s+\*:\/\/challenges\.cloudflare\.com\/\*/);
+  assert.match(distMin, /@exclude\s+\*:\/\/challenges\.cloudflare\.com\/\*/);
   assert.match(dist, /@exclude\s+\*:\/\/\*\/cdn-cgi\/challenge-platform\/\*/);
+  assert.match(distMin, /@exclude\s+\*:\/\/\*\/cdn-cgi\/challenge-platform\/\*/);
   // Ensure CSS kept descendant combinator before :is(...) and readable bundle includes module index
   assert.ok(dist.includes('.gm-fp-wrapper :is('), 'CSS descendant combinator before :is() must be preserved');
   assert.ok(dist.includes('.gm-fp-body :is('), 'YouTube CSS descendant combinator before :is() must be preserved');
+  assert.ok(distMin.includes('.gm-fp-wrapper :is('), 'Minified CSS descendant combinator before :is() must be preserved');
+  assert.ok(distMin.includes('.gm-fp-body :is('), 'Minified YouTube CSS descendant combinator before :is() must be preserved');
   assert.ok(dist.includes('// Module index:'), 'Default readable build should include module index');
   assert.ok(dist.includes('// === input/mouse.js ==='), 'Default readable build should include module section headers');
+  assert.ok(distMin.length < dist.length * 0.65, 'Extreme minified bundle should be substantially smaller than readable bundle');
 });
 
 test('bundle e2e: skips Cloudflare challenge pages without side effects', async () => {
-  const dist = await readFile(distFile, 'utf8');
-  const env = createEnv({ href: 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b' });
-  runBundleInSandbox(dist, env);
-  assert.equal(env.gm.menus.length, 0);
-  assert.equal(env.gm.styles.length, 0);
-  assert.equal(env.observers.length, 0);
+  for (const target of [distFile, distMinFile]) {
+    const dist = await readFile(target, 'utf8');
+    const env = createEnv({ href: 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b' });
+    runBundleInSandbox(dist, env);
+    assert.equal(env.gm.menus.length, 0);
+    assert.equal(env.gm.styles.length, 0);
+    assert.equal(env.observers.length, 0);
+  }
 });
 
-test('bundle e2e: minified userscript runs full playback, boost, rotation, mouse & settings panel flows', async () => {
-  const dist = await readFile(distFile, 'utf8');
+test('bundle e2e: readable & extreme-minified userscripts run full playback, boost, rotation, mouse & settings panel flows', async () => {
+  for (const target of [distFile, distMinFile]) {
+  const dist = await readFile(target, 'utf8');
   const env = createEnv({ href: 'https://example.com/video/1', lang: 'zh-CN' });
   env.gm.setValue('volumeLimit', 200);
   const video = env.doc.createElement('video');
@@ -191,4 +203,5 @@ test('bundle e2e: minified userscript runs full playback, boost, rotation, mouse
 
   // Wait for any pending short timers and clean up intervals via a fresh GC-safe exit
   await new Promise(r => setTimeout(r, 20));
+  }
 });

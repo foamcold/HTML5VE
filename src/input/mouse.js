@@ -3,8 +3,8 @@ import { mouseDblKeyId, mouseKeyId } from '../core/keys.js';
 import { GESTURE_SURFACE_SELECTOR, canTakeOverLeftClick, isOverlayInteractiveNode } from '../core/player-detect.js';
 
 const SUPPRESS_WINDOW = 150;
-const SINGLE_CLICK_DELAY = 220;
-const DOUBLE_CLICK_WINDOW = 300;
+const SINGLE_CLICK_DELAY = 200;
+const DOUBLE_CLICK_WINDOW = 200;
 const CLICK_DRAG_TOLERANCE = 24;
 const STRONG_CONTROL_SEL =
   'input, progress, textarea, select, button, label, summary, option, fieldset, a[href], area[href], [contenteditable]:not([contenteditable="false"]), [aria-haspopup], [aria-valuenow], [aria-valuemin], [aria-expanded]';
