@@ -1060,6 +1060,97 @@ test('bilibili: manual web fullscreen keeps full scroll/wheel optimizations sync
 });
 
 
+test('bilibili: native fullscreen overrides stale web-fullscreen markers, then restores web fullscreen scroll/wheel sync', async () => {
+  const env = createEnv({ href: 'https://www.bilibili.com/video/BVnativefs/' });
+  env.gm.setValue('autoBilibiliWebFullscreen', false);
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const reg = new AdapterRegistry(ctx, new ActionRegistry(ctx));
+  const ad = reg.apply();
+
+  const bp = env.doc.createElement('div');
+  bp.id = 'bilibili-player';
+  const bpx = env.doc.createElement('div');
+  bpx.className = 'bpx-player-container';
+  bpx.setAttribute('data-screen', 'normal');
+  const video = env.doc.createElement('video');
+  const webBtn = env.doc.createElement('div');
+  webBtn.className = 'bpx-player-ctrl-web';
+  webBtn.addEventListener('click', () => {
+    const next = bpx.getAttribute('data-screen') !== 'web';
+    bpx.setAttribute('data-screen', next ? 'web' : 'normal');
+    bp.classList.toggle('mode-webscreen', next);
+    env.doc.body.classList.toggle('webscreen-fix', next);
+  });
+  bpx.appendChild(video);
+  bpx.appendChild(webBtn);
+  bp.appendChild(bpx);
+  env.doc.body.appendChild(bp);
+
+  webBtn.click();
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(ad.isWebFullscreen(), true);
+  assert.equal(env.doc.body.classList.contains('h5ve-bili-webfs'), true);
+  assert.equal(env.doc.documentElement.classList.contains('h5ve-bili-webfs'), true);
+  assert.deepEqual(env.win.scrolledTo, [[0, 0]]);
+
+  let wheelHits = 0;
+  env.doc.addEventListener('mousewheel', () => { wheelHits++; });
+  const webEv = { type: 'mousewheel', bubbles: true, cancelable: true, deltaY: 120 };
+  video.dispatchEvent(webEv);
+  assert.equal(wheelHits, 0);
+  assert.equal(webEv.defaultPrevented, false);
+
+  // Enter native fullscreen while stale webscreen-fix/mode-webscreen markers remain and data-screen is "full"
+  env.win.scrollY = 640;
+  env.win.scrolledTo.length = 0;
+  env.doc.fullscreenElement = bp;
+  bpx.setAttribute('data-screen', 'full');
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(ad.isWebFullscreen(), false);
+  assert.equal(env.doc.body.classList.contains('h5ve-bili-webfs'), false);
+  assert.equal(env.doc.documentElement.classList.contains('h5ve-bili-webfs'), false);
+  const nativeEv = { type: 'mousewheel', bubbles: true, cancelable: true, deltaY: 120 };
+  video.dispatchEvent(nativeEv);
+  assert.equal(wheelHits, 1);
+  assert.equal(nativeEv.defaultPrevented, false);
+
+  // Exiting native fullscreen back to web fullscreen restores layout class and wheel blocking
+  env.doc.fullscreenElement = null;
+  bpx.setAttribute('data-screen', 'web');
+  env.doc.dispatchEvent({ type: 'webkitfullscreenchange' });
+  assert.equal(ad.isWebFullscreen(), true);
+  assert.equal(env.doc.body.classList.contains('h5ve-bili-webfs'), true);
+  assert.equal(env.doc.documentElement.classList.contains('h5ve-bili-webfs'), true);
+  assert.deepEqual(env.win.scrolledTo, []);
+  assert.equal(env.win.scrollY, 640);
+  const restoredEv = { type: 'mousewheel', bubbles: true, cancelable: true, deltaY: -120 };
+  video.dispatchEvent(restoredEv);
+  assert.equal(wheelHits, 1);
+  assert.equal(restoredEv.defaultPrevented, false);
+
+  // Vendor-prefixed fullscreenElement variants also count as native fullscreen over web markers
+  for (const prop of ['webkitFullscreenElement', 'mozFullScreenElement', 'msFullscreenElement']) {
+    env.doc[prop] = bp;
+    env.doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.equal(ad.isWebFullscreen(), false, prop);
+    assert.equal(env.doc.body.classList.contains('h5ve-bili-webfs'), false, prop);
+    const ev = { type: 'mousewheel', bubbles: true, cancelable: true, deltaY: 120 };
+    video.dispatchEvent(ev);
+    assert.equal(wheelHits, prop === 'webkitFullscreenElement' ? 2 : prop === 'mozFullScreenElement' ? 3 : 4);
+    assert.equal(ev.defaultPrevented, false, prop);
+    env.doc[prop] = null;
+    env.doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.equal(ad.isWebFullscreen(), true, prop);
+    assert.equal(env.doc.body.classList.contains('h5ve-bili-webfs'), true, prop);
+  }
+
+  reg.destroy();
+  assert.equal((env.doc._listeners.get('fullscreenchange') || []).length, 0);
+  assert.equal((env.doc._listeners.get('webkitfullscreenchange') || []).length, 0);
+  assert.equal(env.doc.body.classList.contains('h5ve-bili-webfs'), false);
+});
+
+
 test('youtube: auto-enters web fullscreen by default (toggleable), places masthead below 100vh player & keeps comments scrollable', async () => {
   const env = createEnv({ href: 'https://www.youtube.com/watch?v=wkGAx1vsUho' });
   const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
@@ -1185,6 +1276,278 @@ test('youtube: auto-enters web fullscreen by default (toggleable), places masthe
   reg.destroy();
   assert.equal(env.doc.body.classList.contains('gm-fp-body'), false);
 });
+
+test('youtube: native fullscreen pauses web-fullscreen state without touching theater, restores scroll position & syncs fullscreen variants', async () => {
+  const env = createEnv({ href: 'https://www.youtube.com/watch?v=nativeFsVid' });
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+
+  const flexy = env.doc.createElement('ytd-watch-flexy');
+  const sizeBtn = env.doc.createElement('button');
+  sizeBtn.className = 'ytp-size-button';
+  sizeBtn._rect = { left: 0, top: 0, right: 48, bottom: 40, width: 48, height: 40 };
+  let sizeClicks = 0;
+  sizeBtn.click = () => {
+    sizeClicks++;
+    if (flexy.hasAttribute('theater')) flexy.removeAttribute('theater');
+    else flexy.setAttribute('theater', '');
+  };
+  flexy.appendChild(sizeBtn);
+  env.doc.body.appendChild(flexy);
+
+  const reg = new AdapterRegistry(ctx, actions);
+  const ad = reg.apply();
+  assert.equal(ad.isWebFullscreen(), true);
+  assert.equal(flexy.hasAttribute('theater'), true);
+  assert.equal(sizeClicks, 1);
+  assert.deepEqual(env.win.scrolledTo, [[0, 0]]);
+
+  const assertWebActive = () => {
+    assert.equal(ad.isWebFullscreen(), true);
+    assert.equal(env.doc.body.classList.contains('gm-fp-body'), true);
+    assert.equal(env.doc.documentElement.classList.contains('gm-fp-root'), true);
+    assert.equal(env.doc.body.classList.contains('h5ve-yt-scroll'), true);
+    assert.equal(env.doc.documentElement.classList.contains('h5ve-yt-scroll'), true);
+    assert.equal(env.doc.documentElement.style.overflow, '');
+  };
+  const assertWebPaused = () => {
+    assert.equal(ad.isWebFullscreen(), false);
+    assert.equal(env.doc.body.classList.contains('gm-fp-body'), false);
+    assert.equal(env.doc.documentElement.classList.contains('gm-fp-root'), false);
+    assert.equal(env.doc.body.classList.contains('h5ve-yt-scroll'), false);
+    assert.equal(env.doc.documentElement.classList.contains('h5ve-yt-scroll'), false);
+    assert.equal(env.doc.documentElement.style.overflow, '');
+    assert.equal(flexy.hasAttribute('theater'), true);
+    assert.equal(sizeClicks, 1);
+  };
+
+  env.win.scrollY = 480;
+  env.win.scrolledTo.length = 0;
+  env.doc.fullscreenElement = flexy;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assertWebPaused();
+
+  // Exit native fullscreen back to web fullscreen: restore layout but preserve scroll position
+  env.doc.fullscreenElement = null;
+  env.doc.dispatchEvent({ type: 'webkitfullscreenchange' });
+  assertWebActive();
+  assert.equal(flexy.hasAttribute('theater'), true);
+  assert.equal(sizeClicks, 1);
+  assert.deepEqual(env.win.scrolledTo, []);
+  assert.equal(env.win.scrollY, 480);
+
+  // Vendor-prefixed fullscreen elements/boolean fallbacks and ytd-app[player-fullscreen] all count as native fullscreen
+  for (const prop of ['webkitFullscreenElement', 'mozFullScreenElement', 'msFullscreenElement', 'webkitIsFullScreen', 'mozFullScreen']) {
+    const val = prop.endsWith('Element') ? flexy : true;
+    env.doc[prop] = val;
+    env.doc.dispatchEvent({ type: 'fullscreenchange' });
+    assertWebPaused();
+    env.doc[prop] = prop.endsWith('Element') ? null : false;
+    env.doc.dispatchEvent({ type: 'fullscreenchange' });
+    assertWebActive();
+  }
+  const ytdApp = env.doc.createElement('ytd-app');
+  env.doc.body.appendChild(ytdApp);
+  ytdApp.setAttribute('player-fullscreen', '');
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assertWebPaused();
+  ytdApp.removeAttribute('player-fullscreen');
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assertWebActive();
+  assert.deepEqual(env.win.scrolledTo, []);
+  assert.equal(env.win.scrollY, 480);
+
+  // Scroll toggle during native fullscreen applies on restore (including overflow hidden when scroll is off)
+  env.doc.fullscreenElement = flexy;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assertWebPaused();
+  env.gm.setValue('youtubeWebFullscreenScroll', false);
+  ctx.bus.emit('youtubeScrollWebFullscreen', false);
+  assertWebPaused();
+  env.doc.fullscreenElement = null;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(ad.isWebFullscreen(), true);
+  assert.equal(env.doc.body.classList.contains('gm-fp-body'), true);
+  assert.equal(env.doc.documentElement.classList.contains('gm-fp-root'), true);
+  assert.equal(env.doc.body.classList.contains('h5ve-yt-scroll'), false);
+  assert.equal(env.doc.documentElement.classList.contains('h5ve-yt-scroll'), false);
+  assert.equal(env.doc.documentElement.style.overflow, 'hidden');
+  assert.equal(flexy.hasAttribute('theater'), true);
+  assert.equal(sizeClicks, 1);
+  assert.deepEqual(env.win.scrolledTo, []);
+  assert.equal(env.win.scrollY, 480);
+
+  env.gm.setValue('youtubeWebFullscreenScroll', true);
+  ctx.bus.emit('youtubeScrollWebFullscreen', true);
+  assertWebActive();
+
+  // Manual web-fullscreen toggle during native fullscreen updates intent cleanly without affecting current native state
+  env.doc.fullscreenElement = flexy;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assertWebPaused();
+  ad.controls.webFullscreen();
+  assertWebPaused();
+  env.doc.fullscreenElement = null;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(ad.isWebFullscreen(), false);
+  assert.equal(env.doc.body.classList.contains('gm-fp-body'), false);
+  assert.equal(env.doc.documentElement.classList.contains('gm-fp-root'), false);
+
+  env.doc.fullscreenElement = flexy;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  ad.controls.webFullscreen();
+  assertWebPaused();
+  env.doc.fullscreenElement = null;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assertWebActive();
+  assert.equal(flexy.hasAttribute('theater'), true);
+  assert.equal(sizeClicks, 1);
+  assert.deepEqual(env.win.scrolledTo, []);
+  assert.equal(env.win.scrollY, 480);
+
+  // Destroy during native fullscreen cleans listeners and layout classes
+  env.doc.fullscreenElement = flexy;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assertWebPaused();
+  reg.destroy();
+  assert.equal((env.doc._listeners.get('fullscreenchange') || []).length, 0);
+  assert.equal((env.doc._listeners.get('webkitfullscreenchange') || []).length, 0);
+  assert.equal(env.doc.body.classList.contains('gm-fp-body'), false);
+  assert.equal(env.doc.documentElement.classList.contains('gm-fp-root'), false);
+  assert.equal(env.doc.body.classList.contains('h5ve-yt-scroll'), false);
+  assert.equal(env.doc.documentElement.classList.contains('h5ve-yt-scroll'), false);
+  assert.equal(env.doc.documentElement.style.overflow, '');
+});
+
+
+test('youtube: delayed fullscreen sync restores web fullscreen when player-fullscreen attribute lags behind fullscreenchange', async () => {
+  const env = createEnv({ href: 'https://www.youtube.com/watch?v=lagAttrVid' });
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+
+  const flexy = env.doc.createElement('ytd-watch-flexy');
+  const sizeBtn = env.doc.createElement('button');
+  sizeBtn.className = 'ytp-size-button';
+  sizeBtn._rect = { left: 0, top: 0, right: 48, bottom: 40, width: 48, height: 40 };
+  let sizeClicks = 0;
+  sizeBtn.click = () => {
+    sizeClicks++;
+    if (flexy.hasAttribute('theater')) flexy.removeAttribute('theater');
+    else flexy.setAttribute('theater', '');
+  };
+  flexy.appendChild(sizeBtn);
+  env.doc.body.appendChild(flexy);
+
+  const reg = new AdapterRegistry(ctx, actions);
+  const ad = reg.apply();
+  assert.equal(ad.isWebFullscreen(), true);
+  assert.equal(sizeClicks, 1);
+
+  const ytdApp = env.doc.createElement('ytd-app');
+  env.doc.body.appendChild(ytdApp);
+  env.win.scrollY = 360;
+  env.win.scrolledTo.length = 0;
+
+  // Enter native fullscreen with both fullscreenElement and lagging player-fullscreen attribute
+  env.doc.fullscreenElement = flexy;
+  ytdApp.setAttribute('player-fullscreen', '');
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(ad.isWebFullscreen(), false);
+  assert.equal(env.doc.body.classList.contains('gm-fp-body'), false);
+  assert.equal(env.doc.documentElement.classList.contains('gm-fp-root'), false);
+  assert.equal(env.doc.body.classList.contains('h5ve-yt-scroll'), false);
+
+  // fullscreenElement clears first, but the stale attribute still keeps native fullscreen active
+  env.doc.fullscreenElement = null;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(ad.isWebFullscreen(), false);
+  assert.equal(env.doc.body.classList.contains('gm-fp-body'), false);
+
+  // Remove the attribute without another event; delayed fullscreen sync must restore web fullscreen
+  ytdApp.removeAttribute('player-fullscreen');
+  assert.equal(env.doc.body.classList.contains('gm-fp-body'), false);
+  await new Promise(r => setTimeout(r, 180));
+  assert.equal(ad.isWebFullscreen(), true);
+  assert.equal(env.doc.body.classList.contains('gm-fp-body'), true);
+  assert.equal(env.doc.documentElement.classList.contains('gm-fp-root'), true);
+  assert.equal(env.doc.body.classList.contains('h5ve-yt-scroll'), true);
+  assert.equal(env.doc.documentElement.classList.contains('h5ve-yt-scroll'), true);
+  assert.equal(env.doc.documentElement.style.overflow, '');
+  assert.equal(flexy.hasAttribute('theater'), true);
+  assert.equal(sizeClicks, 1);
+  assert.deepEqual(env.win.scrolledTo, []);
+  assert.equal(env.win.scrollY, 360);
+
+  reg.destroy();
+});
+
+
+test('youtube: enabling web fullscreen intent during native fullscreen enters theater once after exit', async () => {
+  const env = createEnv({ href: 'https://www.youtube.com/watch?v=toggleNativeVid' });
+  env.gm.setValue('autoYoutubeWebFullscreen', false);
+  const ctx = new RuntimeContext({ win: env.win, doc: env.doc, loc: env.loc, GM: env.gm });
+  const actions = new ActionRegistry(ctx);
+
+  const flexy = env.doc.createElement('ytd-watch-flexy');
+  const sizeBtn = env.doc.createElement('button');
+  sizeBtn.className = 'ytp-size-button';
+  sizeBtn._rect = { left: 0, top: 0, right: 48, bottom: 40, width: 48, height: 40 };
+  let sizeClicks = 0;
+  sizeBtn.click = () => {
+    sizeClicks++;
+    if (flexy.hasAttribute('theater')) flexy.removeAttribute('theater');
+    else flexy.setAttribute('theater', '');
+  };
+  flexy.appendChild(sizeBtn);
+  env.doc.body.appendChild(flexy);
+
+  const reg = new AdapterRegistry(ctx, actions);
+  const ad = reg.apply();
+  assert.equal(ad.isWebFullscreen(), false);
+  assert.equal(flexy.hasAttribute('theater'), false);
+  assert.equal(sizeClicks, 0);
+
+  env.win.scrollY = 320;
+  env.win.scrolledTo.length = 0;
+  env.doc.fullscreenElement = flexy;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(ad.isWebFullscreen(), false);
+  assert.equal(sizeClicks, 0);
+
+  // Enable web fullscreen intent while native fullscreen is active: no layout, no theater click yet
+  ad.controls.webFullscreen();
+  assert.equal(ad.isWebFullscreen(), false);
+  assert.equal(env.doc.body.classList.contains('gm-fp-body'), false);
+  assert.equal(env.doc.documentElement.classList.contains('gm-fp-root'), false);
+  assert.equal(env.doc.body.classList.contains('h5ve-yt-scroll'), false);
+  assert.equal(env.doc.documentElement.style.overflow, '');
+  assert.equal(flexy.hasAttribute('theater'), false);
+  assert.equal(sizeClicks, 0);
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(flexy.hasAttribute('theater'), false);
+  assert.equal(sizeClicks, 0);
+
+  // Exiting native fullscreen restores web layout and enters theater exactly once
+  env.doc.fullscreenElement = null;
+  env.doc.dispatchEvent({ type: 'fullscreenchange' });
+  assert.equal(ad.isWebFullscreen(), true);
+  assert.equal(env.doc.body.classList.contains('gm-fp-body'), true);
+  assert.equal(env.doc.documentElement.classList.contains('gm-fp-root'), true);
+  assert.equal(env.doc.body.classList.contains('h5ve-yt-scroll'), true);
+  assert.equal(flexy.hasAttribute('theater'), true);
+  assert.equal(sizeClicks, 1);
+  assert.deepEqual(env.win.scrolledTo, []);
+  assert.equal(env.win.scrollY, 320);
+  await new Promise(r => setTimeout(r, 180));
+  assert.equal(ad.isWebFullscreen(), true);
+  assert.equal(flexy.hasAttribute('theater'), true);
+  assert.equal(sizeClicks, 1);
+  assert.deepEqual(env.win.scrolledTo, []);
+  assert.equal(env.win.scrollY, 320);
+
+  reg.destroy();
+});
+
 
 test('youtube: syncRate syncs non-preset speeds (1.3x), over-max speeds (3x), variable-speed & settings menu UI', async () => {
   const env = createEnv({ href: 'https://www.youtube.com/watch?v=rateSyncTest' });

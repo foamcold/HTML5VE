@@ -159,13 +159,25 @@ export const createBilibiliAdapter = ctx => {
     return WATCH_PATH_RE.test(p);
   };
 
-  const isBiliWebFs = () => {
+  // Centralize Bilibili screen-mode detection so wheel blocking, layout classes, auto-enter and
+  // isWebFullscreen() all agree. Native fullscreen can leave stale webscreen-fix/mode-webscreen
+  // markers behind, so it must win over the web-fullscreen DOM markers.
+  const getBiliScreenMode = () => {
     const doc = ctx.doc;
-    if (!doc) return false;
-    if (doc.body?.classList?.contains('webscreen-fix')) return true;
-    if (doc.getElementById?.('bilibili-player')?.classList?.contains('mode-webscreen')) return true;
-    return ctx.query?.('.bpx-player-container')?.getAttribute?.('data-screen') === 'web';
+    if (!doc) return 'normal';
+    const media = ctx.query?.('.bpx-player-container');
+    const nativeFs = !!(
+      doc.fullscreenElement || doc.webkitFullscreenElement || doc.mozFullScreenElement || doc.msFullscreenElement ||
+      doc.fullscreen || doc.webkitIsFullScreen || doc.mozFullScreen
+    );
+    if (nativeFs || media?.getAttribute?.('data-screen') === 'full') return 'native';
+    if (doc.body?.classList?.contains('webscreen-fix')) return 'web';
+    if (doc.getElementById?.('bilibili-player')?.classList?.contains('mode-webscreen')) return 'web';
+    if (media?.getAttribute?.('data-screen') === 'web') return 'web';
+    return 'normal';
   };
+
+  const isBiliWebFs = () => getBiliScreenMode() === 'web';
 
   const isScrollEnabled = () => ctx.GM?.getValue?.(BILI_SCROLL_WEBFS_KEY, true) !== false;
   let syncWebFs = () => {};
@@ -211,6 +223,7 @@ export const createBilibiliAdapter = ctx => {
       let triggeredKey = '';
       let observedNodes = new WeakSet();
       let wasWebFs = false;
+      let prevScreenMode = 'normal';
 
       const setPreload = on => {
         ctx.doc?.documentElement?.classList?.toggle('h5ve-bili-preload', !!on);
@@ -253,7 +266,8 @@ export const createBilibiliAdapter = ctx => {
         const doc = ctx.doc;
         if (!doc) return;
         attachStateObservers();
-        const webOn = isBiliWebFs();
+        const mode = getBiliScreenMode();
+        const webOn = mode === 'web';
         const scrollOn = isScrollEnabled();
         const active = webOn && scrollOn;
         if (webOn) {
@@ -264,10 +278,14 @@ export const createBilibiliAdapter = ctx => {
         doc.documentElement?.classList?.toggle('h5ve-bili-webfs', active);
         doc.body?.classList?.toggle('h5ve-bili-webfs', active);
         if (active && !wasWebFs) {
-          try { ctx.win?.scrollTo?.(0, 0); } catch {}
+          // Returning from native fullscreen must preserve the user's scroll position.
+          if (prevScreenMode !== 'native') {
+            try { ctx.win?.scrollTo?.(0, 0); } catch {}
+          }
           try { ctx.win?.dispatchEvent?.(new ctx.win.Event('resize')); } catch {}
         }
         wasWebFs = active;
+        prevScreenMode = mode;
       };
 
       scheduleAutoEnter = (force = false) => {
@@ -314,7 +332,7 @@ export const createBilibiliAdapter = ctx => {
             return false;
           }
           const doc = ctx.doc;
-          if (doc?.fullscreenElement || doc?.webkitFullscreenElement) {
+          if (getBiliScreenMode() === 'native') {
             finish(false);
             return true;
           }
@@ -380,6 +398,14 @@ export const createBilibiliAdapter = ctx => {
         };
         ctx.doc.addEventListener('click', onWebBtnClick, true);
         cleanups.push(() => { try { ctx.doc.removeEventListener('click', onWebBtnClick, true); } catch {} });
+
+        const onFullscreenChange = () => { if (!destroyed) syncWebFs(); };
+        for (const type of ['fullscreenchange', 'webkitfullscreenchange']) {
+          try {
+            ctx.doc.addEventListener(type, onFullscreenChange);
+            cleanups.push(() => { try { ctx.doc.removeEventListener(type, onFullscreenChange); } catch {} });
+          } catch {}
+        }
       }
       const bpxTimer = polling(ctx.doc, () => { if (!destroyed) syncWebFs(); }, '.bpx-player-container');
       cleanups.push(() => clearInterval(bpxTimer));
@@ -401,8 +427,6 @@ export const createBilibiliAdapter = ctx => {
       // scrolling back up over the player triggers containerHover), while keeping passive native page scroll intact.
       const onWheelBlock = ev => {
         if (destroyed || !isScrollEnabled() || !isBiliWebFs()) return;
-        const doc = ctx.doc;
-        if (doc?.fullscreenElement || doc?.webkitFullscreenElement) return;
         if (ev?.target?.closest?.('.h5-enhanced-sidebar')) return;
         ev.stopImmediatePropagation?.();
         ev.stopPropagation?.();

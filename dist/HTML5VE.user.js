@@ -2,7 +2,7 @@
 // @name             HTML5视频增强
 // @name:en          HTML5 Video Enhancement
 // @namespace        https://greasyfork.org/users/1015451
-// @version          5.2.3
+// @version          5.2.4
 // @description      面向全站点的 HTML5 视频增强：截图、画中画、缓存、网页全屏、静音切换、默认播放速度与按站点倍速/音量记忆、每个功能可绑定多个键盘按键或鼠标左右中侧键（含长按/短按两套独立设置）、可自定义快进与音量跨度、可突破 100% 的音量上限（最高 300%）、0-9 数字键跳转、自定义进度比例、快捷键搜索翻页、跨框架扩展，并保留主流视频网站专项适配（含 YouTube / TikTok）。
 // @description:en   Global HTML5 video enhancer: screenshots, picture-in-picture, caching, web fullscreen, mute toggle, default playback speed with per-site speed & volume memory, multiple keyboard or mouse shortcuts per action (separate tap and hold bindings), customizable seek/volume intervals and a volume ceiling above 100% (up to 300%), configurable 0-9 digit seeking targets, searchable paginated shortcut settings, cross-iframe support, and site-specific adapters including YouTube and TikTok.
 // @author           foamcold
@@ -346,13 +346,22 @@ const mod_adapters_bilibili = (() => {
       return WATCH_PATH_RE.test(p);
     };
 
-    const isBiliWebFs = () => {
+    const getBiliScreenMode = () => {
       const doc = ctx.doc;
-      if (!doc) return false;
-      if (doc.body?.classList?.contains('webscreen-fix')) return true;
-      if (doc.getElementById?.('bilibili-player')?.classList?.contains('mode-webscreen')) return true;
-      return ctx.query?.('.bpx-player-container')?.getAttribute?.('data-screen') === 'web';
+      if (!doc) return 'normal';
+      const media = ctx.query?.('.bpx-player-container');
+      const nativeFs = !!(
+        doc.fullscreenElement || doc.webkitFullscreenElement || doc.mozFullScreenElement || doc.msFullscreenElement ||
+        doc.fullscreen || doc.webkitIsFullScreen || doc.mozFullScreen
+      );
+      if (nativeFs || media?.getAttribute?.('data-screen') === 'full') return 'native';
+      if (doc.body?.classList?.contains('webscreen-fix')) return 'web';
+      if (doc.getElementById?.('bilibili-player')?.classList?.contains('mode-webscreen')) return 'web';
+      if (media?.getAttribute?.('data-screen') === 'web') return 'web';
+      return 'normal';
     };
+
+    const isBiliWebFs = () => getBiliScreenMode() === 'web';
 
     const isScrollEnabled = () => ctx.GM?.getValue?.(BILI_SCROLL_WEBFS_KEY, true) !== false;
     let syncWebFs = () => {};
@@ -397,6 +406,7 @@ const mod_adapters_bilibili = (() => {
         let triggeredKey = '';
         let observedNodes = new WeakSet();
         let wasWebFs = false;
+        let prevScreenMode = 'normal';
 
         const setPreload = on => {
           ctx.doc?.documentElement?.classList?.toggle('h5ve-bili-preload', !!on);
@@ -439,7 +449,8 @@ const mod_adapters_bilibili = (() => {
           const doc = ctx.doc;
           if (!doc) return;
           attachStateObservers();
-          const webOn = isBiliWebFs();
+          const mode = getBiliScreenMode();
+          const webOn = mode === 'web';
           const scrollOn = isScrollEnabled();
           const active = webOn && scrollOn;
           if (webOn) {
@@ -450,10 +461,14 @@ const mod_adapters_bilibili = (() => {
           doc.documentElement?.classList?.toggle('h5ve-bili-webfs', active);
           doc.body?.classList?.toggle('h5ve-bili-webfs', active);
           if (active && !wasWebFs) {
-            try { ctx.win?.scrollTo?.(0, 0); } catch {}
+
+            if (prevScreenMode !== 'native') {
+              try { ctx.win?.scrollTo?.(0, 0); } catch {}
+            }
             try { ctx.win?.dispatchEvent?.(new ctx.win.Event('resize')); } catch {}
           }
           wasWebFs = active;
+          prevScreenMode = mode;
         };
 
         scheduleAutoEnter = (force = false) => {
@@ -499,7 +514,7 @@ const mod_adapters_bilibili = (() => {
               return false;
             }
             const doc = ctx.doc;
-            if (doc?.fullscreenElement || doc?.webkitFullscreenElement) {
+            if (getBiliScreenMode() === 'native') {
               finish(false);
               return true;
             }
@@ -562,6 +577,14 @@ const mod_adapters_bilibili = (() => {
           };
           ctx.doc.addEventListener('click', onWebBtnClick, true);
           cleanups.push(() => { try { ctx.doc.removeEventListener('click', onWebBtnClick, true); } catch {} });
+
+          const onFullscreenChange = () => { if (!destroyed) syncWebFs(); };
+          for (const type of ['fullscreenchange', 'webkitfullscreenchange']) {
+            try {
+              ctx.doc.addEventListener(type, onFullscreenChange);
+              cleanups.push(() => { try { ctx.doc.removeEventListener(type, onFullscreenChange); } catch {} });
+            } catch {}
+          }
         }
         const bpxTimer = polling(ctx.doc, () => { if (!destroyed) syncWebFs(); }, '.bpx-player-container');
         cleanups.push(() => clearInterval(bpxTimer));
@@ -580,8 +603,6 @@ const mod_adapters_bilibili = (() => {
 
         const onWheelBlock = ev => {
           if (destroyed || !isScrollEnabled() || !isBiliWebFs()) return;
-          const doc = ctx.doc;
-          if (doc?.fullscreenElement || doc?.webkitFullscreenElement) return;
           if (ev?.target?.closest?.('.h5-enhanced-sidebar')) return;
           ev.stopImmediatePropagation?.();
           ev.stopPropagation?.();
@@ -5627,24 +5648,42 @@ const mod_adapters_youtube = (() => {
 
     const isScrollEnabled = () => ctx.GM?.getValue?.(YT_SCROLL_WEBFS_KEY, true) !== false;
 
+    const isNativeFullscreen = () => {
+      const doc = ctx.doc;
+      if (!doc) return false;
+      if (
+        doc.fullscreenElement || doc.webkitFullscreenElement || doc.mozFullScreenElement || doc.msFullscreenElement ||
+        doc.fullscreen || doc.webkitIsFullScreen || doc.mozFullScreen
+      ) return true;
+      return !!ctx.query?.('ytd-app[player-fullscreen]');
+    };
+
+    const isWebFullscreenActive = () => webFull && !isNativeFullscreen();
+
     const setPreload = on => {
       ctx.doc?.documentElement?.classList?.toggle('h5ve-yt-preload', !!on);
     };
 
-    const syncScrollClasses = () => {
-      const scrollOn = webFull && isScrollEnabled();
+    const syncScrollClasses = (active = isWebFullscreenActive()) => {
+      const scrollOn = active && isScrollEnabled();
       (ctx.doc?.body || ctx.doc?.documentElement)?.classList?.toggle('h5ve-yt-scroll', scrollOn);
       ctx.doc?.documentElement?.classList?.toggle('h5ve-yt-scroll', scrollOn);
-      if (ctx.doc?.documentElement) ctx.doc.documentElement.style.overflow = webFull && !scrollOn ? 'hidden' : '';
+      if (ctx.doc?.documentElement) ctx.doc.documentElement.style.overflow = active && !scrollOn ? 'hidden' : '';
+    };
+
+    const syncWebFullscreenView = (active = isWebFullscreenActive()) => {
+      (ctx.doc?.body || ctx.doc?.documentElement)?.classList?.toggle('gm-fp-body', active);
+      ctx.doc?.documentElement?.classList?.toggle('gm-fp-root', active);
+      syncScrollClasses(active);
     };
 
     const applyWebFullscreen = (on, { scrollTop = false } = {}) => {
+      const wasActive = isWebFullscreenActive();
       webFull = !!on;
-      ctx.bus.emit('switchWebFullscreen', webFull);
-      (ctx.doc?.body || ctx.doc?.documentElement)?.classList?.toggle('gm-fp-body', webFull);
-      ctx.doc?.documentElement?.classList?.toggle('gm-fp-root', webFull);
-      syncScrollClasses();
-      if (scrollTop) {
+      const active = isWebFullscreenActive();
+      if (active !== wasActive) ctx.bus.emit('switchWebFullscreen', active);
+      syncWebFullscreenView(active);
+      if (scrollTop && active) {
         try { ctx.win?.scrollTo?.(0, 0); } catch {}
       }
       try { ctx.win?.dispatchEvent?.(new ctx.win.Event('resize')); } catch {}
@@ -5664,7 +5703,7 @@ const mod_adapters_youtube = (() => {
       },
       flags: { takeOverLeftHoldOnVideo: true },
 
-      isWebFullscreen: () => webFull,
+      isWebFullscreen: () => isWebFullscreenActive(),
 
       onVideoChange(session) {
         syncRoute();
@@ -5896,6 +5935,58 @@ const mod_adapters_youtube = (() => {
         let triggeredKey = '';
         let lastRouteKey = pageKeyOf();
         let observedFlexy = new WeakSet();
+        let fullscreenTimers = new Set();
+        let theaterClickPending = false;
+
+        const syncFullscreenState = () => {
+          if (destroyed) return;
+          const native = isNativeFullscreen();
+          if (native) theaterClickPending = false;
+          syncWebFullscreenView();
+
+          if (!native && webFull) {
+            const flexy = ctx.query?.('ytd-watch-flexy, ytd-watch-grid');
+            if (flexy?.hasAttribute?.('theater')) {
+              theaterClickPending = false;
+            } else if (flexy && !theaterClickPending) {
+              const btn = ctx.query?.('button.ytp-size-button');
+              if (btn) {
+                theaterClickPending = true;
+                try { btn.click(); } catch {}
+              }
+            }
+          }
+          try { ctx.win?.dispatchEvent?.(new ctx.win.Event('resize')); } catch {}
+          try { ctx.win?.dispatchEvent?.(new ctx.win.Event('scroll')); } catch {}
+        };
+
+        const onFullscreenChange = () => {
+          if (destroyed) return;
+          syncFullscreenState();
+          for (const timer of fullscreenTimers) clearTimeout(timer);
+          fullscreenTimers.clear();
+
+          for (const delay of [0, 150]) {
+            const timer = setTimeout(() => {
+              fullscreenTimers.delete(timer);
+              if (!destroyed) syncFullscreenState();
+            }, delay);
+            timer?.unref?.();
+            fullscreenTimers.add(timer);
+          }
+        };
+        cleanups.push(() => {
+          for (const timer of fullscreenTimers) {
+            try { clearTimeout(timer); } catch {}
+          }
+          fullscreenTimers.clear();
+        });
+        for (const type of ['fullscreenchange', 'webkitfullscreenchange']) {
+          try {
+            ctx.doc?.addEventListener?.(type, onFullscreenChange);
+            cleanups.push(() => { try { ctx.doc?.removeEventListener?.(type, onFullscreenChange); } catch {} });
+          } catch {}
+        }
 
         try {
           const doc = ctx.doc;
@@ -5928,7 +6019,7 @@ const mod_adapters_youtube = (() => {
           if (!MO) return;
           const obs = new MO(list => {
             if (destroyed) return;
-            if (list.some(m => m.attributeName === 'theater') && !flexy.hasAttribute('theater') && webFull) {
+            if (list.some(m => m.attributeName === 'theater') && !flexy.hasAttribute('theater') && webFull && !isNativeFullscreen()) {
               if (isWatchPage()) triggeredKey = pageKeyOf();
               setPreload(false);
               stopAutoWatch();
@@ -5951,6 +6042,7 @@ const mod_adapters_youtube = (() => {
         cleanups.push(offManual);
 
         const offSwitch = ctx.bus.on('switchWebFullscreen', entering => {
+          if (isNativeFullscreen()) return;
           attachTheaterObserver();
           const flexy = ctx.query('ytd-watch-flexy, ytd-watch-grid');
           const btn = ctx.query('button.ytp-size-button');
@@ -5999,8 +6091,7 @@ const mod_adapters_youtube = (() => {
               stopAutoWatch();
               return false;
             }
-            const doc = ctx.doc;
-            if (doc?.fullscreenElement || doc?.webkitFullscreenElement) {
+            if (isNativeFullscreen()) {
               finish(false);
               return true;
             }

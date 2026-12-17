@@ -246,24 +246,42 @@ export const createYoutubeAdapter = ctx => {
 
   const isScrollEnabled = () => ctx.GM?.getValue?.(YT_SCROLL_WEBFS_KEY, true) !== false;
 
+  const isNativeFullscreen = () => {
+    const doc = ctx.doc;
+    if (!doc) return false;
+    if (
+      doc.fullscreenElement || doc.webkitFullscreenElement || doc.mozFullScreenElement || doc.msFullscreenElement ||
+      doc.fullscreen || doc.webkitIsFullScreen || doc.mozFullScreen
+    ) return true;
+    return !!ctx.query?.('ytd-app[player-fullscreen]');
+  };
+
+  const isWebFullscreenActive = () => webFull && !isNativeFullscreen();
+
   const setPreload = on => {
     ctx.doc?.documentElement?.classList?.toggle('h5ve-yt-preload', !!on);
   };
 
-  const syncScrollClasses = () => {
-    const scrollOn = webFull && isScrollEnabled();
+  const syncScrollClasses = (active = isWebFullscreenActive()) => {
+    const scrollOn = active && isScrollEnabled();
     (ctx.doc?.body || ctx.doc?.documentElement)?.classList?.toggle('h5ve-yt-scroll', scrollOn);
     ctx.doc?.documentElement?.classList?.toggle('h5ve-yt-scroll', scrollOn);
-    if (ctx.doc?.documentElement) ctx.doc.documentElement.style.overflow = webFull && !scrollOn ? 'hidden' : '';
+    if (ctx.doc?.documentElement) ctx.doc.documentElement.style.overflow = active && !scrollOn ? 'hidden' : '';
+  };
+
+  const syncWebFullscreenView = (active = isWebFullscreenActive()) => {
+    (ctx.doc?.body || ctx.doc?.documentElement)?.classList?.toggle('gm-fp-body', active);
+    ctx.doc?.documentElement?.classList?.toggle('gm-fp-root', active);
+    syncScrollClasses(active);
   };
 
   const applyWebFullscreen = (on, { scrollTop = false } = {}) => {
+    const wasActive = isWebFullscreenActive();
     webFull = !!on;
-    ctx.bus.emit('switchWebFullscreen', webFull);
-    (ctx.doc?.body || ctx.doc?.documentElement)?.classList?.toggle('gm-fp-body', webFull);
-    ctx.doc?.documentElement?.classList?.toggle('gm-fp-root', webFull);
-    syncScrollClasses();
-    if (scrollTop) {
+    const active = isWebFullscreenActive();
+    if (active !== wasActive) ctx.bus.emit('switchWebFullscreen', active);
+    syncWebFullscreenView(active);
+    if (scrollTop && active) {
       try { ctx.win?.scrollTo?.(0, 0); } catch {}
     }
     try { ctx.win?.dispatchEvent?.(new ctx.win.Event('resize')); } catch {}
@@ -283,7 +301,7 @@ export const createYoutubeAdapter = ctx => {
     },
     flags: { takeOverLeftHoldOnVideo: true },
 
-    isWebFullscreen: () => webFull,
+    isWebFullscreen: () => isWebFullscreenActive(),
 
     onVideoChange(session) {
       syncRoute();
@@ -521,6 +539,59 @@ export const createYoutubeAdapter = ctx => {
       let triggeredKey = '';
       let lastRouteKey = pageKeyOf();
       let observedFlexy = new WeakSet();
+      let fullscreenTimers = new Set();
+      let theaterClickPending = false;
+
+      const syncFullscreenState = () => {
+        if (destroyed) return;
+        const native = isNativeFullscreen();
+        if (native) theaterClickPending = false;
+        syncWebFullscreenView();
+        // Restoring web fullscreen after native fullscreen must recover theater mode when
+        // webFull was enabled while native fullscreen was active.
+        if (!native && webFull) {
+          const flexy = ctx.query?.('ytd-watch-flexy, ytd-watch-grid');
+          if (flexy?.hasAttribute?.('theater')) {
+            theaterClickPending = false;
+          } else if (flexy && !theaterClickPending) {
+            const btn = ctx.query?.('button.ytp-size-button');
+            if (btn) {
+              theaterClickPending = true;
+              try { btn.click(); } catch {}
+            }
+          }
+        }
+        try { ctx.win?.dispatchEvent?.(new ctx.win.Event('resize')); } catch {}
+        try { ctx.win?.dispatchEvent?.(new ctx.win.Event('scroll')); } catch {}
+      };
+
+      const onFullscreenChange = () => {
+        if (destroyed) return;
+        syncFullscreenState();
+        for (const timer of fullscreenTimers) clearTimeout(timer);
+        fullscreenTimers.clear();
+        // ytd-app[player-fullscreen] can lag behind fullscreenchange; re-check shortly after too.
+        for (const delay of [0, 150]) {
+          const timer = setTimeout(() => {
+            fullscreenTimers.delete(timer);
+            if (!destroyed) syncFullscreenState();
+          }, delay);
+          timer?.unref?.();
+          fullscreenTimers.add(timer);
+        }
+      };
+      cleanups.push(() => {
+        for (const timer of fullscreenTimers) {
+          try { clearTimeout(timer); } catch {}
+        }
+        fullscreenTimers.clear();
+      });
+      for (const type of ['fullscreenchange', 'webkitfullscreenchange']) {
+        try {
+          ctx.doc?.addEventListener?.(type, onFullscreenChange);
+          cleanups.push(() => { try { ctx.doc?.removeEventListener?.(type, onFullscreenChange); } catch {} });
+        } catch {}
+      }
 
       // Inject synchronously into documentElement before <body> parses so document-start never flashes
       // even when GM_addStyle delegates through async extension IPC.
@@ -555,7 +626,7 @@ export const createYoutubeAdapter = ctx => {
         if (!MO) return;
         const obs = new MO(list => {
           if (destroyed) return;
-          if (list.some(m => m.attributeName === 'theater') && !flexy.hasAttribute('theater') && webFull) {
+          if (list.some(m => m.attributeName === 'theater') && !flexy.hasAttribute('theater') && webFull && !isNativeFullscreen()) {
             if (isWatchPage()) triggeredKey = pageKeyOf();
             setPreload(false);
             stopAutoWatch();
@@ -578,6 +649,7 @@ export const createYoutubeAdapter = ctx => {
       cleanups.push(offManual);
 
       const offSwitch = ctx.bus.on('switchWebFullscreen', entering => {
+        if (isNativeFullscreen()) return;
         attachTheaterObserver();
         const flexy = ctx.query('ytd-watch-flexy, ytd-watch-grid');
         const btn = ctx.query('button.ytp-size-button');
@@ -626,8 +698,7 @@ export const createYoutubeAdapter = ctx => {
             stopAutoWatch();
             return false;
           }
-          const doc = ctx.doc;
-          if (doc?.fullscreenElement || doc?.webkitFullscreenElement) {
+          if (isNativeFullscreen()) {
             finish(false);
             return true;
           }
