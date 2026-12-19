@@ -1,6 +1,6 @@
 # HTML5VE (HTML5 视频增强)
 
-面向全站点的 HTML5 视频增强脚本：保留全部核心功能与 10 个主流视频站点适配，采用零外部依赖的原生 ES Module 分层架构，并通过自研零依赖打包压缩脚本构建出极简、低体积的最终产物。
+面向全站点的 HTML5 视频增强脚本：保留全部核心功能与 10 个主流视频站点适配，采用零外部依赖的原生 ES Module 分层架构，并通过 Python 标准库构建单一可读版用户脚本。
 
 ## 架构概览
 
@@ -14,31 +14,23 @@ src/
 ├── ui/                   # 设置侧栏面板与独立样式
 └── adapters/             # 按站点拆分适配器
 scripts/
-└── build.mjs             # 双产物 ESM 打包器：输出可读版及 esbuild+terser 极致压缩版
-tests/                    # node:test 自动化测试
+├── build.py              # Python 标准库可读版构建器
+└── test.py               # Python 标准库构建与关键代码结构校验
 dist/
-├── HTML5VE.user.js       # 可读版（保留模块索引与格式，适合 GreasyFork / 审阅）
-└── HTML5VE.min.user.js   # 极致压缩版（作用域打平 + CSS 压缩 + 安全内部属性混淆）
+└── HTML5VE.user.js       # 可读版（保留模块索引与格式，适合安装、审阅和调试）
 ```
 
 ## 常用命令
 
+构建和自动化校验只需要 Python 3.10 及以上版本的标准库。
+
 ```bash
-# 安装开发依赖（esbuild / terser，用于极简压缩产物；未安装时自动回退内置压缩器）
-npm install
+# 构建 dist/HTML5VE.user.js
+python scripts/build.py
 
-# 双产物构建：同时生成 dist/HTML5VE.user.js 与 dist/HTML5VE.min.user.js
-npm run build
+# 校验可读版产物同步
+python scripts/build.py --check
 
-# 仅构建极致压缩版 dist/HTML5VE.min.user.js
-npm run build:min
-
-# 构建未压缩源码格式（可读调试版 + 压缩版）
-npm run build:pretty
-
-# 运行自动化测试（ESM 源码单元测试 + 双产物端到端测试）
-npm test
-
-# 校验双产物同步、语法检查并执行全部测试
-npm run check
+# 校验元数据、产物完整性和 B 站滚轮监听约束
+python scripts/test.py
 ```

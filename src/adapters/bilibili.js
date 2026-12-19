@@ -224,6 +224,7 @@ export const createBilibiliAdapter = ctx => {
       let observedNodes = new WeakSet();
       let wasWebFs = false;
       let prevScreenMode = 'normal';
+      let syncWheelBlockers = () => {};
 
       const setPreload = on => {
         ctx.doc?.documentElement?.classList?.toggle('h5ve-bili-preload', !!on);
@@ -270,6 +271,7 @@ export const createBilibiliAdapter = ctx => {
         const webOn = mode === 'web';
         const scrollOn = isScrollEnabled();
         const active = webOn && scrollOn;
+        syncWheelBlockers(active);
         if (webOn) {
           triggeredKey = pageKeyOf();
           setPreload(false);
@@ -422,28 +424,46 @@ export const createBilibiliAdapter = ctx => {
       if (typeof offToggle === 'function') cleanups.push(offToggle);
       if (typeof offScrollToggle === 'function') cleanups.push(offScrollToggle);
 
-      // In scrollable web fullscreen (whether entered automatically or manually), stop Bilibili's wheel/mousewheel
-      // volume listeners on both window and document (even when wheel-latching keeps target in comments while
-      // scrolling back up over the player triggers containerHover), while keeping passive native page scroll intact.
       const onWheelBlock = ev => {
         if (destroyed || !isScrollEnabled() || !isBiliWebFs()) return;
-        if (ev?.target?.closest?.('.h5-enhanced-sidebar')) return;
+        // Web fullscreen scrolling should never change volume, including while the pointer is over the player.
         ev.stopImmediatePropagation?.();
         ev.stopPropagation?.();
       };
       const wheelOpts = { capture: true, passive: true };
-      for (const target of [ctx.win, ctx.doc]) {
-        if (!target?.addEventListener) continue;
-        for (const type of ['wheel', 'mousewheel', 'DOMMouseScroll']) {
-          try {
-            target.addEventListener(type, onWheelBlock, wheelOpts);
-            cleanups.push(() => { try { target.removeEventListener(type, onWheelBlock, wheelOpts); } catch {} });
-          } catch {}
+      const wheelBindings = [
+        [ctx.win, 'wheel'],
+        [ctx.doc, 'mousewheel'],
+        [ctx.doc, 'DOMMouseScroll']
+      ];
+      let wheelBlockersActive = false;
+      let attachedWheelBindings = [];
+      syncWheelBlockers = active => {
+        const shouldBeActive = !!active;
+        if (shouldBeActive === wheelBlockersActive) return;
+        wheelBlockersActive = shouldBeActive;
+        if (shouldBeActive) {
+          for (const [target, type] of wheelBindings) {
+            if (!target?.addEventListener) continue;
+            try {
+              target.addEventListener(type, onWheelBlock, wheelOpts);
+              attachedWheelBindings.push([target, type]);
+            } catch {}
+          }
+          return;
         }
-      }
+        for (const [target, type] of attachedWheelBindings) {
+          try { target.removeEventListener(type, onWheelBlock, wheelOpts); } catch {}
+        }
+        attachedWheelBindings = [];
+      };
+      // The standard wheel listener stays on window. Registering it on document alongside
+      // Bilibili's legacy mousewheel listeners suppresses those listeners in Edge.
+      syncWebFs();
 
       return () => {
         destroyed = true;
+        syncWheelBlockers(false);
         setPreload(false);
         stopAutoWatch();
         for (const fn of cleanups.splice(0)) {

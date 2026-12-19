@@ -7,17 +7,38 @@ export const INTERACTIVE_SELECTOR =
 export const LINK_SELECTOR = 'a[href], area[href], [role="link"]';
 const NON_TYPING_INPUTS = new Set(['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file', 'hidden']);
 
+// Keep the site preference key at the registrable-label level for common
+// delegated and country-code suffixes. This avoids sharing settings between
+// unrelated sites such as example.co.uk and another.co.uk while retaining the
+// short adapter ids used throughout the project.
+const PUBLIC_SUFFIXES = new Set([
+  'com', 'org', 'net', 'edu', 'gov', 'mil', 'int', 'biz', 'info', 'name', 'pro', 'mobi', 'me', 'tv', 'cc',
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'com.hk', 'com.tw',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'com.nz', 'co.nz', 'org.nz', 'co.jp', 'ne.jp', 'or.jp',
+  'co.kr', 'ne.kr', 'or.kr', 'com.sg', 'com.my', 'com.br', 'com.mx', 'com.tr', 'co.in', 'firm.in', 'net.in',
+  'org.in', 'gen.in', 'ind.in', 'co.za', 'co.il', 'com.ru', 'co.id', 'com.ar', 'com.pl', 'com.ua', 'github.io',
+  'blogspot.com', 'appspot.com', 'vercel.app', 'pages.dev'
+]);
+
 export const q = (doc, sel, parent) => (parent || doc)?.querySelector?.(sel) || null;
 export const qa = (doc, sel, parent) => Array.from((parent || doc)?.querySelectorAll?.(sel) || []);
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 export const r1 = (re, s) => re.exec(s)?.[1] || false;
 
 export const getMainDomain = host => {
-  const parts = String(host || '').split('.').filter(Boolean);
+  const normalized = String(host || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!normalized) return '';
+  if (normalized.includes(':') || /^\d+(?:\.\d+){3}$/.test(normalized)) return normalized;
+  const parts = normalized.split('.').filter(Boolean);
   if (parts.length < 2) return parts[0] || '';
-  let i = parts.length - 2;
-  if (/^(com?|cc|tv|net|org|gov|edu)$/.test(parts[i])) i--;
-  return parts[Math.max(i, 0)];
+  let suffixLabels = 1;
+  for (let count = Math.min(3, parts.length - 1); count >= 1; count--) {
+    if (PUBLIC_SUFFIXES.has(parts.slice(-count).join('.'))) {
+      suffixLabels = count;
+      break;
+    }
+  }
+  return parts[Math.max(0, parts.length - suffixLabels - 1)];
 };
 
 export const getStyle = (win, el, prop) => {

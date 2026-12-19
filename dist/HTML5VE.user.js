@@ -2,7 +2,7 @@
 // @name             HTML5视频增强
 // @name:en          HTML5 Video Enhancement
 // @namespace        https://greasyfork.org/users/1015451
-// @version          5.2.4
+// @version          5.2.5
 // @description      面向全站点的 HTML5 视频增强：截图、画中画、缓存、网页全屏、静音切换、默认播放速度与按站点倍速/音量记忆、每个功能可绑定多个键盘按键或鼠标左右中侧键（含长按/短按两套独立设置）、可自定义快进与音量跨度、可突破 100% 的音量上限（最高 300%）、0-9 数字键跳转、自定义进度比例、快捷键搜索翻页、跨框架扩展，并保留主流视频网站专项适配（含 YouTube / TikTok）。
 // @description:en   Global HTML5 video enhancer: screenshots, picture-in-picture, caching, web fullscreen, mute toggle, default playback speed with per-site speed & volume memory, multiple keyboard or mouse shortcuts per action (separate tap and hold bindings), customizable seek/volume intervals and a volume ceiling above 100% (up to 300%), configurable 0-9 digit seeking targets, searchable paginated shortcut settings, cross-iframe support, and site-specific adapters including YouTube and TikTok.
 // @author           foamcold
@@ -23,7 +23,7 @@
 // @exclude          *://*/cdn-cgi/challenge-platform/*
 // ==/UserScript==
 
-// Built from 36 ES modules (mode=readable).
+// Built from 36 ES modules.
 // Module index:
 //   01. core/dom.js
 //   02. adapters/baidu.js
@@ -68,24 +68,49 @@
 // === core/dom.js ===
 const mod_core_dom = (() => {
   const MIN_VISIBLE_AREA = 100;
-  const EDITABLE_SELECTOR =
+
+   const EDITABLE_SELECTOR =
     'textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="searchbox"], [role="combobox"]';
-  const INTERACTIVE_SELECTOR =
+   const INTERACTIVE_SELECTOR =
     'button, summary, a[href], area[href], [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"], [aria-haspopup]';
-  const LINK_SELECTOR = 'a[href], area[href], [role="link"]';
+   const LINK_SELECTOR = 'a[href], area[href], [role="link"]';
   const NON_TYPING_INPUTS = new Set(['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file', 'hidden']);
-  const q = (doc, sel, parent) => (parent || doc)?.querySelector?.(sel) || null;
-  const qa = (doc, sel, parent) => Array.from((parent || doc)?.querySelectorAll?.(sel) || []);
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  const r1 = (re, s) => re.exec(s)?.[1] || false;
-  const getMainDomain = host => {
-    const parts = String(host || '').split('.').filter(Boolean);
+
+  // Keep the site preference key at the registrable-label level for common
+  // delegated and country-code suffixes. This avoids sharing settings between
+  // unrelated sites such as example.co.uk and another.co.uk while retaining the
+  // short adapter ids used throughout the project.
+  const PUBLIC_SUFFIXES = new Set([
+    'com', 'org', 'net', 'edu', 'gov', 'mil', 'int', 'biz', 'info', 'name', 'pro', 'mobi', 'me', 'tv', 'cc',
+    'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'com.hk', 'com.tw',
+    'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'com.nz', 'co.nz', 'org.nz', 'co.jp', 'ne.jp', 'or.jp',
+    'co.kr', 'ne.kr', 'or.kr', 'com.sg', 'com.my', 'com.br', 'com.mx', 'com.tr', 'co.in', 'firm.in', 'net.in',
+    'org.in', 'gen.in', 'ind.in', 'co.za', 'co.il', 'com.ru', 'co.id', 'com.ar', 'com.pl', 'com.ua', 'github.io',
+    'blogspot.com', 'appspot.com', 'vercel.app', 'pages.dev'
+  ]);
+
+   const q = (doc, sel, parent) => (parent || doc)?.querySelector?.(sel) || null;
+   const qa = (doc, sel, parent) => Array.from((parent || doc)?.querySelectorAll?.(sel) || []);
+   const sleep = ms => new Promise(r => setTimeout(r, ms));
+   const r1 = (re, s) => re.exec(s)?.[1] || false;
+
+   const getMainDomain = host => {
+    const normalized = String(host || '').trim().toLowerCase().replace(/\.$/, '');
+    if (!normalized) return '';
+    if (normalized.includes(':') || /^\d+(?:\.\d+){3}$/.test(normalized)) return normalized;
+    const parts = normalized.split('.').filter(Boolean);
     if (parts.length < 2) return parts[0] || '';
-    let i = parts.length - 2;
-    if (/^(com?|cc|tv|net|org|gov|edu)$/.test(parts[i])) i--;
-    return parts[Math.max(i, 0)];
+    let suffixLabels = 1;
+    for (let count = Math.min(3, parts.length - 1); count >= 1; count--) {
+      if (PUBLIC_SUFFIXES.has(parts.slice(-count).join('.'))) {
+        suffixLabels = count;
+        break;
+      }
+    }
+    return parts[Math.max(0, parts.length - suffixLabels - 1)];
   };
-  const getStyle = (win, el, prop) => {
+
+   const getStyle = (win, el, prop) => {
     if (!el) return '';
     if (el.style?.[prop]) return el.style[prop];
     const view = win || (typeof window !== 'undefined' ? window : null);
@@ -93,17 +118,20 @@ const mod_core_dom = (() => {
     const cs = view.getComputedStyle(el, '');
     return cs?.getPropertyValue(prop.replace(/([A-Z])/g, '-$1').toLowerCase()) || '';
   };
-  const clearChildren = node => {
+
+   const clearChildren = node => {
     while (node?.firstChild) node.removeChild(node.firstChild);
   };
-  const appendNodes = (parent, children = []) => {
+
+   const appendNodes = (parent, children = []) => {
     for (const child of (Array.isArray(children) ? children : [children]).flat()) {
       if (child === null || child === undefined || child === false) continue;
       parent.appendChild(child.nodeType ? child : parent.ownerDocument.createTextNode(String(child)));
     }
     return parent;
   };
-  const h = (doc, tag, attrs = {}, children = []) => {
+
+   const h = (doc, tag, attrs = {}, children = []) => {
     const el = doc.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
       if (v === null || v === undefined || v === false) continue;
@@ -115,18 +143,21 @@ const mod_core_dom = (() => {
     }
     return appendNodes(el, children);
   };
-  const doClick = (doc, target) => {
+
+   const doClick = (doc, target) => {
     const el = typeof target === 'string' ? q(doc, target) : target;
     if (!el) return;
     if (typeof el.click === 'function') el.click();
     else el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
   };
-  const clickDualButton = (doc, win, btn) => {
+
+   const clickDualButton = (doc, win, btn) => {
     if (!btn) return;
     const self = !btn.nextElementSibling || getStyle(win, btn, 'display') !== 'none';
     doClick(doc, self ? btn : btn.nextElementSibling);
   };
-  const polling = (doc, cb, cond, stop = true, interval = 300) => {
+
+   const polling = (doc, cb, cond, stop = true, interval = 300) => {
     const fn = typeof cond === 'string' ? () => q(doc, cond) : cond;
     const timer = setInterval(() => {
       const res = fn();
@@ -137,11 +168,13 @@ const mod_core_dom = (() => {
     timer?.unref?.();
     return timer;
   };
-  const climbUp = el => {
+
+   const climbUp = el => {
     const p = el?.parentNode;
     return p && p.nodeType === 11 && p.host ? p.host : p;
   };
-  const containsDeep = (container, child) => {
+
+   const containsDeep = (container, child) => {
     if (!container || !child) return false;
     try {
       if (container.contains?.(child)) return true;
@@ -151,13 +184,15 @@ const mod_core_dom = (() => {
     }
     return false;
   };
-  const closest = (node, selector, stopNode) => {
+
+   const closest = (node, selector, stopNode) => {
     for (let el = node; el && el !== stopNode; el = climbUp(el)) {
       if (el.nodeType === 1 && el.matches?.(selector)) return el;
     }
     return null;
   };
-  const eventPath = event => {
+
+   const eventPath = event => {
     if (typeof event?.composedPath === 'function') {
       const p = event.composedPath();
       if (p?.length) return p;
@@ -166,16 +201,20 @@ const mod_core_dom = (() => {
     for (let node = event?.target; node; node = climbUp(node)) path.push(node);
     return path;
   };
-  const eventPathHas = (event, selector) =>
+
+   const eventPathHas = (event, selector) =>
     eventPath(event).some(n => n?.nodeType === 1 && n.matches?.(selector));
-  const isLinkActivationTarget = event =>
+
+   const isLinkActivationTarget = event =>
     eventPathHas(event, LINK_SELECTOR) || !!closest(event?.target, LINK_SELECTOR);
-  const getDeepActiveElement = doc => {
+
+   const getDeepActiveElement = doc => {
     let el = doc?.activeElement;
     while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
     return el;
   };
-  const isEditableTarget = el => {
+
+   const isEditableTarget = el => {
     if (!el || el.nodeType !== 1) return false;
     if (el.matches?.('input')) {
       const type = String(el.type || el.getAttribute?.('type') || 'text').toLowerCase();
@@ -183,25 +222,30 @@ const mod_core_dom = (() => {
     }
     return !!(el.isContentEditable || el.matches?.(EDITABLE_SELECTOR) || el.closest?.(EDITABLE_SELECTOR));
   };
-  const isTypingContext = (doc, event) =>
+
+   const isTypingContext = (doc, event) =>
     doc?.designMode === 'on' ||
     isEditableTarget(getDeepActiveElement(doc)) ||
     isEditableTarget(event?.target) ||
     eventPath(event).some(isEditableTarget);
-  const isInteractiveTarget = el =>
+
+   const isInteractiveTarget = el =>
     !!(el && el.nodeType === 1 && (el.matches?.(INTERACTIVE_SELECTOR) || el.closest?.(INTERACTIVE_SELECTOR)));
-  const isInteractiveContext = (doc, event) =>
+
+   const isInteractiveContext = (doc, event) =>
     isInteractiveTarget(getDeepActiveElement(doc)) ||
     isInteractiveTarget(event?.target) ||
     eventPath(event).some(isInteractiveTarget);
-  const isNativeMediaControlContext = (doc, event, video) => {
+
+   const isNativeMediaControlContext = (doc, event, video) => {
     if (!video?.controls) return false;
     const active = getDeepActiveElement(doc);
     return active === video || (event?.target === video && doc?.activeElement === video);
   };
 
   const KEEP_FOCUS_SEL = 'dialog[open], [role="dialog"], [role="alertdialog"], .h5-enhanced-sidebar';
-  const shouldReleaseControlFocus = (doc, el, session) => {
+
+   const shouldReleaseControlFocus = (doc, el, session) => {
     if (!el || el.nodeType !== 1 || !session?.video) return false;
     const body = doc?.body;
     const docEl = doc?.documentElement;
@@ -216,7 +260,8 @@ const mod_core_dom = (() => {
     }
     return containsDeep(session.video.parentElement, el);
   };
-  const releasePlayerControlFocus = (doc, session) => {
+
+   const releasePlayerControlFocus = (doc, session) => {
     try {
       const active = getDeepActiveElement(doc);
       if (!shouldReleaseControlFocus(doc, active, session)) return false;
@@ -230,7 +275,8 @@ const mod_core_dom = (() => {
       return false;
     }
   };
-  const isCloudflareChallengeUrl = loc => {
+
+   const isCloudflareChallengeUrl = loc => {
     const host = String(loc?.hostname || '').toLowerCase();
     const path = String(loc?.pathname || '').toLowerCase();
     const search = String(loc?.search || '');
@@ -239,7 +285,8 @@ const mod_core_dom = (() => {
       path.includes('/cdn-cgi/challenge-platform/') ||
       /(?:^|[?&])__cf_chl_(?:tk|rt_tk)=/i.test(search);
   };
-  const isCloudflareChallengeDocument = (doc, loc = doc?.location) => {
+
+   const isCloudflareChallengeDocument = (doc, loc = doc?.location) => {
     if (isCloudflareChallengeUrl(loc)) return true;
     if (!doc?.querySelector) return false;
     if (doc.querySelector('#challenge-running, #challenge-stage, form#challenge-form, .cf-challenge, [data-testid="challenge-stage"]')) {
@@ -248,7 +295,8 @@ const mod_core_dom = (() => {
     return /^(just a moment|attention required!?)/i.test(String(doc.title || '').trim()) &&
       !!doc.querySelector('[class*="cf-"], [id*="cf-"]');
   };
-  const viewArea = (win, doc, el) => {
+
+   const viewArea = (win, doc, el) => {
     if (!el || typeof el.getBoundingClientRect !== 'function') return 0;
     const r = el.getBoundingClientRect();
     const vw = win.innerWidth || doc?.documentElement?.clientWidth || 0;
@@ -256,21 +304,25 @@ const mod_core_dom = (() => {
     return Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)) *
       Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
   };
-  const isVisibleEnough = (win, doc, el) => viewArea(win, doc, el) >= MIN_VISIBLE_AREA;
-  const stopEvent = event => {
+
+   const isVisibleEnough = (win, doc, el) => viewArea(win, doc, el) >= MIN_VISIBLE_AREA;
+
+   const stopEvent = event => {
     if (!event) return;
     try { event.stopImmediatePropagation?.(); } catch {}
     try { event.stopPropagation?.(); } catch {}
     try { if (event.cancelable !== false) event.preventDefault?.(); } catch {}
   };
-  const goNextByNumberedUrl = loc => {
+
+   const goNextByNumberedUrl = loc => {
     const s = loc.pathname;
     const m = s.match(/(\d+)(\D*)$/);
     if (!m) return false;
     loc.assign(s.slice(0, m.index) + (+m[1] + 1) + m[2]);
     return true;
   };
-  const nodeMetaText = el => {
+
+   const nodeMetaText = el => {
     if (!el || el.nodeType !== 1) return '';
     const cls = typeof el.className === 'string' ? el.className : el.getAttribute?.('class') || '';
     return `${el.tagName || ''} ${el.id || ''} ${cls} ${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('title') || ''}`;
@@ -287,9 +339,13 @@ const mod_adapters_baidu = (() => {
   const BAIDU_AD_CONTAINER_SEL = '.vp-ad-video-container, .vp-video__player--ad-video';
   const BAIDU_AD_SRC_RE = /\/issue\/netdisk\/vip\/video\//i;
   const BAIDU_PAN_CSS = `
-    .vp-video .vp-video__player .video-js .vjs-tech[data-h5-angle] { top:0!important; left:0!important }
+  .vp-video .vp-video__player .video-js .vjs-tech[data-h5-angle] {
+    top: 0 !important;
+    left: 0 !important;
+  }
   `;
-  const createBaiduAdapter = ctx => ({
+
+   const createBaiduAdapter = ctx => ({
     id: 'baidu-pan',
     match: () => ctx.domain === 'baidu' && BAIDU_PAN_HOST_RE.test(ctx.host),
     selectors: {
@@ -318,34 +374,167 @@ const mod_adapters_bilibili = (() => {
   const { doClick, polling } = mod_core_dom;
 
   const BILI_AUTO_WEBFS_KEY = 'autoBilibiliWebFullscreen';
-  const BILI_SCROLL_WEBFS_KEY = 'bilibiliWebFullscreenScroll';
+   const BILI_SCROLL_WEBFS_KEY = 'bilibiliWebFullscreenScroll';
   const WATCH_PATH_RE = /^\/(?:video|bangumi\/play|list)\//i;
 
   const BILI_CSS = `
-    html.h5ve-bili-webfs,html.h5ve-bili-preload { overflow-x:hidden!important; overflow-y:auto!important; height:auto!important }
-    body.h5ve-bili-webfs,html.h5ve-bili-preload body { position:static!important; inset:auto!important; width:100%!important; height:auto!important; overflow:visible!important }
-    body.h5ve-bili-webfs #biliMainHeader,body.h5ve-bili-webfs .bili-header,body.h5ve-bili-webfs .custom-navbar,body.h5ve-bili-webfs .fixed-sidenav-storage,body.h5ve-bili-webfs #bilibili-player-placeholder,body.webscreen-fix .custom-navbar,html.h5ve-bili-webfs .custom-navbar,html.h5ve-bili-preload #biliMainHeader,html.h5ve-bili-preload .bili-header,html.h5ve-bili-preload .custom-navbar,html.h5ve-bili-preload .be-settings>.sidebar,html.h5ve-bili-preload .fixed-sidenav-storage,html.h5ve-bili-preload #bilibili-player-placeholder,html.h5ve-bili-preload .bpx-player-sending-area,body.h5ve-bili-webfs .bpx-player-container:not([data-screen="web"]):not([data-screen="full"]) .bpx-player-sending-area { display:none!important }
-    body.h5ve-bili-webfs .be-settings>.sidebar,body.webscreen-fix .be-settings>.sidebar,html.h5ve-bili-webfs .be-settings>.sidebar { z-index:1!important }
-    body.h5ve-bili-webfs.custom-navbar-loading::after,body.webscreen-fix.custom-navbar-loading::after,html.h5ve-bili-webfs body.custom-navbar-loading::after,html.h5ve-bili-preload body.custom-navbar-loading::after { display:none!important; content:none!important }
-    body.h5ve-bili-webfs #app,body.h5ve-bili-webfs .app-v1,html.h5ve-bili-preload #app,html.h5ve-bili-preload .app-v1 { width:100%!important; max-width:none!important; padding:0!important; margin:0!important }
-    body.h5ve-bili-webfs #mirror-vdcon.video-container-v1,body.h5ve-bili-webfs .video-container-v1,html.h5ve-bili-preload #mirror-vdcon.video-container-v1,html.h5ve-bili-preload .video-container-v1 { display:grid!important; grid-template-columns:minmax(16px,1fr) minmax(0,1020px) 360px minmax(16px,1fr)!important; column-gap:30px!important; row-gap:0!important; width:100%!important; max-width:none!important; margin:0!important; padding:0 0 48px 0!important }
-    body.h5ve-bili-webfs .left-container,html.h5ve-bili-preload .left-container { display:contents!important }
-    body.h5ve-bili-webfs .left-container>:not(#playerWrap):not(.player-wrap),html.h5ve-bili-preload .left-container>:not(#playerWrap):not(.player-wrap) { grid-column:2!important; width:100%!important; max-width:100%!important }
-    body.h5ve-bili-webfs .video-container-v1 #playerWrap,body.h5ve-bili-webfs .video-container-v1 .player-wrap,html.h5ve-bili-preload .video-container-v1 #playerWrap,html.h5ve-bili-preload .video-container-v1 .player-wrap { grid-column:1 / -1!important; grid-row:1!important; width:100%!important; height:100vh!important; min-height:100vh!important; max-height:100vh!important; margin:0!important; padding:0!important; position:relative!important; top:0!important; left:0!important; z-index:10!important; background:#000!important }
-    body.h5ve-bili-webfs .video-container-v1 #bilibili-player,html.h5ve-bili-preload .video-container-v1 #bilibili-player { position:relative!important; inset:auto!important; width:100%!important; height:100%!important; z-index:10!important; background:#000!important }
-    body.h5ve-bili-webfs .bpx-player-container:not([data-screen="full"]).bpx-state-no-cursor,body.h5ve-bili-webfs .bpx-player-container:not([data-screen="full"]).bpx-state-no-cursor :is(.bpx-player-video-perch,.bpx-player-video-area,.bpx-player-video-wrap,video) { cursor:auto!important }
-    body.h5ve-bili-webfs .right-container,html.h5ve-bili-preload .right-container { grid-column:3!important; grid-row:2 / span 24!important; width:100%!important; margin:16px 0 0 0!important; padding:0!important; position:relative!important; top:auto!important }
-    body.h5ve-bili-webfs .right-container .right-container-inner,html.h5ve-bili-preload .right-container .right-container-inner { position:static!important; top:auto!important }
-    body.h5ve-bili-webfs #viewbox_report,html.h5ve-bili-preload #viewbox_report { margin-top:16px!important; padding-top:8px!important; height:auto!important }
-    @media (max-width:960px) { body.h5ve-bili-webfs #mirror-vdcon.video-container-v1,body.h5ve-bili-webfs .video-container-v1,html.h5ve-bili-preload #mirror-vdcon.video-container-v1,html.h5ve-bili-preload .video-container-v1 { grid-template-columns:16px minmax(0,1fr) 16px!important; column-gap:0!important } body.h5ve-bili-webfs .left-container>:not(#playerWrap):not(.player-wrap),html.h5ve-bili-preload .left-container>:not(#playerWrap):not(.player-wrap) { grid-column:2!important } body.h5ve-bili-webfs .right-container,html.h5ve-bili-preload .right-container { grid-column:2!important; grid-row:auto!important }  }
+  html.h5ve-bili-webfs,
+  html.h5ve-bili-preload {
+    overflow-x: hidden !important;
+    overflow-y: auto !important;
+    height: auto !important;
+  }
+  body.h5ve-bili-webfs,
+  html.h5ve-bili-preload body {
+    position: static !important;
+    inset: auto !important;
+    width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  body.h5ve-bili-webfs #biliMainHeader,
+  body.h5ve-bili-webfs .bili-header,
+  body.h5ve-bili-webfs .custom-navbar,
+  body.h5ve-bili-webfs .fixed-sidenav-storage,
+  body.h5ve-bili-webfs #bilibili-player-placeholder,
+  body.webscreen-fix .custom-navbar,
+  html.h5ve-bili-webfs .custom-navbar,
+  html.h5ve-bili-preload #biliMainHeader,
+  html.h5ve-bili-preload .bili-header,
+  html.h5ve-bili-preload .custom-navbar,
+  html.h5ve-bili-preload .be-settings > .sidebar,
+  html.h5ve-bili-preload .fixed-sidenav-storage,
+  html.h5ve-bili-preload #bilibili-player-placeholder,
+  html.h5ve-bili-preload .bpx-player-sending-area,
+  body.h5ve-bili-webfs .bpx-player-container:not([data-screen="web"]):not([data-screen="full"]) .bpx-player-sending-area {
+    display: none !important;
+  }
+  body.h5ve-bili-webfs .be-settings > .sidebar,
+  body.webscreen-fix .be-settings > .sidebar,
+  html.h5ve-bili-webfs .be-settings > .sidebar {
+    z-index: 1 !important;
+  }
+  body.h5ve-bili-webfs.custom-navbar-loading::after,
+  body.webscreen-fix.custom-navbar-loading::after,
+  html.h5ve-bili-webfs body.custom-navbar-loading::after,
+  html.h5ve-bili-preload body.custom-navbar-loading::after {
+    display: none !important;
+    content: none !important;
+  }
+  body.h5ve-bili-webfs #app,
+  body.h5ve-bili-webfs .app-v1,
+  html.h5ve-bili-preload #app,
+  html.h5ve-bili-preload .app-v1 {
+    width: 100% !important;
+    max-width: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  body.h5ve-bili-webfs #mirror-vdcon.video-container-v1,
+  body.h5ve-bili-webfs .video-container-v1,
+  html.h5ve-bili-preload #mirror-vdcon.video-container-v1,
+  html.h5ve-bili-preload .video-container-v1 {
+    display: grid !important;
+    grid-template-columns: minmax(16px, 1fr) minmax(0, 1020px) 360px minmax(16px, 1fr) !important;
+    column-gap: 30px !important;
+    row-gap: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 0 48px 0 !important;
+  }
+  body.h5ve-bili-webfs .left-container,
+  html.h5ve-bili-preload .left-container {
+    display: contents !important;
+  }
+  body.h5ve-bili-webfs .left-container > :not(#playerWrap):not(.player-wrap),
+  html.h5ve-bili-preload .left-container > :not(#playerWrap):not(.player-wrap) {
+    grid-column: 2 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+  body.h5ve-bili-webfs .video-container-v1 #playerWrap,
+  body.h5ve-bili-webfs .video-container-v1 .player-wrap,
+  html.h5ve-bili-preload .video-container-v1 #playerWrap,
+  html.h5ve-bili-preload .video-container-v1 .player-wrap {
+    grid-column: 1 / -1 !important;
+    grid-row: 1 !important;
+    width: 100% !important;
+    height: 100vh !important;
+    min-height: 100vh !important;
+    max-height: 100vh !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    position: relative !important;
+    top: 0 !important;
+    left: 0 !important;
+    z-index: 10 !important;
+    background: #000 !important;
+  }
+  body.h5ve-bili-webfs .video-container-v1 #bilibili-player,
+  html.h5ve-bili-preload .video-container-v1 #bilibili-player {
+    position: relative !important;
+    inset: auto !important;
+    width: 100% !important;
+    height: 100% !important;
+    z-index: 10 !important;
+    background: #000 !important;
+  }
+  body.h5ve-bili-webfs .bpx-player-container:not([data-screen="full"]).bpx-state-no-cursor,
+  body.h5ve-bili-webfs .bpx-player-container:not([data-screen="full"]).bpx-state-no-cursor :is(.bpx-player-video-perch, .bpx-player-video-area, .bpx-player-video-wrap, video) {
+    cursor: auto !important;
+  }
+  body.h5ve-bili-webfs .right-container,
+  html.h5ve-bili-preload .right-container {
+    grid-column: 3 !important;
+    grid-row: 2 / span 24 !important;
+    width: 100% !important;
+    margin: 16px 0 0 0 !important;
+    padding: 0 !important;
+    position: relative !important;
+    top: auto !important;
+  }
+  body.h5ve-bili-webfs .right-container .right-container-inner,
+  html.h5ve-bili-preload .right-container .right-container-inner {
+    position: static !important;
+    top: auto !important;
+  }
+  body.h5ve-bili-webfs #viewbox_report,
+  html.h5ve-bili-preload #viewbox_report {
+    margin-top: 16px !important;
+    padding-top: 8px !important;
+    height: auto !important;
+  }
+  @media (max-width: 960px) {
+    body.h5ve-bili-webfs #mirror-vdcon.video-container-v1,
+    body.h5ve-bili-webfs .video-container-v1,
+    html.h5ve-bili-preload #mirror-vdcon.video-container-v1,
+    html.h5ve-bili-preload .video-container-v1 {
+      grid-template-columns: 16px minmax(0, 1fr) 16px !important;
+      column-gap: 0 !important;
+    }
+    body.h5ve-bili-webfs .left-container > :not(#playerWrap):not(.player-wrap),
+    html.h5ve-bili-preload .left-container > :not(#playerWrap):not(.player-wrap) {
+      grid-column: 2 !important;
+    }
+    body.h5ve-bili-webfs .right-container,
+    html.h5ve-bili-preload .right-container {
+      grid-column: 2 !important;
+      grid-row: auto !important;
+    }
+  }
   `;
-  const createBilibiliAdapter = ctx => {
+
+   const createBilibiliAdapter = ctx => {
     const isWatchPage = () => {
       if (String(ctx.host || '').startsWith('live.')) return false;
       const p = String(ctx.loc?.pathname || ctx.path || '');
       return WATCH_PATH_RE.test(p);
     };
 
+    // Centralize Bilibili screen-mode detection so wheel blocking, layout classes, auto-enter and
+    // isWebFullscreen() all agree. Native fullscreen can leave stale webscreen-fix/mode-webscreen
+    // markers behind, so it must win over the web-fullscreen DOM markers.
     const getBiliScreenMode = () => {
       const doc = ctx.doc;
       if (!doc) return 'normal';
@@ -388,7 +577,8 @@ const mod_adapters_bilibili = (() => {
       setup() {
         if (String(ctx.host || '').startsWith('live.')) ctx.mergeConfig({ isLive: true });
         const cleanups = [];
-
+        // Inject synchronously into documentElement before <body> parses so document-start never flashes
+        // even when GM_addStyle delegates through async extension IPC (e.g. Tampermonkey MV3).
         try {
           const doc = ctx.doc;
           if (doc?.documentElement && !doc.getElementById?.('h5ve-bili-style')) {
@@ -407,6 +597,7 @@ const mod_adapters_bilibili = (() => {
         let observedNodes = new WeakSet();
         let wasWebFs = false;
         let prevScreenMode = 'normal';
+        let syncWheelBlockers = () => {};
 
         const setPreload = on => {
           ctx.doc?.documentElement?.classList?.toggle('h5ve-bili-preload', !!on);
@@ -453,6 +644,7 @@ const mod_adapters_bilibili = (() => {
           const webOn = mode === 'web';
           const scrollOn = isScrollEnabled();
           const active = webOn && scrollOn;
+          syncWheelBlockers(active);
           if (webOn) {
             triggeredKey = pageKeyOf();
             setPreload(false);
@@ -461,7 +653,7 @@ const mod_adapters_bilibili = (() => {
           doc.documentElement?.classList?.toggle('h5ve-bili-webfs', active);
           doc.body?.classList?.toggle('h5ve-bili-webfs', active);
           if (active && !wasWebFs) {
-
+            // Returning from native fullscreen must preserve the user's scroll position.
             if (prevScreenMode !== 'native') {
               try { ctx.win?.scrollTo?.(0, 0); } catch {}
             }
@@ -491,7 +683,8 @@ const mod_adapters_bilibili = (() => {
           let lastClickAt = 0;
           const startAt = Date.now();
           const MAX_WAIT_MS = 4500;
-
+          // Bilibili's requestStatue is an async generator; leave plenty of margin after a click
+          // so slow cold-load frames never double-toggle Web -> Normal -> Web.
           const RETRY_GAP_MS = 500;
 
           const finish = (entered = false) => {
@@ -565,6 +758,9 @@ const mod_adapters_bilibili = (() => {
         syncWebFs();
         scheduleAutoEnter(false);
 
+        // Even when auto web fullscreen is disabled, body/.bpx-player-container may not exist yet at document-start
+        // (or may mount after a <bwp-video> / delayed player boot). Keep observing until mounted so manual web fullscreen
+        // receives the exact same layout/scroll/wheel optimizations.
         if (ctx.doc?.addEventListener) {
           const onDomReady = () => { if (!destroyed) syncWebFs(); };
           ctx.doc.addEventListener('DOMContentLoaded', onDomReady, { once: true });
@@ -603,23 +799,44 @@ const mod_adapters_bilibili = (() => {
 
         const onWheelBlock = ev => {
           if (destroyed || !isScrollEnabled() || !isBiliWebFs()) return;
-          if (ev?.target?.closest?.('.h5-enhanced-sidebar')) return;
+          // Web fullscreen scrolling should never change volume, including while the pointer is over the player.
           ev.stopImmediatePropagation?.();
           ev.stopPropagation?.();
         };
         const wheelOpts = { capture: true, passive: true };
-        for (const target of [ctx.win, ctx.doc]) {
-          if (!target?.addEventListener) continue;
-          for (const type of ['wheel', 'mousewheel', 'DOMMouseScroll']) {
-            try {
-              target.addEventListener(type, onWheelBlock, wheelOpts);
-              cleanups.push(() => { try { target.removeEventListener(type, onWheelBlock, wheelOpts); } catch {} });
-            } catch {}
+        const wheelBindings = [
+          [ctx.win, 'wheel'],
+          [ctx.doc, 'mousewheel'],
+          [ctx.doc, 'DOMMouseScroll']
+        ];
+        let wheelBlockersActive = false;
+        let attachedWheelBindings = [];
+        syncWheelBlockers = active => {
+          const shouldBeActive = !!active;
+          if (shouldBeActive === wheelBlockersActive) return;
+          wheelBlockersActive = shouldBeActive;
+          if (shouldBeActive) {
+            for (const [target, type] of wheelBindings) {
+              if (!target?.addEventListener) continue;
+              try {
+                target.addEventListener(type, onWheelBlock, wheelOpts);
+                attachedWheelBindings.push([target, type]);
+              } catch {}
+            }
+            return;
           }
-        }
+          for (const [target, type] of attachedWheelBindings) {
+            try { target.removeEventListener(type, onWheelBlock, wheelOpts); } catch {}
+          }
+          attachedWheelBindings = [];
+        };
+        // The standard wheel listener stays on window. Registering it on document alongside
+        // Bilibili's legacy mousewheel listeners suppresses those listeners in Edge.
+        syncWebFs();
 
         return () => {
           destroyed = true;
+          syncWheelBlockers(false);
           setPreload(false);
           stopAutoWatch();
           for (const fn of cleanups.splice(0)) {
@@ -641,7 +858,8 @@ const mod_adapters_cctv = (() => {
 
   const SHELL_SEL = '.flash,#myFlash,#myPlayer';
   const NATIVE_SEL = '.video-js, video[data-tm5-video]';
-  const createCctvAdapter = ctx => ({
+
+   const createCctvAdapter = ctx => ({
     id: 'cctv',
     match: () => /cntv\.cn|cctv\.com/.test(ctx.host) && !/^\/live\//.test(ctx.path),
     setup() {
@@ -726,7 +944,8 @@ const mod_adapters_cctv = (() => {
 const mod_core_player_detect = (() => {
   const { climbUp, closest, nodeMetaText } = mod_core_dom;
 
-  const BUILTIN_SHELL_SELECTOR = [
+  // Common HTML5 player shell selectors across mainstream open-source & commercial players.
+   const BUILTIN_SHELL_SELECTOR = [
     '.dplayer',
     '.art-video-player',
     '.video-js',
@@ -747,7 +966,8 @@ const mod_core_player_detect = (() => {
     '[data-player]'
   ].join(', ');
 
-  const GENERIC_PLAY_SELECTOR = [
+  // Generic visible big-play / start-play controls (excluding ad controls).
+   const GENERIC_PLAY_SELECTOR = [
     '.vjs-big-play-button',
     '.plyr__control--overlaid',
     '.fluid_initial_play',
@@ -760,6 +980,7 @@ const mod_core_player_detect = (() => {
     '.fp-ui'
   ].join(', ');
 
+  // Explicit ad-playing state classes / containers on mainstream players & ad SDKs.
   const AD_STATE_SEL = [
     '.ad-showing',
     '.ad-interrupting',
@@ -789,7 +1010,8 @@ const mod_core_player_detect = (() => {
     '[id*="skip_ad"]'
   ].join(', ');
 
-  const GESTURE_SURFACE_SELECTOR = [
+  // Video-surface gesture / blank click layers used by modern players (e.g. Vidstack, Youku).
+   const GESTURE_SURFACE_SELECTOR = [
     '[data-h5ve-surface]',
     'media-gesture',
     '.vds-gesture',
@@ -809,9 +1031,10 @@ const mod_core_player_detect = (() => {
     '.xg-video-container'
   ].join(', ');
 
+  // Token-bounded matching to avoid false positives on words like "header", "shadow", "ready", "load", "pad", "vds-blocker", "vds-poster".
   const AD_TOKEN_RE = /(?:^|[\s_:/-])(ads?|adv|advert(?:ising|isement)?|preroll|midroll|postroll|vast|vpaid|ima|exoclick|juicyads|trafficjunky|popunder|promo|sponsor(?:ed)?|commercial|dismiss|consent|agegate|paywall|captcha|verify|unmute|popup|modal|dialog)(?:$|[\s_:/-])/i;
   const AD_COMPOUND_RE = /(?:skip[-_]?ad|ad[-_]?skip|vast[-_]?skip|vast[-_]?blocker|ad[-_]?overlay|ad[-_]?container|ad[-_]?blocker|ad[-_]?click|ad[-_]?wrap|ad[-_]?layer|ad[-_]?banner|banner[-_]?ad|big[-_]?play|start[-_]?play|click[-_]?to[-_]?play|play[-_]?overlay|age[-_]?gate|close[-_]?ad)/i;
-
+  // Strict matcher for ad <video> containers so page-level decorative classes (e.g. "has-promo") never demote real videos.
   const AD_VIDEO_RE = /(?:^|[\s_:/-])(preroll|midroll|postroll|vast|vpaid|ima|ad[-_]?video|video[-_]?ad|ad[-_]?player|ad[-_]?container|ad[-_]?slot|commercial)(?:$|[\s_:/-])/i;
   const OVERLAY_ACTION_TEXT_RE = /skip|跳过|关闭广告|close\s*ad|continue|继续播放|点击播放|click\s*to\s*play|unmute|取消静音|进入播放|watch\s*now|广告|\bads?\b/i;
   const SHELL_NAME_RE = /(?:^|[\s_-])(player|video[-_]?box|video[-_]?wrap|video[-_]?wrapper|video[-_]?container|media[-_]?player|movie[-_]?player|embed[-_]?player|vjs|jwplayer|plyr|fluid|dplayer|xgplayer|artplayer|flowplayer|clappr)(?:$|[\s_-])/i;
@@ -822,7 +1045,8 @@ const mod_core_player_detect = (() => {
   const matchesSafe = (el, sel) => {
     try { return !!(el && el.nodeType === 1 && el.matches?.(sel)); } catch { return false; }
   };
-  const isElementRendered = (win, el, { ignoreOpacity = false } = {}) => {
+
+   const isElementRendered = (win, el, { ignoreOpacity = false } = {}) => {
     if (!el || el.nodeType !== 1 || el.isConnected === false || el.hidden) return false;
     try {
       const st = win?.getComputedStyle?.(el);
@@ -840,7 +1064,8 @@ const mod_core_player_detect = (() => {
     } catch {}
     return (Number(el.offsetWidth) || 0) > 1 && (Number(el.offsetHeight) || 0) > 1;
   };
-  const findVideoRenderCanvas = (win, video) => {
+
+   const findVideoRenderCanvas = (win, video) => {
     if (!video || video.nodeType !== 1) return null;
     const check = node => {
       if (!node || !isElementRendered(win, node)) return null;
@@ -862,14 +1087,16 @@ const mod_core_player_detect = (() => {
     }
     return null;
   };
-  const isClickableRendered = (win, el) => {
+
+   const isClickableRendered = (win, el) => {
     if (!isElementRendered(win, el)) return false;
     try {
       if (win?.getComputedStyle?.(el)?.pointerEvents === 'none') return false;
     } catch {}
     return true;
   };
-  const isVideoRendered = (win, doc, video) => {
+
+   const isVideoRendered = (win, doc, video) => {
     if (!video || video.isConnected === false) return false;
     if (doc?.pictureInPictureElement === video) return true;
     if (!isElementRendered(win, video)) {
@@ -877,7 +1104,7 @@ const mod_core_player_detect = (() => {
         return false;
       }
     }
-
+    // Also guard against hidden ancestor container (e.g. hidden ad/inactive wrapper)
     const stop = doc?.body || doc?.documentElement;
     for (let p = climbUp(video), d = 0; p && p !== stop && d < 5; p = climbUp(p), d++) {
       if (p.nodeType !== 1) continue;
@@ -888,7 +1115,8 @@ const mod_core_player_detect = (() => {
     }
     return true;
   };
-  const hasVideoSource = video => {
+
+   const hasVideoSource = video => {
     if (!video) return false;
     if (video.srcObject || video.srcConfig) return true;
     if (String(video.currentSrc || video.src || video._currentSrc || '').trim()) return true;
@@ -897,7 +1125,8 @@ const mod_core_player_detect = (() => {
     } catch {}
     return Number(video.readyState) > 0;
   };
-  const isAdNode = node => {
+
+   const isAdNode = node => {
     if (!node || node.nodeType !== 1) return false;
     if (matchesSafe(node, AD_STATE_SEL) || matchesSafe(node, SKIP_AD_SEL)) return true;
     const meta = splitCamel(nodeMetaText(node));
@@ -911,7 +1140,8 @@ const mod_core_player_detect = (() => {
     }
     return false;
   };
-  const isAdVideo = (video, doc) => {
+
+   const isAdVideo = (video, doc) => {
     if (!video) return false;
     const stop = doc?.body || doc?.documentElement;
     for (let n = video, d = 0; n && n !== stop && d < 5; n = climbUp(n), d++) {
@@ -922,7 +1152,8 @@ const mod_core_player_detect = (() => {
     }
     return false;
   };
-  const isAdShowing = (win, doc, video, shell) => {
+
+   const isAdShowing = (win, doc, video, shell) => {
     if (!video) return false;
     const stop = doc?.body || doc?.documentElement;
     for (let n = video, d = 0; n && n !== stop && d < 6; n = climbUp(n), d++) {
@@ -940,9 +1171,10 @@ const mod_core_player_detect = (() => {
   };
 
   const INLINE_TEXT_TAGS = /^(?:SPAN|B|STRONG|EM|I|SMALL|FONT|LABEL|P)$/;
-  const getDirectActionText = node => {
-    if (!node || node.nodeType !== 1) return '';
 
+   const getDirectActionText = node => {
+    if (!node || node.nodeType !== 1) return '';
+    // Only inspect leaf / inline-text nodes; never aggregate text from layout wrappers (e.g. media-video-layout).
     let text = '';
     for (const child of node.childNodes || []) {
       if (child.nodeType === 3) {
@@ -957,7 +1189,8 @@ const mod_core_player_detect = (() => {
     const trimmed = text.trim();
     return trimmed.length > 0 && trimmed.length <= 48 ? trimmed : '';
   };
-  const isOverlayInteractiveNode = (node, { win, video, shell } = {}) => {
+
+   const isOverlayInteractiveNode = (node, { win, video, shell } = {}) => {
     if (!node || node.nodeType !== 1) return false;
     if (node === video || node === shell) return false;
     if (matchesSafe(node, GESTURE_SURFACE_SELECTOR)) return false;
@@ -968,7 +1201,8 @@ const mod_core_player_detect = (() => {
     if (txt && OVERLAY_ACTION_TEXT_RE.test(txt)) return true;
     return false;
   };
-  const findBuiltInShell = video => {
+
+   const findBuiltInShell = video => {
     if (!video) return null;
     if (matchesSafe(video, '.dplayer-video')) {
       const dp = closest(video, '.dplayer');
@@ -982,7 +1216,8 @@ const mod_core_player_detect = (() => {
     }
     return closest(video, BUILTIN_SHELL_SELECTOR);
   };
-  const findSmartPlayerContainer = (ctx, video) => {
+
+   const findSmartPlayerContainer = (ctx, video) => {
     const body = ctx.doc.body || ctx.doc.documentElement;
     if (!video) return body;
     const builtIn = findBuiltInShell(video);
@@ -999,7 +1234,7 @@ const mod_core_player_detect = (() => {
       const pw = Number(p.clientWidth) || Number(p.offsetWidth) || 0;
       const ph = Number(p.clientHeight) || Number(p.offsetHeight) || 0;
       const tightFit = pw - w < 8 && ph - h < 8;
-
+      // Allow player wrapper that includes a standard bottom/top control bar (<= 96px extra) and carries player semantics.
       const namedWrapper = !matchesSafe(p, PAGE_CONTAINER_SEL) &&
         SHELL_NAME_RE.test(nodeMetaText(p)) &&
         pw <= w * 1.25 + 24 && ph <= h + 96 &&
@@ -1011,7 +1246,8 @@ const mod_core_player_detect = (() => {
     }
     return el || video;
   };
-  const findVisiblePlayTrigger = (win, shell, video) => {
+
+   const findVisiblePlayTrigger = (win, shell, video) => {
     if (!shell || !shell.querySelectorAll) return null;
     try {
       for (const el of shell.querySelectorAll(GENERIC_PLAY_SELECTOR)) {
@@ -1020,14 +1256,16 @@ const mod_core_player_detect = (() => {
     } catch {}
     return null;
   };
-  const canTakeOverLeftClick = (ev, session, win, doc) => {
+
+   const canTakeOverLeftClick = (ev, session, win, doc) => {
     const video = session?.video;
     if (!video) return false;
-
+    // Never hijack clicks while an ad / skip-ad layer is active.
     if (isAdShowing(win, doc, video, session.shell)) return false;
-
+    // If the video has no media source yet, the site likely initializes it on user click.
     if (!hasVideoSource(video)) return false;
-
+    // If the video has never started playing yet and the user clicked an overlay above it
+    // (e.g. poster, big play overlay, click-to-play / pre-roll blocker), pass through to site.
     const neverPlayed = video.paused && Number(video.currentTime || 0) === 0 && !(video.played && video.played.length > 0);
     if (neverPlayed && ev?.target && ev.target !== video) return false;
     return true;
@@ -1042,21 +1280,49 @@ const mod_player_fullscreen = (() => {
   const { findSmartPlayerContainer } = mod_core_player_detect;
 
   const FULLPAGE_CSS = `
-    .gm-fp-root,.gm-fp-body { overflow:hidden!important }
-    .gm-fp-body .gm-fp-zTop,.h5ve-fixed-ancestor { position:relative!important; z-index:2147483646!important; transform:none!important; contain:none!important; perspective:none!important; filter:none!important; backdrop-filter:none!important }
-    .h5ve-fixed-ancestor,.h5ve-fixed-root { overflow:visible!important; clip-path:none!important; mask:none!important; isolation:auto!important; transform:none!important; contain:none!important; perspective:none!important; filter:none!important; backdrop-filter:none!important }
-    .h5ve-fixed-ancestor { opacity:1!important }
-    .gm-fp-wrapper { display:block!important; position:fixed!important; top:var(--h5-fp-top,0px)!important; left:var(--h5-fp-left,0px)!important; right:auto!important; bottom:auto!important; width:var(--h5-fp-vw,100vw)!important; height:var(--h5-fp-vh,100vh)!important; min-width:var(--h5-fp-vw,100vw)!important; min-height:var(--h5-fp-vh,100vh)!important; max-width:var(--h5-fp-vw,100vw)!important; max-height:var(--h5-fp-vh,100vh)!important; padding:0!important; margin:0!important; background:#000!important; z-index:2147483646!important; overflow:hidden!important; transform:none!important; contain:none!important; aspect-ratio:auto!important; box-sizing:border-box!important; opacity:1!important; visibility:visible!important; pointer-events:auto!important }
-    .gm-fp-wrapper .gm-fp-innerBox,.gm-fp-wrapper .gm-fp-fillBox { width:100%!important; height:100%!important; min-width:0!important; min-height:0!important; max-width:100%!important; max-height:100%!important; margin:0!important; padding:0!important; aspect-ratio:auto!important; box-sizing:border-box!important; flex:1 1 auto!important }
-    .gm-fp-wrapper .gm-fp-absCover { position:absolute!important; inset:0!important }
-    .gm-fp-wrapper .gm-fp-absCover:not([data-h5-angle]) { transform:none!important }
-    .gm-fp-wrapper :is(video.gm-fp-innerBox,video.gm-fp-fillBox,canvas.gm-fp-fillBox,iframe.gm-fp-fillBox,embed.gm-fp-fillBox,object.gm-fp-fillBox) { object-fit:contain!important; background:#000!important }
+  .gm-fp-root, .gm-fp-body { overflow: hidden !important; }
+  .gm-fp-body .gm-fp-zTop, .h5ve-fixed-ancestor {
+    position: relative !important; z-index: 2147483646 !important;
+    transform: none !important; contain: none !important; perspective: none !important;
+    filter: none !important; backdrop-filter: none !important;
+  }
+  .h5ve-fixed-ancestor, .h5ve-fixed-root {
+    overflow: visible !important; clip-path: none !important; mask: none !important; isolation: auto !important;
+    transform: none !important; contain: none !important; perspective: none !important;
+    filter: none !important; backdrop-filter: none !important;
+  }
+  .h5ve-fixed-ancestor { opacity: 1 !important; }
+  .gm-fp-wrapper {
+    display: block !important; position: fixed !important;
+    top: var(--h5-fp-top, 0px) !important; left: var(--h5-fp-left, 0px) !important;
+    right: auto !important; bottom: auto !important;
+    width: var(--h5-fp-vw, 100vw) !important; height: var(--h5-fp-vh, 100vh) !important;
+    min-width: var(--h5-fp-vw, 100vw) !important; min-height: var(--h5-fp-vh, 100vh) !important;
+    max-width: var(--h5-fp-vw, 100vw) !important; max-height: var(--h5-fp-vh, 100vh) !important;
+    padding: 0 !important; margin: 0 !important; background: #000 !important;
+    z-index: 2147483646 !important; overflow: hidden !important;
+    transform: none !important; contain: none !important; aspect-ratio: auto !important;
+    box-sizing: border-box !important; opacity: 1 !important; visibility: visible !important; pointer-events: auto !important;
+  }
+  .gm-fp-wrapper .gm-fp-innerBox, .gm-fp-wrapper .gm-fp-fillBox {
+    width: 100% !important; height: 100% !important;
+    min-width: 0 !important; min-height: 0 !important;
+    max-width: 100% !important; max-height: 100% !important;
+    margin: 0 !important; padding: 0 !important;
+    aspect-ratio: auto !important; box-sizing: border-box !important; flex: 1 1 auto !important;
+  }
+  .gm-fp-wrapper .gm-fp-absCover { position: absolute !important; inset: 0 !important; }
+  .gm-fp-wrapper .gm-fp-absCover:not([data-h5-angle]) { transform: none !important; }
+  .gm-fp-wrapper :is(video.gm-fp-innerBox, video.gm-fp-fillBox, canvas.gm-fp-fillBox, iframe.gm-fp-fillBox, embed.gm-fp-fillBox, object.gm-fp-fillBox) {
+    object-fit: contain !important; background: #000 !important;
+  }
   `;
 
   const FILL_TAGS = /^(VIDEO|CANVAS|IFRAME|EMBED|OBJECT)$/;
   const FILL_NAMES = /video|player|movie|media|screen|stage|poster|canvas|wrapper|container|viewport|render|play|area|box/i;
   const styledDocs = new WeakSet();
-  class FullScreen {
+
+   class FullScreen {
     constructor(ctx, target, getVideo = null) {
       this.ctx = ctx;
       this.target = target;
@@ -1105,7 +1371,8 @@ const mod_player_fullscreen = (() => {
       return this.isFull() ? this.exit() : this.enter();
     }
   }
-  class FullPage {
+
+   class FullPage {
     constructor(ctx, container, getVideo, options = {}) {
       this.ctx = ctx;
       this.container = container;
@@ -1405,7 +1672,8 @@ const mod_adapters_douyin = (() => {
 
   const isXgPlayerObject = obj =>
     !!(obj && typeof obj === 'object' && 'videoConfig' in obj && 'video' in obj);
-  const createDouyinAdapter = ctx => {
+
+   const createDouyinAdapter = ctx => {
     const getRoots = session => {
       const roots = [];
       const add = r => { if (r && !roots.includes(r)) roots.push(r); };
@@ -1834,7 +2102,8 @@ const mod_core_config = (() => {
 
   const makeSpec = (key, def, min, max, step, dec, pos = true, posFb = true, fbKey = null) =>
     ({ key, def, min, max, step, dec, pos, posFb, fbKey });
-  const SPECS = Object.freeze({
+
+   const SPECS = Object.freeze({
     seekSeconds: makeSpec('seekSeconds', 5, 0.1, 3600, 0.1, 2),
     seekLargeSeconds: makeSpec('seekLargeSeconds', 20, 0.1, 3600, 0.1, 2),
     seekBackSeconds: makeSpec('seekBackSeconds', 5, 0.1, 3600, 0.1, 2, true, true, 'seekSeconds'),
@@ -1849,7 +2118,8 @@ const mod_core_config = (() => {
     longPressRate: makeSpec('longPressRate', 3, 0.5, 16, 0.1, 2),
     digitPercent: makeSpec('digitSeekPercents', 0, 0, 100, 1, 2, false, false)
   });
-  const DEFAULT_DIGIT_PERCENTS = Object.freeze(Array.from({ length: 10 }, (_, i) => i * 10));
+
+   const DEFAULT_DIGIT_PERCENTS = Object.freeze(Array.from({ length: 10 }, (_, i) => i * 10));
 
   const toNumber = value => {
     try {
@@ -1863,21 +2133,24 @@ const mod_core_config = (() => {
     const c = clamp(n, spec.min, spec.max);
     return spec.dec ? +c.toFixed(spec.dec) : Math.round(c);
   };
-  const normalizeSetting = (name, value, fallback) => {
+
+   const normalizeSetting = (name, value, fallback) => {
     const spec = SPECS[name];
     const fb = toNumber(fallback === undefined ? spec.def : fallback);
     const safeFb = Number.isFinite(fb) && (!spec.posFb || fb > 0) ? roundSpec(fb, spec) : spec.def;
     const num = toNumber(value);
     return Number.isFinite(num) && (!spec.pos || num > 0) ? roundSpec(num, spec) : safeFb;
   };
-  const readRaw = (storage, key, fallback = null) => {
+
+   const readRaw = (storage, key, fallback = null) => {
     try {
       return storage?.getValue?.(key, fallback);
     } catch {
       return fallback;
     }
   };
-  const writeRaw = (storage, key, value) => {
+
+   const writeRaw = (storage, key, value) => {
     if (typeof storage?.setValue !== 'function') return false;
     try {
       return storage.setValue(key, value) !== false;
@@ -1885,22 +2158,26 @@ const mod_core_config = (() => {
       return false;
     }
   };
-  const getSetting = (storage, name) => {
+
+   const getSetting = (storage, name) => {
     const spec = SPECS[name];
     const fb = spec.fbKey ? getSetting(storage, spec.fbKey) : spec.def;
     const raw = readRaw(storage, spec.key, null);
     return raw !== null && raw !== undefined && raw !== '' ? normalizeSetting(name, raw, fb) : fb;
   };
-  const setSetting = (storage, name, value) => {
+
+   const setSetting = (storage, name, value) => {
     const spec = SPECS[name];
     return writeRaw(storage, spec.key, normalizeSetting(name, value, spec.def));
   };
-  const isSettingCustomized = (storage, name) => {
+
+   const isSettingCustomized = (storage, name) => {
     const spec = SPECS[name];
     const raw = readRaw(storage, spec.key, null);
     return raw !== null && raw !== undefined && raw !== '' && normalizeSetting(name, raw, spec.def) !== spec.def;
   };
-  const normalizeDigitIndex = digit => {
+
+   const normalizeDigitIndex = digit => {
     if (typeof digit === 'number' && Number.isInteger(digit) && digit >= 0 && digit <= 9) return digit;
     if (typeof digit === 'string' && /^\d$/.test(digit)) return Number(digit);
     return null;
@@ -1917,7 +2194,8 @@ const mod_core_config = (() => {
       return value;
     }
   };
-  const normalizeDigitPercents = (value, fallback = DEFAULT_DIGIT_PERCENTS) => {
+
+   const normalizeDigitPercents = (value, fallback = DEFAULT_DIGIT_PERCENTS) => {
     const src = parseCollection(value);
     const fbSrc = parseCollection(fallback);
     const pick = (col, i) => (col && typeof col === 'object' ? col[i] : undefined);
@@ -1926,22 +2204,27 @@ const mod_core_config = (() => {
       return normalizeSetting('digitPercent', pick(src, i), fbVal);
     });
   };
-  const getDigitPercents = storage =>
+
+   const getDigitPercents = storage =>
     normalizeDigitPercents(readRaw(storage, SPECS.digitPercent.key, null), DEFAULT_DIGIT_PERCENTS);
-  const getDigitPercent = (storage, digit) => {
+
+   const getDigitPercent = (storage, digit) => {
     const idx = normalizeDigitIndex(digit);
     return idx === null ? null : getDigitPercents(storage)[idx];
   };
-  const setDigitPercents = (storage, values) =>
+
+   const setDigitPercents = (storage, values) =>
     writeRaw(storage, SPECS.digitPercent.key, normalizeDigitPercents(values, DEFAULT_DIGIT_PERCENTS));
-  const setDigitPercent = (storage, digit, value) => {
+
+   const setDigitPercent = (storage, digit, value) => {
     const idx = normalizeDigitIndex(digit);
     if (idx === null) return false;
     const list = getDigitPercents(storage);
     list[idx] = normalizeSetting('digitPercent', value, list[idx]);
     return setDigitPercents(storage, list);
   };
-  const isDigitPercentCustomized = (storage, digit) => {
+
+   const isDigitPercentCustomized = (storage, digit) => {
     const list = getDigitPercents(storage);
     const idx = normalizeDigitIndex(digit);
     if (idx !== null) return list[idx] !== DEFAULT_DIGIT_PERCENTS[idx];
@@ -2025,7 +2308,8 @@ const mod_adapters_iqiyi = (() => {
     const bar = closest(node, XPLAYER_VIDEO_OVERLAY_SEL);
     return !!(bar && !closest(bar, '#tvg'));
   };
-  const createIqiyiAdapter = ctx => {
+
+   const createIqiyiAdapter = ctx => {
     let syncingVol = false;
     let lastSyncedPct = -1;
 
@@ -2050,6 +2334,9 @@ const mod_adapters_iqiyi = (() => {
       const targetMuted = typeof muted === 'boolean' ? muted : (unmute ? false : !!v.muted);
       syncIqiyiStorage(ctx, targetVol, explicitAction ? targetMuted : undefined);
 
+      // Avoid poking React playerCtrl before user activation or while muted without explicit unmute,
+      // because iQIYI's playerCtrl.setVolume(n > 0) internally unmutes the video and triggers Chrome
+      // autoplay NotAllowedError (which pauses playback on cold page load).
       if (!explicitAction && !activated) return;
 
       const xCtx = getXCtx();
@@ -2375,25 +2662,45 @@ const mod_player_mp4_capture = (() => {
       headers,
       responseType: 'arraybuffer',
       timeout: timeoutMs,
-      onload: resp => {
+      onload: async resp => {
         const status = Number(resp?.status) || 0;
         if (status && (status < 200 || status >= 400)) {
           return finish(Object.assign(new Error(`HTTP ${status}`), { status }));
         }
         const raw = resp?.response;
-        const bytes = raw instanceof ArrayBuffer
-          ? new Uint8Array(raw)
-          : (ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : null);
+        let rawBuffer = raw;
+        if (raw && typeof raw.arrayBuffer === 'function' && !(raw instanceof ArrayBuffer) && !ArrayBuffer.isView(raw)) {
+          try { rawBuffer = await raw.arrayBuffer(); }
+          catch (err) { return finish(err instanceof Error ? err : new Error('Invalid range response')); }
+        }
+        let bytes = rawBuffer instanceof ArrayBuffer
+          ? new Uint8Array(rawBuffer)
+          : (ArrayBuffer.isView(rawBuffer) ? new Uint8Array(rawBuffer.buffer, rawBuffer.byteOffset, rawBuffer.byteLength) : null);
         if (!bytes) return finish(new Error('Empty range response'));
         const cr = parseContentRange(resp?.responseHeaders);
-        const total = cr?.total ?? (status === 200 ? (parseContentLength(resp?.responseHeaders) ?? bytes.length) : null);
-        finish(null, { bytes, total, status, rangeStart: cr ? cr.start : 0 });
+        const contentLength = parseContentLength(resp?.responseHeaders);
+        let total = cr?.total ?? (status === 200 ? (contentLength ?? bytes.length) : null);
+        let rangeStart = cr?.start ?? 0;
+        if (!cr && status === 200 && start > 0) {
+          const requestedLength = end - start + 1;
+          if (bytes.length >= end + 1) {
+            bytes = bytes.subarray(start, end + 1);
+            rangeStart = start;
+          } else if (bytes.length === requestedLength) {
+            // Some fetch/XHR shims return the requested slice with a 200 status
+            // and omit Content-Range. Preserve its requested origin.
+            rangeStart = start;
+            total = contentLength === bytes.length ? null : (total ?? start + bytes.length);
+          }
+        }
+        finish(null, { bytes, total, status, rangeStart });
       },
       onerror: err => finish(err instanceof Error ? err : new Error('XHR range failed')),
       ontimeout: () => finish(new Error('XHR range timeout'))
     });
   });
-  const xhrRange = async (ctx, url, start, end, timeoutMs = XHR_TIMEOUT_MS) => {
+
+   const xhrRange = async (ctx, url, start, end, timeoutMs = XHR_TIMEOUT_MS) => {
     try {
       return await doXhrRange(ctx, url, start, end, timeoutMs, false);
     } catch (err) {
@@ -2403,7 +2710,8 @@ const mod_player_mp4_capture = (() => {
       throw err;
     }
   };
-  const xhrBlob = (ctx, url, timeoutMs = XHR_TIMEOUT_MS) => new Promise((resolve, reject) => {
+
+   const xhrBlob = (ctx, url, timeoutMs = XHR_TIMEOUT_MS) => new Promise((resolve, reject) => {
     if (typeof ctx?.GM?.xhr !== 'function') return reject(new Error('GM_xmlhttpRequest unavailable'));
     let settled = false;
     const finish = (err, res) => {
@@ -2512,6 +2820,7 @@ const mod_player_mp4_capture = (() => {
       pos += boxSize;
     }
 
+    // Fallback for trailing moov when an earlier mdat had size=0 or unexpected layout
     if (totalSize !== null && totalSize > INITIAL_PROBE_BYTES) {
       const tailStart = Math.max(0, totalSize - Math.min(totalSize, 8 * 1024 * 1024));
       const tail = await xhrRange(ctx, url, tailStart, totalSize - 1);
@@ -2553,7 +2862,7 @@ const mod_player_mp4_capture = (() => {
     const tierFlag = (body[1] >> 5) & 0x01;
     const profileIdc = body[1] & 0x1f;
     const compat = ((body[2] << 24) | (body[3] << 16) | (body[4] << 8) | body[5]) >>> 0;
-
+    // Reverse 32 bits of profile_compatibility_flags for RFC 6381 hex representation
     let rev = 0;
     for (let i = 0; i < 32; i++) rev = (rev << 1) | ((compat >>> i) & 1);
     rev = rev >>> 0;
@@ -2624,7 +2933,8 @@ const mod_player_mp4_capture = (() => {
 
     return null;
   };
-  const parseMp4Moov = moovBytes => {
+
+   const parseMp4Moov = moovBytes => {
     const view = new DataView(moovBytes.buffer, moovBytes.byteOffset, moovBytes.byteLength);
     const root = iterBoxes(moovBytes, view, 0, moovBytes.length)[0];
     if (!root || root.type !== 'moov') return null;
@@ -2686,12 +2996,14 @@ const mod_player_mp4_capture = (() => {
       const co64Box = findBox(moovBytes, view, stbl.bodyStart, stbl.end, 'co64');
       if (!sttsBox || !stszBox || !stscBox || (!stcoBox && !co64Box)) continue;
 
+      // stts
       const sttsCount = view.getUint32(sttsBox.bodyStart + 4);
       const stts = [];
       for (let i = 0, p = sttsBox.bodyStart + 8; i < sttsCount && p + 8 <= sttsBox.end; i++, p += 8) {
         stts.push({ count: view.getUint32(p), delta: view.getUint32(p + 4) });
       }
 
+      // ctts (optional)
       const cttsBox = findBox(moovBytes, view, stbl.bodyStart, stbl.end, 'ctts');
       const ctts = [];
       if (cttsBox && cttsBox.end - cttsBox.bodyStart >= 8) {
@@ -2705,6 +3017,7 @@ const mod_player_mp4_capture = (() => {
         }
       }
 
+      // stss (optional; absent means all samples are sync)
       const stssBox = findBox(moovBytes, view, stbl.bodyStart, stbl.end, 'stss');
       let syncSamples = null;
       if (stssBox && stssBox.end - stssBox.bodyStart >= 8) {
@@ -2715,6 +3028,7 @@ const mod_player_mp4_capture = (() => {
         }
       }
 
+      // stsz
       const fixedSize = view.getUint32(stszBox.bodyStart + 4);
       const sampleCount = view.getUint32(stszBox.bodyStart + 8);
       if (!sampleCount) continue;
@@ -2727,6 +3041,7 @@ const mod_player_mp4_capture = (() => {
         }
       }
 
+      // stsc
       const scCount = view.getUint32(stscBox.bodyStart + 4);
       const stsc = [];
       for (let i = 0, p = stscBox.bodyStart + 8; i < scCount && p + 12 <= stscBox.end; i++, p += 12) {
@@ -2734,6 +3049,7 @@ const mod_player_mp4_capture = (() => {
       }
       if (!stsc.length) continue;
 
+      // stco / co64
       let chunkOffsets;
       if (co64Box) {
         const n = Math.min(view.getUint32(co64Box.bodyStart + 4), Math.floor((co64Box.end - co64Box.bodyStart - 8) / 8));
@@ -2803,7 +3119,7 @@ const mod_player_mp4_capture = (() => {
 
   const computeSampleTimings = (track, fromIdx, toIdx) => {
     const out = new Array(toIdx - fromIdx + 1);
-
+    // 1. DTS & delta via stts
     let idx = 0;
     let dts = 0;
     for (const run of track.stts) {
@@ -2824,7 +3140,7 @@ const mod_player_mp4_capture = (() => {
       idx = runEnd;
       if (idx > toIdx) break;
     }
-
+    // 2. CTS offset via ctts
     if (track.ctts.length) {
       let ci = 0;
       for (const run of track.ctts) {
@@ -2877,7 +3193,8 @@ const mod_player_mp4_capture = (() => {
     }
     return result;
   };
-  const buildSamplePlan = (track, targetSec) => {
+
+   const buildSamplePlan = (track, targetSec) => {
     const sec = Math.max(0, Number(targetSec) || 0);
     const movieSec = Math.max(0, sec - track.editDelayTicks / track.timescale);
     const targetTick = Math.round(movieSec * track.timescale) + track.editMediaTime;
@@ -3018,7 +3335,8 @@ const mod_player_mp4_capture = (() => {
       try { urlApi.revokeObjectURL?.(objUrl); } catch {}
     }
   };
-  const captureViaGmXhr = async (ctx, video, src, userAngle, drawAndExport) => {
+
+   const captureViaGmXhr = async (ctx, video, src, userAngle, drawAndExport) => {
     if (typeof ctx?.GM?.xhr !== 'function') throw new Error('GM_xmlhttpRequest unavailable');
     const targetTime = Number(video?.currentTime) || 0;
 
@@ -3102,7 +3420,8 @@ const mod_player_screenshot = (() => {
       .replace(/\s+/g, '_')
       .replace(/^_+|_+$/g, '')
       .slice(0, 40);
-  const buildScreenshotFilename = (doc, video) => {
+
+   const buildScreenshotFilename = (doc, video) => {
     const title = sanitizeFilenamePart(doc?.title);
     const sec = Number(video?.currentTime);
     const stamp = Number.isFinite(sec) && sec >= 0
@@ -3158,7 +3477,8 @@ const mod_player_screenshot = (() => {
     }
     return best;
   };
-  const drawToCanvas = (doc, source, width, height, angle = 0) => {
+
+   const drawToCanvas = (doc, source, width, height, angle = 0) => {
     const canvas = doc.createElement('canvas');
     const norm = (((Math.round(Number(angle) / 90) * 90) % 360) + 360) % 360;
     const quarter = norm === 90 || norm === 270;
@@ -3177,7 +3497,8 @@ const mod_player_screenshot = (() => {
     }
     return canvas;
   };
-  const exportCanvas = canvas => new Promise((resolve, reject) => {
+
+   const exportCanvas = canvas => new Promise((resolve, reject) => {
     let settled = false;
     const finish = (err, res) => {
       if (settled) return;
@@ -3275,7 +3596,8 @@ const mod_player_screenshot = (() => {
     probe.src = src;
     try { probe.load?.(); } catch {}
   });
-  const triggerAnchorDownload = (doc, win, href, filename, { revoke = false } = {}) => {
+
+   const triggerAnchorDownload = (doc, win, href, filename, { revoke = false } = {}) => {
     const a = doc.createElement('a');
     a.onclick = ev => ev.stopPropagation();
     a.href = href;
@@ -3347,7 +3669,8 @@ const mod_player_screenshot = (() => {
     const canvas = drawToCanvas(doc, source, width, height, angle);
     return await exportCanvas(canvas);
   };
-  const captureVideoScreenshot = async session => {
+
+   const captureVideoScreenshot = async session => {
     const video = session?.video;
     const ctx = session?.ctx;
     if (!video || !ctx) return false;
@@ -3382,12 +3705,14 @@ const mod_player_screenshot = (() => {
       let exported = null;
       let lastErr = null;
 
+      // Stage 1: Direct 2D canvas draw & export
       try {
         exported = await drawAndExport(ctx.doc, source, dims.width, dims.height, angle);
       } catch (err) {
         lastErr = err;
       }
 
+      // Stage 2: ImageBitmap fallback for non-CORS draw issues (e.g. hardware surface quirks)
       if (!exported && !isSecurityError(lastErr) && typeof ctx.win?.createImageBitmap === 'function') {
         try {
           const bmp = await ctx.win.createImageBitmap(source);
@@ -3401,6 +3726,7 @@ const mod_player_screenshot = (() => {
         }
       }
 
+      // Stage 3: Tainted cross-origin video -> retry via anonymous CORS probe <video>
       if (!exported && source === video && isSecurityError(lastErr)) {
         try {
           exported = await captureViaCorsProbe(ctx, video, angle);
@@ -3409,6 +3735,8 @@ const mod_player_screenshot = (() => {
         }
       }
 
+      // Stage 4: Cross-origin media without CORS headers -> bypass CORS via GM_xmlhttpRequest
+      // (Range + WebCodecs VideoDecoder for MP4s of any size, or small-blob decode fallback).
       if (!exported && source === video && isSecurityError(lastErr)) {
         const src = resolveMediaSrc(video);
         if (isHttpUrl(src) && typeof ctx.GM?.xhr === 'function') {
@@ -3468,17 +3796,33 @@ const mod_adapters_tencent = (() => {
   const PIP_FRAME_INTERVAL_MS = 33;
 
   const TENCENT_CSS = `
-    #magicdanmaku-iframe-wrapper { pointer-events:none!important; background:transparent!important }
-    #player-component.gm-fp-wrapper,#main-player.gm-fp-wrapper { width:100vw!important; height:100vh!important; overflow:hidden!important }
-    .gm-fp-wrapper .txp_videos_container,.gm-fp-wrapper fake-iframe-video,.gm-fp-wrapper fake-frame-video { width:100%!important; height:100%!important }
+  #magicdanmaku-iframe-wrapper {
+    pointer-events: none !important;
+    background: transparent !important;
+  }
+  #player-component.gm-fp-wrapper,
+  #main-player.gm-fp-wrapper {
+    width: 100vw !important;
+    height: 100vh !important;
+    overflow: hidden !important;
+  }
+  .gm-fp-wrapper .txp_videos_container,
+  .gm-fp-wrapper fake-iframe-video,
+  .gm-fp-wrapper fake-frame-video {
+    width: 100% !important;
+    height: 100% !important;
+  }
   `;
 
+  // Tencent GainEffector maps volumeGain in [0, 2] to dB = 10 * volumeGain (multiplier = 10^(volumeGain / 2)):
+  // 0 => 0 dB (1.0x), 1 => +10 dB (~3.16x), 2 => +20 dB (10.0x).
   const linearToTencentGain = linear => {
     const num = Number(linear);
     if (!Number.isFinite(num) || num <= 1.001) return 0;
     return clamp(+(2 * Math.log10(num)).toFixed(3), 0, 2);
   };
-  const isTencentFakeMedia = video =>
+
+   const isTencentFakeMedia = video =>
     FAKE_MEDIA_RE.test(String(video?.tagName || ''));
 
   const isThumbplayerFrame = ctx =>
@@ -3592,6 +3936,7 @@ const mod_adapters_tencent = (() => {
     const direct = await exportSource(canvas, canvas.width, canvas.height).catch(() => null);
     if (direct) return direct;
 
+    // Fallback for WebGL contexts created with preserveDrawingBuffer: false while playing
     if (typeof canvas.captureStream === 'function') {
       const stream = canvas.captureStream(30);
       const track = stream?.getVideoTracks?.()?.[0];
@@ -3643,6 +3988,7 @@ const mod_adapters_tencent = (() => {
     const cleanups = [];
     const win = ctx.win;
 
+    // Ensure Tencent WASM WebGL canvas preserves its frame buffer so screenshots and PiP work even when paused.
     try {
       const proto = win?.HTMLCanvasElement?.prototype;
       const desc = proto && Object.getOwnPropertyDescriptor(proto, 'getContext');
@@ -3781,7 +4127,8 @@ const mod_adapters_tencent = (() => {
     });
     return () => { for (const fn of cleanups.splice(0)) { try { fn(); } catch {} } };
   };
-  const createTencentAdapter = ctx => {
+
+   const createTencentAdapter = ctx => {
     const pipState = new WeakMap();
     let activeDocPip = null;
 
@@ -3891,6 +4238,7 @@ const mod_adapters_tencent = (() => {
       const height = Math.round(clamp(width * (vh / Math.max(1, vw)), 220, 480));
       const targetWin = getFakeIframeWindow(v, ctx.doc);
 
+      // Call requestWindow synchronously inside keydown/click handler to keep user activation.
       let winPromise;
       try {
         winPromise = reqWin.call(ctx.win.documentPictureInPicture, { width, height });
@@ -4018,6 +4366,7 @@ const mod_adapters_tencent = (() => {
         const angle = Number(session.getRotation?.()) || 0;
         let dataUrl = null;
 
+        // 1. Direct fake-iframe-video capture API when explicitly enabled by the page config
         const capType = v.getAttribute?.('capturetype') || v._config?.captureType;
         if (typeof v.captureVideo === 'function' && (capType === 'dataUrl' || capType === 'imageData')) {
           try {
@@ -4041,6 +4390,7 @@ const mod_adapters_tencent = (() => {
           } catch {}
         }
 
+        // 2. Capture live frame directly from the thumbplayer WASM iframe canvas
         if (!dataUrl) {
           dataUrl = await requestIframeCapture(v, angle);
         }
@@ -4175,18 +4525,19 @@ const mod_adapters_tencent = (() => {
 // === core/keys.js ===
 const mod_core_keys = (() => {
   const SHIFT_MASK = 1024;
-  const CTRL_MASK = 2048;
-  const ALT_MASK = 4096;
-  const META_MASK = 8192;
-  const HOLD_DELAY = 250;
-  const MOUSE_OFFSET = 65536;
-  const MOUSE_BUTTON_MAX = 4;
-  const MOUSE_DBL_OFFSET = 65568;
-  const MOUSE_DBL_BUTTON_MAX = 0;
-  const MAX_KEY_ID = MOUSE_DBL_OFFSET + MOUSE_DBL_BUTTON_MAX + 1;
-  const MAX_KB_KEY_ID = SHIFT_MASK + CTRL_MASK + ALT_MASK + META_MASK + SHIFT_MASK;
-  const MODIFIER_CODES = new Set([16, 17, 18, 91, 92, 224]);
+   const CTRL_MASK = 2048;
+   const ALT_MASK = 4096;
+   const META_MASK = 8192;
+   const HOLD_DELAY = 250;
+   const MOUSE_OFFSET = 65536;
+   const MOUSE_BUTTON_MAX = 4;
+   const MOUSE_DBL_OFFSET = 65568;
+   const MOUSE_DBL_BUTTON_MAX = 0;
+   const MAX_KEY_ID = MOUSE_DBL_OFFSET + MOUSE_DBL_BUTTON_MAX + 1;
+   const MAX_KB_KEY_ID = SHIFT_MASK + CTRL_MASK + ALT_MASK + META_MASK + SHIFT_MASK;
+   const MODIFIER_CODES = new Set([16, 17, 18, 91, 92, 224]);
 
+  // [keyCode, label, event.key aliases, event.code aliases]
   const KEY_SPECS = [
     [6, 'Help', ['Help'], ['Help']],
     [8, 'Backspace', ['Backspace'], ['Backspace']],
@@ -4264,28 +4615,35 @@ const mod_core_keys = (() => {
     zh: ['双击鼠标左键'],
     en: ['Double-Click Left']
   };
-  const normalizeMouseButton = value => {
+
+   const normalizeMouseButton = value => {
     const n = Number(value);
     return Number.isInteger(n) && n >= 0 && n <= MOUSE_BUTTON_MAX ? n : null;
   };
-  const mouseKeyId = button => {
+
+   const mouseKeyId = button => {
     const n = normalizeMouseButton(button);
     return n === null ? null : MOUSE_OFFSET + n;
   };
-  const mouseDblKeyId = (button = 0) => {
+
+   const mouseDblKeyId = (button = 0) => {
     const n = Number(button);
     return Number.isInteger(n) && n >= 0 && n <= MOUSE_DBL_BUTTON_MAX ? MOUSE_DBL_OFFSET + n : null;
   };
-  const isMouseKey = key => {
+
+   const isMouseKey = key => {
     const n = Number(key);
     return Number.isInteger(n) && n >= MOUSE_OFFSET && n <= MOUSE_OFFSET + MOUSE_BUTTON_MAX;
   };
-  const isMouseDblKey = key => {
+
+   const isMouseDblKey = key => {
     const n = Number(key);
     return Number.isInteger(n) && n >= MOUSE_DBL_OFFSET && n <= MOUSE_DBL_OFFSET + MOUSE_DBL_BUTTON_MAX;
   };
-  const getMouseButton = key => (isMouseKey(key) ? Number(key) - MOUSE_OFFSET : null);
-  const normalizeKey = key => {
+
+   const getMouseButton = key => (isMouseKey(key) ? Number(key) - MOUSE_OFFSET : null);
+
+   const normalizeKey = key => {
     if (typeof key !== 'number' && typeof key !== 'string') return null;
     const n = Number(key);
     if (!Number.isInteger(n) || n <= 0 || n >= MAX_KEY_ID) return null;
@@ -4300,7 +4658,8 @@ const mod_core_keys = (() => {
     const n = Number(v);
     return Number.isFinite(n) && n > 0 ? n : 0;
   };
-  const getKeyCode = event => {
+
+   const getKeyCode = event => {
     if (!event) return 0;
     const legacy = posNum(event.keyCode) || posNum(event.which) || posNum(event.charCode);
     if (legacy) return legacy;
@@ -4311,7 +4670,8 @@ const mod_core_keys = (() => {
     if (event.key && event.key.length === 1) return event.key.toUpperCase().charCodeAt(0);
     return 0;
   };
-  const keyId = event => {
+
+   const keyId = event => {
     if (!event) return 0;
     if (event.h5veMouse === true) return mouseKeyId(event.button) || 0;
     if (Number.isInteger(event.h5veKeyId)) return normalizeKey(event.h5veKeyId) || 0;
@@ -4323,7 +4683,8 @@ const mod_core_keys = (() => {
       (event.altKey ? ALT_MASK : 0) +
       (event.metaKey ? META_MASK : 0);
   };
-  const getKeyLabel = (code, lang = 'zh') => {
+
+   const getKeyLabel = (code, lang = 'zh') => {
     const n = Number(code);
     if (!Number.isInteger(n) || n <= 0) return '';
     if (isMouseDblKey(n)) {
@@ -4341,7 +4702,8 @@ const mod_core_keys = (() => {
     if (n >= 96 && n <= 105) return `Num${n - 96}`;
     return `Key ${n}`;
   };
-  const formatKey = (key, lang = 'zh') => {
+
+   const formatKey = (key, lang = 'zh') => {
     const n = normalizeKey(key);
     if (n === null) return '';
     if (isMouseKey(n) || isMouseDblKey(n)) return getKeyLabel(n, lang);
@@ -4353,13 +4715,15 @@ const mod_core_keys = (() => {
     const label = getKeyLabel(n % SHIFT_MASK, lang);
     return mods.length ? `${mods.join(' + ')} + ${label}` : label;
   };
-  const getDigitKeyIndex = event => {
+
+   const getDigitKeyIndex = event => {
     const code = getKeyCode(event);
     if (code >= 48 && code <= 57) return code - 48;
     if (code >= 96 && code <= 105) return code - 96;
     return null;
   };
-  const isModifierOnly = (event, code = getKeyCode(event)) =>
+
+   const isModifierOnly = (event, code = getKeyCode(event)) =>
     MODIFIER_CODES.has(code) || /^(Shift|Control|Alt|Meta)$/i.test(String(event?.key || ''));
 
   return { SHIFT_MASK, CTRL_MASK, ALT_MASK, META_MASK, HOLD_DELAY, mouseKeyId, mouseDblKeyId, isMouseDblKey, normalizeKey, getKeyCode, keyId, formatKey, getDigitKeyIndex, isModifierOnly };
@@ -4460,7 +4824,8 @@ const mod_adapters_tiktok = (() => {
     }
     return null;
   };
-  const createTiktokAdapter = ctx => {
+
+   const createTiktokAdapter = ctx => {
     const cinemaState = new WeakMap();
     const markerSeen = new WeakSet();
 
@@ -5055,7 +5420,8 @@ const mod_adapters_x_twitter = (() => {
 
   const SHELL_SEL = '[data-testid="videoPlayer"], [data-testid="videoComponent"], [data-testid="videoPlayerPreview"]';
   const GUARDED = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'auxclick', 'click'];
-  const createXAdapter = ctx => {
+
+   const createXAdapter = ctx => {
     const findShell = video => closest(video, SHELL_SEL) || FullPage.getPlayerContainer(ctx, video);
 
     const toggleWebFullscreen = session => {
@@ -5203,7 +5569,8 @@ const mod_adapters_youku = (() => {
     }
     return null;
   };
-  const createYoukuAdapter = ctx => {
+
+   const createYoukuAdapter = ctx => {
     let syncingVol = false;
     let syncingRate = false;
 
@@ -5454,33 +5821,83 @@ const mod_adapters_youtube = (() => {
   const { closest, doClick, polling } = mod_core_dom;
 
   const YT_AUTO_WEBFS_KEY = 'autoYoutubeWebFullscreen';
-  const YT_SCROLL_WEBFS_KEY = 'youtubeWebFullscreenScroll';
+   const YT_SCROLL_WEBFS_KEY = 'youtubeWebFullscreenScroll';
   const WATCH_PATH_RE = /^\/(?:watch|live)(?:\/|$)/i;
   const SPEED_MENU_LABEL_RE = /^(?:播放速度|倍速|Playback speed|Speed|再生速度|재생 속도|Velocidad|Vitesse|Geschwindigkeit|Velocità|Скорость)$/i;
   const NORMAL_SPEED_TEXT_RE = /^(?:正常|Normal|通常|일반)$/i;
 
   const YT_CSS = `
-    html.h5ve-yt-scroll,html.h5ve-yt-preload { overflow-x:clip!important; overflow-y:auto!important }
-    :is(body.gm-fp-body,html.h5ve-yt-preload) :is(.efyt-control-bar,.efyt-control-bar-tooltip,efyt-backdrop) { display:none!important; opacity:0!important; visibility:hidden!important; pointer-events:none!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(#frosted-glass,#skip-navigation) { display:none!important; opacity:0!important; visibility:hidden!important; pointer-events:none!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) ytd-app[player-fullscreen] #masthead-container { display:none!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) ytd-app:not([player-fullscreen]) #masthead-container { position:absolute!important; top:100vh!important; left:0!important; right:0!important; width:100%!important; z-index:2020!important; transform:none!important; opacity:1!important; visibility:visible!important; pointer-events:auto!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(#page-manager,ytd-app) { margin-top:0!important; padding-top:0!important; top:0!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-app,#page-manager,ytd-watch-flexy,ytd-watch-grid,#player-theater-container,#full-bleed-container,#player-full-bleed-container) { contain:none!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-watch-flexy,ytd-watch-grid)[theater] { --ytd-watch-flexy-space-below-player:0px!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container,#full-bleed-container),ytd-watch-grid[theater] #player-full-bleed-container) { position:relative!important; top:0!important; left:0!important; width:100%!important; height:100vh!important; max-height:100vh!important; min-height:100vh!important; z-index:10!important; background:#000!important; margin:0 0 var(--ytd-masthead-height,var(--ytd-toolbar-height,56px)) 0!important; padding:0!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) ytd-watch-flexy[theater] #full-bleed-container>#player-full-bleed-container { width:auto!important; flex:1 1 0%!important; min-width:0!important }
-    body.gm-fp-body:not(.h5ve-yt-scroll) :is(#masthead-container,ytd-masthead,#secondary,#below,ytd-playlist-panel-renderer,#comments,#panels) { display:none!important; opacity:0!important; visibility:hidden!important; pointer-events:none!important }
-    body.gm-fp-body:not(.h5ve-yt-scroll) :is(#page-manager,ytd-app,#columns,#primary) { margin:0!important; padding:0!important; top:0!important }
-    body.gm-fp-body:not(.h5ve-yt-scroll) :is(ytd-app,#page-manager,ytd-watch-flexy,ytd-watch-grid,#player-theater-container,#full-bleed-container,#player-full-bleed-container) { contain:none!important; transform:none!important; perspective:none!important; filter:none!important; backdrop-filter:none!important }
-    body.gm-fp-body:not(.h5ve-yt-scroll) :is(ytd-watch-flexy,ytd-watch-grid)[theater] { --ytd-watch-flexy-player-height:100vh!important; --ytd-watch-flexy-max-player-height:100vh!important; --ytd-watch-flexy-min-player-height:100vh!important; --ytd-watch-flexy-player-width:100vw!important; --ytd-watch-flexy-space-below-player:0px!important }
-    body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container,#full-bleed-container,ytd-watch-grid #player-full-bleed-container) { position:fixed!important; top:0!important; left:0!important; width:100vw!important; height:100vh!important; max-height:100vh!important; min-height:100vh!important; z-index:2147483644!important; background:#000!important; margin:0!important; padding:0!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container,#full-bleed-container),ytd-watch-grid[theater] #player-full-bleed-container) :is(#player-full-bleed-container,#player-container-outer,#player-container-inner,#player-container,#container,#ytd-player,#player,#movie_player,.html5-video-player,.html5-video-container),body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container,#full-bleed-container,ytd-watch-grid #player-full-bleed-container) :is(#player-full-bleed-container,#player-container-outer,#player-container-inner,#player-container,#container,#ytd-player,#player,#movie_player,.html5-video-player,.html5-video-container) { width:100%!important; height:100%!important; min-height:100%!important; max-height:100%!important; padding:0!important; margin:0!important; top:0!important; left:0!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container,#full-bleed-container),ytd-watch-grid[theater] #player-full-bleed-container) #movie_player :is(video.html5-main-video,.ytp-iv-video-content),body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container,#full-bleed-container,ytd-watch-grid #player-full-bleed-container) #movie_player :is(video.html5-main-video,.ytp-iv-video-content) { width:100%!important; height:100%!important; max-width:100%!important; max-height:100%!important; min-width:0!important; min-height:0!important; top:0!important; left:0!important; object-fit:contain!important }
-    :is(body.gm-fp-body.h5ve-yt-scroll,html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container,#full-bleed-container),ytd-watch-grid[theater] #player-full-bleed-container) #movie_player video.html5-main-video:not([data-h5-angle]),body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container,#full-bleed-container,ytd-watch-grid #player-full-bleed-container) #movie_player video.html5-main-video:not([data-h5-angle]) { transform:none!important }
-    body.gm-fp-body :is(.ytp-chrome-bottom,.ytp-chrome-top) { width:calc(100% - 24px)!important; left:12px!important }
+  html.h5ve-yt-scroll,
+  html.h5ve-yt-preload {
+    overflow-x: clip !important;
+    overflow-y: auto !important;
+  }
+  :is(body.gm-fp-body, html.h5ve-yt-preload) :is(.efyt-control-bar, .efyt-control-bar-tooltip, efyt-backdrop) {
+    display: none !important; opacity: 0 !important; visibility: hidden !important; pointer-events: none !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) :is(#frosted-glass, #skip-navigation) {
+    display: none !important; opacity: 0 !important; visibility: hidden !important; pointer-events: none !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) ytd-app[player-fullscreen] #masthead-container {
+    display: none !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) ytd-app:not([player-fullscreen]) #masthead-container {
+    position: absolute !important; top: 100vh !important; left: 0 !important; right: 0 !important;
+    width: 100% !important; z-index: 2020 !important; transform: none !important; opacity: 1 !important;
+    visibility: visible !important; pointer-events: auto !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) :is(#page-manager, ytd-app) {
+    margin-top: 0 !important; padding-top: 0 !important; top: 0 !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) :is(ytd-app, #page-manager, ytd-watch-flexy, ytd-watch-grid, #player-theater-container, #full-bleed-container, #player-full-bleed-container) {
+    contain: none !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) :is(ytd-watch-flexy, ytd-watch-grid)[theater] {
+    --ytd-watch-flexy-space-below-player: 0px !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container, #full-bleed-container), ytd-watch-grid[theater] #player-full-bleed-container) {
+    position: relative !important; top: 0 !important; left: 0 !important; width: 100% !important; height: 100vh !important;
+    max-height: 100vh !important; min-height: 100vh !important; z-index: 10 !important; background: #000 !important;
+    margin: 0 0 var(--ytd-masthead-height, var(--ytd-toolbar-height, 56px)) 0 !important; padding: 0 !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) ytd-watch-flexy[theater] #full-bleed-container > #player-full-bleed-container {
+    width: auto !important; flex: 1 1 0% !important; min-width: 0 !important;
+  }
+  body.gm-fp-body:not(.h5ve-yt-scroll) :is(#masthead-container, ytd-masthead, #secondary, #below, ytd-playlist-panel-renderer, #comments, #panels) {
+    display: none !important; opacity: 0 !important; visibility: hidden !important; pointer-events: none !important;
+  }
+  body.gm-fp-body:not(.h5ve-yt-scroll) :is(#page-manager, ytd-app, #columns, #primary) { margin: 0 !important; padding: 0 !important; top: 0 !important; }
+  body.gm-fp-body:not(.h5ve-yt-scroll) :is(ytd-app, #page-manager, ytd-watch-flexy, ytd-watch-grid, #player-theater-container, #full-bleed-container, #player-full-bleed-container) {
+    contain: none !important; transform: none !important; perspective: none !important; filter: none !important; backdrop-filter: none !important;
+  }
+  body.gm-fp-body:not(.h5ve-yt-scroll) :is(ytd-watch-flexy, ytd-watch-grid)[theater] {
+    --ytd-watch-flexy-player-height: 100vh !important; --ytd-watch-flexy-max-player-height: 100vh !important;
+    --ytd-watch-flexy-min-player-height: 100vh !important; --ytd-watch-flexy-player-width: 100vw !important;
+    --ytd-watch-flexy-space-below-player: 0px !important;
+  }
+  body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container, #full-bleed-container, ytd-watch-grid #player-full-bleed-container) {
+    position: fixed !important; top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important;
+    max-height: 100vh !important; min-height: 100vh !important; z-index: 2147483644 !important; background: #000 !important; margin: 0 !important; padding: 0 !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container, #full-bleed-container), ytd-watch-grid[theater] #player-full-bleed-container) :is(#player-full-bleed-container, #player-container-outer, #player-container-inner, #player-container, #container, #ytd-player, #player, #movie_player, .html5-video-player, .html5-video-container),
+  body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container, #full-bleed-container, ytd-watch-grid #player-full-bleed-container) :is(#player-full-bleed-container, #player-container-outer, #player-container-inner, #player-container, #container, #ytd-player, #player, #movie_player, .html5-video-player, .html5-video-container) {
+    width: 100% !important; height: 100% !important; min-height: 100% !important; max-height: 100% !important;
+    padding: 0 !important; margin: 0 !important; top: 0 !important; left: 0 !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container, #full-bleed-container), ytd-watch-grid[theater] #player-full-bleed-container) #movie_player :is(video.html5-main-video, .ytp-iv-video-content),
+  body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container, #full-bleed-container, ytd-watch-grid #player-full-bleed-container) #movie_player :is(video.html5-main-video, .ytp-iv-video-content) {
+    width: 100% !important; height: 100% !important; max-width: 100% !important; max-height: 100% !important;
+    min-width: 0 !important; min-height: 0 !important;
+    top: 0 !important; left: 0 !important; object-fit: contain !important;
+  }
+  :is(body.gm-fp-body.h5ve-yt-scroll, html.h5ve-yt-preload) :is(ytd-watch-flexy[theater] :is(#player-theater-container, #full-bleed-container), ytd-watch-grid[theater] #player-full-bleed-container) #movie_player video.html5-main-video:not([data-h5-angle]),
+  body.gm-fp-body:not(.h5ve-yt-scroll) :is(#player-theater-container, #full-bleed-container, ytd-watch-grid #player-full-bleed-container) #movie_player video.html5-main-video:not([data-h5-angle]) {
+    transform: none !important;
+  }
+  body.gm-fp-body :is(.ytp-chrome-bottom, .ytp-chrome-top) { width: calc(100% - 24px) !important; left: 12px !important; }
   `;
-  const createYoutubeAdapter = ctx => {
+
+   const createYoutubeAdapter = ctx => {
     let webFull = false;
     let normalSpeedLabel = '';
     let syncingRateUi = false;
@@ -5827,10 +6244,15 @@ const mod_adapters_youtube = (() => {
           closest(video, '#movie_player') || null;
       },
 
+      // YouTube Shorts relies on native left-click / pointerdown on the reel card to toggle pause,
+      // reveal the Shorts scrubber/controls, and handle Shorts' own interactions. Intercepting left-down
+      // in capture phase breaks Shorts' pause toggle and hides its progress scrubber.
       shouldTakeOverLeftClick(_ev, session) {
         return !isShortsSession(session);
       },
 
+      // On YouTube Shorts, multiple preloaded reels exist in DOM; never bind to inactive reel videos
+      // or hidden background #movie_player videos left over from SPA navigation from /watch -> /shorts.
       isIgnoredVideo(video) {
         if (video.closest?.('ytd-video-preview, .ytd-video-preview')) {
           return true;
@@ -5881,7 +6303,8 @@ const mod_adapters_youtube = (() => {
           const v = session?.video;
           if (isShortsSession(session)) {
             const scope = closest(v, 'ytd-reel-video-renderer') || session?.shell || getActiveShortsReel();
-
+            // On YouTube Shorts, click the real play/pause button in the active reel first so Shorts' own
+            // Polymer/UI state (scrubber bar, play overlay icon) stays in sync with video playback.
             const btn = ctx.query(
               '#play-pause-button-shape button, ytd-shorts-player-controls button[aria-label], desktop-shorts-player-controls button[aria-label]',
               scope
@@ -5943,7 +6366,8 @@ const mod_adapters_youtube = (() => {
           const native = isNativeFullscreen();
           if (native) theaterClickPending = false;
           syncWebFullscreenView();
-
+          // Restoring web fullscreen after native fullscreen must recover theater mode when
+          // webFull was enabled while native fullscreen was active.
           if (!native && webFull) {
             const flexy = ctx.query?.('ytd-watch-flexy, ytd-watch-grid');
             if (flexy?.hasAttribute?.('theater')) {
@@ -5965,7 +6389,7 @@ const mod_adapters_youtube = (() => {
           syncFullscreenState();
           for (const timer of fullscreenTimers) clearTimeout(timer);
           fullscreenTimers.clear();
-
+          // ytd-app[player-fullscreen] can lag behind fullscreenchange; re-check shortly after too.
           for (const delay of [0, 150]) {
             const timer = setTimeout(() => {
               fullscreenTimers.delete(timer);
@@ -5988,6 +6412,8 @@ const mod_adapters_youtube = (() => {
           } catch {}
         }
 
+        // Inject synchronously into documentElement before <body> parses so document-start never flashes
+        // even when GM_addStyle delegates through async extension IPC.
         try {
           const doc = ctx.doc;
           if (doc?.documentElement && !doc.getElementById?.('h5ve-yt-style')) {
@@ -6140,6 +6566,8 @@ const mod_adapters_youtube = (() => {
           if (!attempt()) schedulePoll(40);
         };
 
+        // On YouTube Shorts, observe active reel switch so activeVideo switches immediately
+        // when scrolling between reels (observe only the Shorts container when present, avoiding whole-document subtree cost).
         const onReelChange = () => {
           ctx.checkUrlChange?.();
           ctx.bus.emit('resolveVideoSession');
@@ -6638,9 +7066,11 @@ const mod_core_i18n = (() => {
       }
     }
   };
-  const detectLanguage = (nav = typeof navigator !== 'undefined' ? navigator : null) =>
+
+   const detectLanguage = (nav = typeof navigator !== 'undefined' ? navigator : null) =>
     String(nav?.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
-  const getMessages = (lang = detectLanguage()) => DICT[lang] || DICT.en;
+
+   const getMessages = (lang = detectLanguage()) => DICT[lang] || DICT.en;
 
   return { detectLanguage, getMessages };
 })();
@@ -6676,7 +7106,8 @@ const mod_core_context = (() => {
       }
     }
   }
-  class RuntimeContext {
+
+   class RuntimeContext {
     constructor(env = {}) {
       const win = env.win || (typeof unsafeWindow !== 'undefined' && unsafeWindow ? unsafeWindow : window);
       this.win = win;
@@ -6711,6 +7142,7 @@ const mod_core_context = (() => {
 
     createGmApi() {
       const doc = this.doc;
+      const win = this.win;
       return {
         addStyle(css) {
           try {
@@ -6726,7 +7158,8 @@ const mod_core_context = (() => {
             if (typeof GM_getValue === 'function') return GM_getValue(key, fallback);
           } catch {}
           try {
-            const raw = localStorage.getItem(`h5ve:${key}`);
+            const storage = win?.localStorage || doc?.defaultView?.localStorage || (typeof localStorage !== 'undefined' ? localStorage : null);
+            const raw = storage?.getItem?.(`h5ve:${key}`);
             return raw == null ? fallback : JSON.parse(raw);
           } catch {
             return fallback;
@@ -6734,11 +7167,19 @@ const mod_core_context = (() => {
         },
         setValue(key, value) {
           try {
-            if (typeof GM_setValue === 'function') return GM_setValue(key, value);
+            if (typeof GM_setValue === 'function') return GM_setValue(key, value) !== false;
           } catch {}
           try {
-            localStorage.setItem(`h5ve:${key}`, JSON.stringify(value));
-          } catch {}
+            const storage = win?.localStorage || doc?.defaultView?.localStorage || (typeof localStorage !== 'undefined' ? localStorage : null);
+            if (!storage?.setItem) return false;
+            const storageKey = `h5ve:${key}`;
+            const serialized = JSON.stringify(value);
+            storage.setItem(storageKey, serialized);
+            if (typeof storage.getItem === 'function' && storage.getItem(storageKey) !== serialized) return false;
+            return true;
+          } catch {
+            return false;
+          }
         },
         registerMenuCommand(label, cb) {
           try {
@@ -6749,12 +7190,65 @@ const mod_core_context = (() => {
           try {
             if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest(details);
           } catch {}
-          return fetch(details.url, { method: details.method || 'GET' })
-            .then(async res => {
-              const body = details.responseType === 'json' ? await res.json() : await res.text();
-              details.onload?.({ response: body, responseText: typeof body === 'string' ? body : JSON.stringify(body) });
-            })
-            .catch(err => details.onerror?.(err));
+          const fetchFn = typeof win?.fetch === 'function'
+            ? win.fetch
+            : (typeof doc?.defaultView?.fetch === 'function'
+              ? doc.defaultView.fetch
+              : (typeof fetch === 'function' ? fetch : null));
+          if (typeof fetchFn !== 'function') {
+            const error = new Error('fetch unavailable');
+            details.onerror?.(error);
+            return null;
+          }
+          const controller = typeof AbortController === 'function' ? new AbortController() : null;
+          let timedOut = false;
+          let settled = false;
+          const timeout = Number(details.timeout);
+          const timer = controller && Number.isFinite(timeout) && timeout > 0
+            ? setTimeout(() => { timedOut = true; controller.abort(); }, timeout)
+            : null;
+          const headers = details.headers && typeof details.headers === 'object' ? details.headers : undefined;
+          const request = fetchFn.call(win || doc?.defaultView || globalThis, details.url, {
+            method: details.method || 'GET',
+            headers,
+            body: details.body,
+            signal: controller?.signal
+          }).then(async res => {
+            const responseType = String(details.responseType || '').toLowerCase();
+            let body;
+            let responseText = '';
+            if (responseType === 'json') {
+              body = await res.json();
+              responseText = JSON.stringify(body);
+            } else if (responseType === 'arraybuffer') {
+              body = await res.arrayBuffer();
+            } else if (responseType === 'blob') {
+              body = await res.blob();
+            } else {
+              body = await res.text();
+              responseText = body;
+            }
+            const responseHeaders = [];
+            res.headers?.forEach?.((value, name) => responseHeaders.push(`${name}: ${value}`));
+            settled = true;
+            details.onload?.({
+              status: res.status,
+              statusText: res.statusText,
+              response: body,
+              responseText,
+              responseHeaders: responseHeaders.join('\r\n')
+            });
+            return body;
+          }).catch(err => {
+            if (settled) return undefined;
+            settled = true;
+            if (timedOut) details.ontimeout?.();
+            else details.onerror?.(err);
+            return undefined;
+          }).finally(() => {
+            if (timer) clearTimeout(timer);
+          });
+          return request;
         }
       };
     }
@@ -6866,12 +7360,12 @@ const mod_core_popup_guard = (() => {
     if (!href || !isCrossDomainPopup(href, ctx)) return false;
     const target = String(anchor.getAttribute?.('target') || anchor.target || '').toLowerCase();
     if (target && target !== '_blank' && target !== '_top') return false;
-
+    // Never block legitimate visible text links.
     const text = String(anchor.textContent || '').trim();
     if (text.length > 0) return false;
     const ar = anchor.getBoundingClientRect?.();
     if (!ar || ar.width < 120 || ar.height < 80) return false;
-
+    // Check whether this blank cross-domain <a> overlays a video area (>= 50% overlap).
     const videos = Array.from(ctx.doc?.getElementsByTagName?.('video') || []);
     for (const v of videos) {
       const vr = v.getBoundingClientRect?.();
@@ -6882,7 +7376,8 @@ const mod_core_popup_guard = (() => {
     }
     return false;
   };
-  class PlayerPopupGuard {
+
+   class PlayerPopupGuard {
     constructor(ctx) {
       this.ctx = ctx;
       this._guardUntil = 0;
@@ -6904,6 +7399,7 @@ const mod_core_popup_guard = (() => {
       const session = this.ctx.currentSession;
       const path = eventPath(ev).filter(n => n && n.nodeType === 1);
 
+      // Explicit non-hijack navigation links or action buttons (Download/Login/Share) do not arm popup blocking.
       for (const n of path) {
         if (n === body || n === docEl) break;
         const tag = String(n.tagName || '').toUpperCase();
@@ -6920,6 +7416,7 @@ const mod_core_popup_guard = (() => {
         } catch {}
       }
 
+      // Also detect pre-boot player shells (e.g. #vidstack-shell wrapping a preload="none" <video>)
       for (const n of path) {
         if (n === body || n === docEl) break;
         const tag = String(n.tagName || '').toUpperCase();
@@ -6929,6 +7426,7 @@ const mod_core_popup_guard = (() => {
         if (PLAYER_HINT_RE.test(idCls) && n.querySelector?.('video')) return true;
       }
 
+      // Fallback coordinate check against any rendered/pre-boot video rect
       const x = Number(ev?.clientX);
       const y = Number(ev?.clientY);
       if (Number.isFinite(x) && Number.isFinite(y)) {
@@ -7042,7 +7540,8 @@ const mod_core_video_registry = (() => {
   const MEDIA_READY_EVENTS = ['loadedmetadata', 'loadeddata', 'canplay', 'play', 'playing', 'ended', 'emptied'];
   const PREVIEW_RE = /(^|[\s_-])(preview|thumbnail|thumb|poster|teaser|hover|card|tile|feed|recommend|related|gallery|grid)([\s_-]|$)/i;
   const PLAYER_RE = /(^|[\s_-])(player|dplayer|xgplayer|art-video-player|bpx-player|watch|theater|cinema)([\s_-]|$)/i;
-  class VideoRegistry {
+
+   class VideoRegistry {
     constructor(ctx) {
       this.ctx = ctx;
       this.shadowRoots = ctx.shadowRoots || new Set();
@@ -7186,7 +7685,8 @@ const mod_core_video_registry = (() => {
           try { out.push(...pipDoc.querySelectorAll(mediaSel)); } catch {}
         }
       }
-
+      // Avoid expensive `document.querySelectorAll('*')` shadow-DOM full tree crawls on every scan:
+      // crawl only when DOM actually added shadow/custom elements OR no light-DOM video exists (throttled).
       if (allowShadowCrawl) {
         const now = Date.now();
         const shouldCrawl = !out.length
@@ -7385,14 +7885,16 @@ const mod_input_actions = (() => {
   const { SHIFT_MASK, formatKey, isMouseDblKey, keyId, mouseDblKeyId, mouseKeyId, normalizeKey } = mod_core_keys;
 
   const CONFIG_VERSION = 3;
-  const STORAGE_KEY = 'hotkeyConfig';
-  const PREPARE_PRESS_TYPE = 'prepare';
-  const DEFAULT_HOLD_SPEED_ID = 'holdSpeed';
-  const SPEED_RULE_PREFIX = 'speedRule_';
-  const SEEK_RULE_PREFIX = 'seekRule_';
-  const isSpeedRuleId = id =>
+   const STORAGE_KEY = 'hotkeyConfig';
+   const PREPARE_PRESS_TYPE = 'prepare';
+   const DEFAULT_HOLD_SPEED_ID = 'holdSpeed';
+   const SPEED_RULE_PREFIX = 'speedRule_';
+   const SEEK_RULE_PREFIX = 'seekRule_';
+
+   const isSpeedRuleId = id =>
     id === DEFAULT_HOLD_SPEED_ID || String(id || '').startsWith(SPEED_RULE_PREFIX);
-  const isSeekRuleId = id =>
+
+   const isSeekRuleId = id =>
     /^seekPercent[0-9]$/.test(String(id || '')) || String(id || '').startsWith(SEEK_RULE_PREFIX);
 
   const parseDefaultDigitIndex = id => {
@@ -7416,10 +7918,12 @@ const mod_input_actions = (() => {
     return n === null ? null : { key: n, press: toPress(fallbackPress) };
   };
   const cloneBindings = list => (Array.isArray(list) ? list.map(b => ({ key: b.key, press: b.press })) : []);
-  const DEFAULT_SPEED_RULES = Object.freeze([
+
+   const DEFAULT_SPEED_RULES = Object.freeze([
     Object.freeze({ id: DEFAULT_HOLD_SPEED_ID, mode: 'hold', rate: 3, defaultKeys: Object.freeze([39, mouseKeyId(0)]) })
   ]);
-  const DEFAULT_SEEK_RULES = Object.freeze(
+
+   const DEFAULT_SEEK_RULES = Object.freeze(
     Array.from({ length: 10 }, (_, d) =>
       Object.freeze({ id: `seekPercent${d}`, percent: d * 10, digitIndex: d, defaultKeys: Object.freeze([48 + d, 96 + d]) })
     )
@@ -7490,7 +7994,8 @@ const mod_input_actions = (() => {
     } catch {}
     return getSetting(session?.ctx?.GM || session?.GM, name);
   };
-  const ACTION_DEFINITIONS = [
+
+   const ACTION_DEFINITIONS = [
     { id: 'volumeUp', defaultKey: 38, repeatable: true, handler: s => s.adjustVolume(getVolStep(s, 1) / 100) },
     { id: 'volumeDown', defaultKey: 40, repeatable: true, handler: s => s.adjustVolume(-getVolStep(s, -1) / 100) },
     {
@@ -7538,7 +8043,8 @@ const mod_input_actions = (() => {
     { id: 'cache', defaultKey: 77 + SHIFT_MASK, handler: s => s.toggleCache() },
     { id: 'next', defaultKey: 78, handler: s => s.playNext() }
   ];
-  class ActionRegistry {
+
+   class ActionRegistry {
     constructor(ctx = {}) {
       this.ctx = ctx;
       this.actions = new Map();
@@ -7631,6 +8137,8 @@ const mod_input_actions = (() => {
     isDigitAction(id) { return Number.isInteger(this.definitions.get(id)?.digitIndex); }
     isSpeedRuleAction(id) { return this.speedRules.has(id); }
     isSeekRuleAction(id) { return this.seekRules.has(id); }
+
+    // ---- Speed rules ----
 
     getSpeedRule(id) {
       const r = this.speedRules.get(id);
@@ -7742,6 +8250,8 @@ const mod_input_actions = (() => {
       return true;
     }
 
+    // ---- Seek percent rules ----
+
     getSeekRule(id) {
       const r = this.seekRules.get(id);
       if (!r) return null;
@@ -7831,6 +8341,8 @@ const mod_input_actions = (() => {
       this.rebuild();
       return true;
     }
+
+    // ---- Digit fallback helpers ----
 
     getDigitActionIndex(id) {
       const idx = this.definitions.get(id)?.digitIndex;
@@ -8377,7 +8889,8 @@ const mod_input_frame_bridge = (() => {
     'screenshot'
   ]);
   const isForwarded = id => FORWARDED.has(id) || isSeekRuleId(id) || isSpeedRuleId(id);
-  class FrameBridge {
+
+   class FrameBridge {
     constructor(ctx) {
       this.ctx = ctx;
       this.iframeFullPage = null;
@@ -8721,7 +9234,8 @@ const mod_input_mouse = (() => {
   const JS_HANDLER_RE = /^on(?:mouse|pointer|touch|click)/i;
   const DATASET_CTRL_RE = /^(?:btn|button|slider|progress|volume|danmaku|toolbar|tooltip|menu|skipAd|adSkip)|(?:Btn|Button|Slider|ControlBtn)$/i;
   const REACTIVE_STYLE_RE = /visibility|display|opacity|transform|translate|scale|width|height|bottom|top|left|right|-?margin/i;
-  const markMouseEvent = event => {
+
+   const markMouseEvent = event => {
     if (!event || event.h5veMouse === true) return event;
     try { Object.defineProperty(event, 'h5veMouse', { value: true, configurable: true, enumerable: false }); } catch {}
     return event;
@@ -8765,7 +9279,8 @@ const mod_input_mouse = (() => {
     } catch {}
     return { style, cls, state };
   };
-  class MouseHotkeyManager {
+
+   class MouseHotkeyManager {
     constructor(hotkeys) {
       this.hotkeys = hotkeys;
       this.ctx = hotkeys.ctx;
@@ -8810,7 +9325,7 @@ const mod_input_mouse = (() => {
       bindPassive('dragstart', this.onCancel);
       bindPassive('keydown', this.onKeyTrack);
       for (const type of ['click', 'auxclick', 'contextmenu', 'dblclick']) bind(type, this.onFollowup);
-
+      // Non-capture blur so inner element focus changes never cancel gestures/suppression.
       bind('blur', this.onBlur, false);
       const d = this.ctx.doc;
       if (d?.addEventListener) {
@@ -8872,7 +9387,8 @@ const mod_input_mouse = (() => {
       if (typeof ev?.buttons === 'number') {
         const prev = this._pointerButtons;
         this._pointerButtons = ev.buttons;
-
+        // When dragging ends inside native UA shadow controls (where pointerup doesn't bubble),
+        // the first pointermove with buttons === 0 cleanly releases sticky focus.
         if ((prev & 1) && !(ev.buttons & 1)) {
           const s = this._controlBlurSession || this.getSession(false);
           if (s) this.scheduleControlBlur(s, [0]);
@@ -8883,7 +9399,7 @@ const mod_input_mouse = (() => {
     onFocusIn(ev) {
       try {
         if (this.ctx.hotkeyCaptureActive || this._dispatching) return;
-
+        // Respect keyboard Tab navigation for accessibility.
         if (Date.now() - this._lastTabAt < 400) return;
         const target = ev?.target;
         if (!target || target.nodeType !== 1 || isEditableTarget(target)) return;
@@ -8894,7 +9410,9 @@ const mod_input_mouse = (() => {
           session.shell !== this.ctx.doc?.documentElement && (target === session.shell || containsDeep(session.shell, target)));
         if (!inShell) return;
         this._controlBlurSession = session;
-
+        // For native <video controls>, UA Shadow DOM clicks never bubble pointerup/click to window,
+        // and leaving focus on <video> lets Chromium C++ swallow Arrow/Space keys before window capture!
+        // Blur shortly after focusin (and re-check after 180ms in case of brief seek) without breaking drags.
         this.scheduleControlBlur(session, isNativeVideo ? [60, 180] : [0, 80]);
       } catch {}
     }
@@ -8934,6 +9452,7 @@ const mod_input_mouse = (() => {
       const video = session.video;
       if (rawPath.includes(video)) return false;
 
+      // 1. Clicks inside third-party extension Shadow DOM widgets (e.g. Video Speed Controller, download/pip overlays)
       for (const node of rawPath) {
         if (node?.nodeType === 11 && node.host && !containsDeep(node, video)) return true;
         if (node?.nodeType === 1 && node !== video && node !== session.shell && node.shadowRoot && !containsDeep(node.shadowRoot, video)) {
@@ -8941,6 +9460,7 @@ const mod_input_mouse = (() => {
         }
       }
 
+      // 2. Detached floating overlays mounted outside a dedicated player shell (e.g. extension panels / popups on body)
       const shell = session.shell;
       const body = this.ctx.doc?.body;
       const docEl = this.ctx.doc?.documentElement;
@@ -9006,7 +9526,7 @@ const mod_input_mouse = (() => {
         r.top <= surface.top + tol && r.bottom >= surface.bottom - tol;
       const area = surface.width * surface.height;
       if (encloses && area > 0 && r.width * r.height <= area * 2.5) return true;
-
+      // Also treat large inner video click areas (>= 75% width & height, e.g. excluding bottom bar) as picture surface.
       const within = r.left >= surface.left - tol && r.right <= surface.right + tol &&
         r.top >= surface.top - tol && r.bottom <= surface.bottom + tol;
       return within && r.width >= surface.width * 0.75 && r.height >= surface.height * 0.75;
@@ -9063,9 +9583,9 @@ const mod_input_mouse = (() => {
       const x = Number(ev.clientX);
       const y = Number(ev.clientY);
       if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
-
+      // Clicks in chrome strips sitting below the <video> surface (e.g. toolbars/danmaku bars inside shell)
       if (y > rect.bottom + 1) return true;
-
+      // Fast path: upper 65% of video surface never overlaps a bottom control bar
       if (y < rect.top + rect.height * 0.65) return false;
       const band = session.tip?.getVisibleControlBarBand?.(session.video, session.shell);
       return !!(band && x >= band.left - 2 && x <= band.right + 2 && y >= band.top - 2 && y <= band.bottom + 4);
@@ -9083,6 +9603,8 @@ const mod_input_mouse = (() => {
       if (rect) this.mediaRect = rect;
       if (snapshot?.changed) return true;
 
+      // Pass 1: inspect full target->shell path for strong controls, iframes, ad/skip overlays & action text.
+      // This prevents leaf <img>/<svg> elements inside buttons or ad overlays from short-circuiting parent checks.
       for (const node of path) {
         if (isMedia(node)) {
           if (this.isOnNativeControls(ev, node)) return true;
@@ -9094,6 +9616,7 @@ const mod_input_mouse = (() => {
         if (isOverlayInteractiveNode(node, { win: this.ctx.win, video, shell })) return true;
       }
 
+      // Pass 2: geometric & semantic layer checks.
       const inBarZone = () => !allowControlBar && this.isInVisibleControlBarZone(ev, session, rect);
       for (const node of path) {
         if (isMedia(node)) return this.isOnNativeControls(ev, node) || inBarZone();
@@ -9145,7 +9668,9 @@ const mod_input_mouse = (() => {
     }
 
     allowsOnControls(key, button = -1) {
-
+      // Left button drives player controls and uses single-click play/pause takeover;
+      // never let it bypass control bar strips even if an allowOnControls action (e.g. webFullscreen)
+      // is bound to left-click or double-click left.
       if (button === 0) return false;
       const id = this.hotkeys.actions.getActionIdForKey(key, 'tap') ||
         this.hotkeys.actions.getActionIdForKey(key, 'hold') ||
@@ -9183,6 +9708,7 @@ const mod_input_mouse = (() => {
       const box = media && rectOf(media, true);
       if (box) this.mediaRect = box;
 
+      // 1. Second click of a bound double-click (left or any mouse button): skip hold/tap pressInput so we never flicker or arm holdSpeed.
       if (isDoubleClick) {
         if (!session) return null;
         this.gesture = {
@@ -9195,6 +9721,8 @@ const mod_input_mouse = (() => {
         return { handled: true, tap: false, hold: false, dbl: true, session };
       }
 
+      // 2. Double-click bound without hold (any mouse button):
+      // defer single-click so a double-click executes cleanly with zero flicker.
       if (hasDbl && !hasHold) {
         if (!session) return null;
         this.gesture = {
@@ -9301,7 +9829,8 @@ const mod_input_mouse = (() => {
           return;
         }
         if (gesture.button !== 0) return;
-
+        // If another extension/script or the site already toggled play/pause during the delay,
+        // do NOT toggle again (which would cause stuck-playing / stuck-paused oscillation!).
         if (externallyToggled || (video && !!video.paused !== wasPaused)) return;
         this._dispatching = true;
         try {
@@ -9339,6 +9868,8 @@ const mod_input_mouse = (() => {
         if (typeof ev.buttons === 'number') this._pointerButtons = ev.buttons;
         else if (button === 0) this._pointerButtons |= 1;
 
+        // Track clicks/drags starting on non-editable player controls (sliders, volume bars, buttons)
+        // so we can cleanly release sticky focus after release/click without breaking dragging or menus.
         if (button === 0) {
           if (isEditableTarget(ev.target) || eventPath(ev).some(isEditableTarget)) {
             this._controlBlurSession = null;
@@ -9488,13 +10019,15 @@ const mod_input_hotkeys = (() => {
 
   const isPlainDigit = ev => !ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey;
   const DOUBLE_PRESS_WINDOW = 200;
-  const getEventToken = ev => {
+
+   const getEventToken = ev => {
     if (!ev) return '';
     if (ev.h5veMouse === true) return `mouse:${ev.button}`;
     if (typeof ev.code === 'string' && ev.code) return ev.code;
     return `key:${getKeyCode(ev)}`;
   };
-  class HotkeyManager {
+
+   class HotkeyManager {
     constructor(ctx, actions, getSession) {
       this.ctx = ctx;
       this.actions = actions;
@@ -9626,6 +10159,8 @@ const mod_input_hotkeys = (() => {
       return true;
     }
 
+    // ---- Tap & hold scheduling (timer-driven, zero polling) ----
+
     beginHoldInput(token, key, session) {
       if (!token) return null;
       this.finishHoldInput(token);
@@ -9741,6 +10276,8 @@ const mod_input_hotkeys = (() => {
       this._pendingDbls.set(key, entry);
     }
 
+    // ---- Unified physical press / release ----
+
     pressInput(key, source, repeat = false, event = null, resolved = null, { deferTapForDbl = false } = {}) {
       const tapId = this.actions.getActionIdForKey(key, 'tap');
       const holdId = this.actions.getActionIdForKey(key, 'hold');
@@ -9788,6 +10325,7 @@ const mod_input_hotkeys = (() => {
         return { handled, tap: true, hold: false, repeated: true, session };
       }
 
+      // Second quick press within DOUBLE_PRESS_WINDOW fires double-press immediately (for keyboard; mouse.js coordinates pointer double-clicks).
       if (source !== 'mouse' && dblId && this._pendingDbls.has(key)) {
         this.cancelPendingDbl(key, false);
         this.cancelPendingDblArm(token);
@@ -9844,6 +10382,8 @@ const mod_input_hotkeys = (() => {
       if (entry) return { handled: true, armed: entry.armed, tap: false, hold: true };
       return { handled: pressType !== null, armed: false, tap: pressType === 'tap', hold: false };
     }
+
+    // ---- Keyboard event listeners ----
 
     onKeyDown(event) {
       try {
@@ -10026,16 +10566,19 @@ const mod_player_audio_boost = (() => {
     const Ctor = win && (win.AudioContext || win.webkitAudioContext);
     return typeof Ctor === 'function' ? Ctor : null;
   };
-  const canUseAudioBoost = (win, userActivated) => {
+
+   const canUseAudioBoost = (win, userActivated) => {
     try {
       const ua = win?.navigator?.userActivation;
       if (ua && typeof ua.hasBeenActive === 'boolean') return ua.hasBeenActive;
     } catch {}
     return !!userActivated;
   };
-  const hasKnownMediaSource = video =>
+
+   const hasKnownMediaSource = video =>
     !!(video && (video.srcObject || video.currentSrc || video.src));
-  const canBoostMediaSource = (ctx, video) => {
+
+   const canBoostMediaSource = (ctx, video) => {
     if (!video) return false;
     if (video.srcObject) return true;
     const src = video.currentSrc || video.src || '';
@@ -10050,7 +10593,8 @@ const mod_player_audio_boost = (() => {
     try { if (typeof video.hasAttribute === 'function') return video.hasAttribute('crossorigin'); } catch {}
     return video.crossOrigin === 'anonymous' || video.crossOrigin === 'use-credentials' || video.crossOrigin === '';
   };
-  class VolumeBoost {
+
+   class VolumeBoost {
     constructor(win, video) {
       this.win = win;
       this.video = video;
@@ -10134,7 +10678,8 @@ const mod_player_audio_boost = (() => {
 
     reset() { return this.setGain(1); }
   }
-  const getVolumeBoost = (win, video) => {
+
+   const getVolumeBoost = (win, video) => {
     if (!win || !video) return null;
     let handle = handles.get(video);
     if (!handle) handles.set(video, (handle = new VolumeBoost(win, video)));
@@ -10149,7 +10694,8 @@ const mod_player_memory = (() => {
   const READY_EVENTS = ['loadedmetadata', 'canplay', 'playing'];
   const INPUT_EVENTS = ['pointerdown', 'mousedown', 'keydown'];
 
-  class SiteMemory {
+  // Shared site-level preference memory & restore-window watcher for playback rate and volume.
+   class SiteMemory {
     constructor(ctx, video, opts) {
       this.ctx = ctx;
       this.video = video;
@@ -10220,7 +10766,8 @@ const mod_player_rotation = (() => {
     if (cur.endsWith(` ${suf}`)) return cur.slice(0, -(suf.length + 1)).trim();
     return cur;
   };
-  class VideoRotator {
+
+   class VideoRotator {
     constructor(ctx, video) {
       this.ctx = ctx;
       this.video = video;
@@ -10579,7 +11126,7 @@ const mod_player_rotation = (() => {
         }
         try { v.setAttribute?.('data-h5-angle', String(normalized)); } catch {}
         const snap = overrideOriginal ? { ...overrideOriginal } : this.readVideoStyle();
-
+        // Temporarily restore base video transform before measuring if overrideOriginal came from an already-rotated state
         if (overrideOriginal) {
           if (snap.prop === 'rotate') {
             v.style.rotate = snap.value;
@@ -10716,7 +11263,8 @@ const mod_player_seek = (() => {
 
   const PLAY_CTRL_SEL = 'button, summary, a[href], area[href], input, textarea, select, [role="button"], [role="link"], [role="menuitem"], [role="option"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"], [contenteditable], [aria-haspopup]';
   const PENDING_SEEK_TTL = 2500;
-  class SeekController {
+
+   class SeekController {
     constructor(session) {
       this.session = session;
       this.pending = null;
@@ -10953,6 +11501,7 @@ const mod_player_tip = (() => {
 
   const CONTROL_HIDDEN_ATTRS = ['data-ctrl-hidden', 'data-controls-hidden', 'data-autohide', 'data-inactive', 'data-idle'];
 
+  // Fast exact/well-known player control bar selectors (avoid expensive [class*="..." i] substring scans on large DOMs).
   const KNOWN_BAR_SELECTOR = [
     '.ytp-chrome-bottom',
     '.ytp-progress-bar-container',
@@ -10996,6 +11545,7 @@ const mod_player_tip = (() => {
     'input[type="range"]'
   ].join(', ');
 
+  // Secondary fallback selector only queried when KNOWN_BAR_SELECTOR finds nothing (and cached per scope).
   const GENERIC_BAR_SELECTOR = [
     '[class*="control-bar" i]',
     '[class*="controlbar" i]',
@@ -11048,6 +11598,7 @@ const mod_player_tip = (() => {
     return res;
   };
 
+  // Single getComputedStyle call per element per sync pass via styleCache.
   const getComputedCached = (win, el, styleCache = null) => {
     if (!el) return null;
     if (styleCache && styleCache.has(el)) return styleCache.get(el);
@@ -11213,7 +11764,7 @@ const mod_player_tip = (() => {
     const selfInfo = getEffectiveVisibleRect(win, el, stateStop, doc, styleCache, rectCache);
     if (!selfInfo) return null;
     const selfBox = selfInfo.box;
-
+    // Must stay inside the player's lower band; if pushed downward (e.g. translateY(100%)) it's hidden
     const visibleHeight = Math.min(selfBox.bottom, areaRect.bottom) - Math.max(selfBox.top, areaRect.top);
     if (visibleHeight <= 2 || selfBox.top >= areaRect.bottom - 2 || selfBox.bottom <= areaRect.top) return null;
     if (visibleHeight < selfBox.height * 0.25 && selfBox.bottom > areaRect.bottom + 8) return null;
@@ -11233,6 +11784,8 @@ const mod_player_tip = (() => {
 
     if (hasOwnVisualPaint(win, el, styleCache)) return selfBox;
 
+    // Transparent layout wrapper (e.g. .bpx-player-control-wrap): aggregate actually visible descendants
+    // in the lower band so hidden inner controls never leave an invisible shell propping the toast up.
     const bandTop = areaRect.top + areaRect.height * 0.55;
     const rootClip = clipByOverflow(win, el, selfBox, styleCache, rectCache) || selfBox;
     const queue = children.map(node => ({ node, opacity: selfInfo.opacity, clip: rootClip }));
@@ -11328,7 +11881,8 @@ const mod_player_tip = (() => {
     else scale = 1.12 + ((effW - 900) / 1660) * 0.43;
     return +Math.max(0.88, Math.min(1.85, scale + hiResBoost)).toFixed(3);
   };
-  class TipManager {
+
+   class TipManager {
     constructor(ctx) {
       this.ctx = ctx;
       this.entries = [];
@@ -11425,7 +11979,7 @@ const mod_player_tip = (() => {
       if (!el || el.nodeType !== 1 || el.isConnected === false) return false;
       if (String(el.tagName || '').toUpperCase() === 'VIDEO') return false;
       const hr = readRect(el, rectCache);
-      if (!hr) return true;
+      if (!hr) return true; // headless/test DOM without layout
       if (hr.width < 20 || hr.height < 20) return false;
       const vr = readRect(video, rectCache);
       if (vr && vr.height >= 40 && hr.height < vr.height * 0.4) return false;
@@ -11580,6 +12134,9 @@ const mod_player_tip = (() => {
       return out;
     }
 
+    // Discover candidate progress/control bar elements once per DOM structure & cache them
+    // so subsequent sync ticks only check bounds/styles of those few nodes instead of re-running
+    // heavy wildcard CSS selectors across huge player DOM trees (e.g. danmaku/comments/menus).
     collectCandidateBars(host, video, shell, areaRect, rectCache) {
       const now = Date.now();
       const cached = this.barCache;
@@ -11611,20 +12168,24 @@ const mod_player_tip = (() => {
         return !r || r.width >= minBarWidth;
       });
 
+      // Pass 1: fast exact player selectors
       for (const scope of scopes) {
         for (const el of this.queryScopeNodes(scope, KNOWN_BAR_SELECTOR)) addNode(el);
       }
 
+      // Pass 2: generic [class*="..."] selectors if Pass 1 found no wide bar (e.g. only a small volume range slider)
       if (!hasWideCandidate()) {
         for (const scope of scopes) {
           for (const el of this.queryScopeNodes(scope, GENERIC_BAR_SELECTOR)) addNode(el);
         }
       }
 
+      // Pass 3: lightweight shallow BFS heuristic bottom bar discovery (obfuscated/hashed class names)
       if (!hasWideCandidate()) {
         this.collectHeuristicBars(scopes, areaRect, seen, rectCache, addNode);
       }
 
+      // Shorts-specific bottom overlay chrome
       const shortsNodes = [];
       if (closest(host, 'ytd-reel-video-renderer, ytd-shorts')) {
         const sSeen = new Set();
@@ -11642,6 +12203,7 @@ const mod_player_tip = (() => {
       return { nodes, shortsNodes, stateStop, scopes };
     }
 
+    // Shallow BFS (depth <= 5) from player scopes so huge subtrees (danmaku/comments/captions) are never traversed.
     collectHeuristicBars(scopes, areaRect, seen, rectCache, addNode) {
       const minW = Math.max(80, areaRect.width * 0.45);
       const maxH = Math.min(130, areaRect.height * 0.36);
@@ -11679,6 +12241,8 @@ const mod_player_tip = (() => {
       }
     }
 
+    // Returns the bounding band of the currently visible bottom control bar (if any),
+    // used to prevent left-clicks on transparent/pointer-events-none control bar gaps from leaking to playPause.
     getVisibleControlBarBand(video, shell, styleCache = null, rectCache = null) {
       if (!video && !shell) return null;
       const sc = styleCache || new Map();
@@ -11714,6 +12278,7 @@ const mod_player_tip = (() => {
         }
       }
 
+      // Fallback for players with floating bottom buttons/controls and no wide wrapper bar
       if (!found) {
         const floorTop = areaRect.bottom - Math.min(110, areaRect.height * 0.28);
         const seenCtrl = new Set();
@@ -11868,6 +12433,7 @@ const mod_player_tip = (() => {
       const styleCache = new Map();
       const rectCache = new Map();
 
+      // Fast path: only re-resolve host/mount if stack got detached or fullscreen state changed.
       const fsEl = getFullscreenElement(this.ctx.doc);
       const fsMismatch = !!(fsEl && this.activeMount && fsEl !== this.activeMount && !containsDeep(fsEl, this.activeMount));
       if (this.activeStack.isConnected === false || fsMismatch || !this.activeHost || this.activeHost.isConnected === false) {
@@ -12162,6 +12728,7 @@ const mod_player_tip = (() => {
       }
       const stack = this.ensureStack(mount, overlay);
 
+      // Position the stack before inserting item so the first toast opens directly at the target offset.
       this.startTracking(host, video, shell, stack, mount, overlay);
       if (!this.entries.length) this.invalidateBarCache();
       const bottom = this.computeBottomOffset(host, video, shell, styleCache, rectCache);
@@ -12183,10 +12750,13 @@ const mod_player_tip = (() => {
       entry.hideTimer?.unref?.();
       this.entries.push(entry);
 
+      // Trigger enter slide-in & FLIP vertical glide together on the same painted frame:
+      // double-rAF guarantees both `-36px` initial x and `--h5-tip-flip-y` are committed before transitioning.
       this.runVerticalFlip(flipped, flipToken, () => {
         if (!entry.leaving && item.isConnected !== false) item.classList.add('show');
       });
 
+      // Keep at most MAX_TIP_ITEMS active entries; fade out oldest upward.
       const active = this.entries.filter(e => !e.leaving);
       while (active.length > MAX_TIP_ITEMS) {
         const oldest = active.shift();
@@ -12227,7 +12797,8 @@ const mod_player_session = (() => {
   const RATE_TEXT_RE = /^(?:\d+(?:\.\d+)?\s*x|0?\.\d+|[1-9](?:\.\d+)?|normal|正常|原速)$/i;
   const VOL_META_RE = /volume|mute|sound|音量|静音/i;
   const sameNum = (a, b, eps = 0.001) => Math.abs(Number(a) - Number(b)) < eps;
-  class PlayerSession {
+
+   class PlayerSession {
     constructor(ctx, video, adapter) {
       this.ctx = ctx;
       this.video = video;
@@ -12371,6 +12942,8 @@ const mod_player_session = (() => {
       } catch { return false; }
     }
 
+    // ---- Rate ----
+
     shouldRememberRate() { return this.supportsPlaybackRate() && this.ctx?.GM?.getValue?.('rememberRate', true) !== false; }
     rateStorageKey() { return `playbackRate:${this.ctx?.domain || this.ctx?.host || 'global'}`; }
 
@@ -12495,6 +13068,8 @@ const mod_player_session = (() => {
         return !!(t && t.length <= 20 && RATE_TEXT_RE.test(t));
       });
     }
+
+    // ---- Volume & Boost ----
 
     shouldRememberVolume() { return this.ctx.GM.getValue('rememberVolume', true) !== false; }
     volumeStorageKey() { return `volumeLevel:${this.ctx.domain || this.ctx.host || 'global'}`; }
@@ -12626,6 +13201,8 @@ const mod_player_session = (() => {
       return path.some(n => n?.nodeType === 1 && (n.matches?.('input[type="range"], [role="slider"]') || VOL_META_RE.test(nodeMetaText(n))));
     }
 
+    // ---- Shell & controls ----
+
     updateShell() {
       if (this.fullPage?._isFull) { this.resolveButtons(); return this.shell; }
       const owns = n => !!n && (n === this.video || containsDeep(n, this.video));
@@ -12696,6 +13273,8 @@ const mod_player_session = (() => {
 
     showTip(msg) { this.tip.show(this.video, this.shell, msg); }
 
+    // ---- Playback, Seek, Hold, Rotation, Fullscreen, Tools ----
+
     playPause() {
       this.seeker.cancel();
       if (this.cache.cached) this.finishCache(true);
@@ -12714,7 +13293,8 @@ const mod_player_session = (() => {
               const p = this.video.play?.();
               if (p?.catch) {
                 p.catch(err => {
-
+                  // Only fall back to clicking a play trigger when media has no loaded source;
+                  // never re-click on AbortError (caused by rapid pause or another extension).
                   if (err?.name === 'NotSupportedError') triggerPlayBtn();
                 });
               }
@@ -12982,102 +13562,125 @@ const mod_player_session = (() => {
 // === ui/panel.css.js ===
 const mod_ui_panel_css = (() => {
   const PANEL_CSS = `
-    .h5-enhanced-sidebar { --bg:#fff; --sf:#f6f7f9; --sf2:#eceef2; --bd:#e4e7ec; --bd2:#d3d8e0; --tx:#14161a; --mt:#6b7280; --ac:#2f6bff; --ac2:rgba(47,107,255,0.1); --hd:#b26a00; --hd2:#fff5e6; --dg:#e5484d; --dg2:rgba(229,72,77,0.1); position:fixed; top:0; right:0; width:min(780px,100vw); height:100%; background:var(--bg); box-shadow:-8px 0 32px rgba(15,23,42,0.18); z-index:2147483647; display:flex; flex-direction:column; transform:translateX(102%); transition:transform 0.3s cubic-bezier(0.25,0.8,0.25,1); font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif; color:var(--tx); text-align:left; box-sizing:border-box }
-    .h5-enhanced-sidebar.active { transform:translateX(0) }
-    .h5-enhanced-sidebar :is(*,*::before,*::after) { box-sizing:border-box }
-    .h5-sidebar-header { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding:16px 20px 14px; border-bottom:1px solid var(--bd); flex:none }
-    .h5-sidebar-title { margin:0; font-size:15px; font-weight:650 }
-    .h5-sidebar-subtitle { margin:2px 0 0; font-size:11.5px; color:var(--mt) }
-    .h5-sidebar-close { flex:none; width:28px; height:28px; margin:-2px -4px 0 0; border:1px solid transparent; border-radius:8px; background:none; color:var(--mt); font-size:18px; line-height:1; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; transition:background 0.15s,color 0.15s }
-    .h5-sidebar-close:hover { background:var(--dg2); color:var(--dg) }
-    .h5-tabs { display:flex; padding:10px 20px; border-bottom:1px solid var(--bd); flex:none }
-    .h5-tabs-inner { display:flex; gap:2px; padding:3px; width:100%; background:var(--sf); border-radius:10px }
-    .h5-tab { flex:1; height:28px; padding:0 12px; border:0; border-radius:8px; background:none; color:var(--mt); font:600 12.5px inherit; cursor:pointer; transition:background 0.15s,color 0.15s }
-    .h5-tab:hover { color:var(--tx) }
-    .h5-tab.active { background:var(--bg); color:var(--ac); box-shadow:0 1px 2px rgba(15,23,42,0.1) }
-    .h5-sidebar-body { flex:1; min-height:0; overflow-y:auto; padding:16px 20px 28px }
-    .h5-sidebar-body::-webkit-scrollbar { width:10px }
-    .h5-sidebar-body::-webkit-scrollbar-thumb { background:var(--bd2); border-radius:999px; border:3px solid var(--bg) }
-    .h5-card { border:1px solid var(--bd); border-radius:12px; background:var(--bg); margin:0 0 14px }
-    .h5-card-head { padding:12px 16px 10px; border-bottom:1px solid var(--bd) }
-    .h5-card-title { margin:0; font-size:11px; font-weight:700; letter-spacing:0.08em; text-transform:uppercase; color:var(--mt) }
-    .h5-card-hint { margin:3px 0 0; font-size:11.5px; color:var(--mt) }
-    .h5-card-body { padding:2px 16px }
-    .h5-card-body.h5-card-body-flush { padding:0 }
-    .h5-row { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:12px 0 }
-    .h5-row + .h5-row,.h5-hk-row + .h5-hk-row { border-top:1px solid var(--bd) }
-    .h5-row-text,.h5-hk-main { min-width:0 }
-    .h5-row-label { display:block; font-size:13px; font-weight:550 }
-    .h5-row-desc { display:block; margin-top:2px; font-size:11.5px; color:var(--mt) }
-    .h5-row-control { flex:none; display:flex; align-items:center; min-height:30px; gap:6px }
-    .h5-unit { flex:none; min-width:11px; font-size:11.5px; color:var(--mt) }
-    .h5-input { height:30px; width:78px; padding:0 8px; border:1px solid var(--bd2); border-radius:8px; background:var(--bg); color:var(--tx); font:13px inherit; text-align:center; outline:none; transition:border-color 0.15s,box-shadow 0.15s }
-    .h5-input:focus,.h5-select:focus,.h5-search:focus { border-color:var(--ac); box-shadow:0 0 0 3px var(--ac2) }
-    .h5-switch { appearance:none; -webkit-appearance:none; position:relative; flex:none; width:38px; height:22px; margin:0; border:1px solid var(--bd2); border-radius:999px; background:var(--sf2); cursor:pointer; outline:none; transition:background 0.18s,border-color 0.18s }
-    .h5-switch::after { content:""; position:absolute; top:2px; left:2px; width:16px; height:16px; border-radius:999px; background:#fff; box-shadow:0 1px 2px rgba(15,23,42,0.28); transition:transform 0.18s }
-    .h5-switch:checked { background:var(--ac); border-color:var(--ac) }
-    .h5-switch:checked::after { transform:translateX(16px) }
-    .h5-switch:focus-visible { box-shadow:0 0 0 3px var(--ac2) }
-    .h5-digit-grid { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; padding:10px 0 }
-    .h5-digit-cell { display:flex; align-items:center; gap:6px }
-    .h5-digit-key { font-size:11.5px; font-weight:600; color:var(--mt); width:12px; text-align:center; flex:none }
-    .h5-digit-cell .h5-input { width:100%; min-width:0; padding:0 4px }
-    .h5-btn { height:28px; padding:0 10px; border:1px solid var(--bd2); border-radius:8px; background:var(--bg); color:var(--tx); font:500 12px inherit; cursor:pointer; white-space:nowrap; transition:background 0.15s,border-color 0.15s,color 0.15s }
-    .h5-btn:hover { background:var(--sf) }
-    .h5-btn:disabled { opacity:0.45; cursor:default }
-    .h5-btn.is-danger { color:var(--dg); border-color:rgba(229,72,77,0.35); background:var(--dg2) }
-    .h5-toolbar { display:flex; align-items:center; gap:10px; padding:10px 16px; border-bottom:1px solid var(--bd) }
-    .h5-search { flex:1; min-width:0; height:30px; padding:0 10px; border:1px solid var(--bd2); border-radius:8px; background:var(--sf); color:var(--tx); font:12.5px inherit; outline:none; transition:border-color 0.15s,box-shadow 0.15s,background 0.15s }
-    .h5-search:focus { background:var(--bg) }
-    .h5-search-count,.h5-page-size-label { flex:none; font-size:11.5px; color:var(--mt); white-space:nowrap }
-    .h5-hk-nav { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 12px; padding:8px 16px; border-bottom:1px solid var(--bd); background:var(--sf) }
-    .h5-hk-nav-left,.h5-pager { display:flex; align-items:center; gap:8px; min-width:0 }
-    .h5-hk-head,.h5-hk-row { display:grid; align-items:center; gap:10px; grid-template-columns:42px minmax(185px,1fr) minmax(220px,1.35fr) 76px }
-    .h5-hk-head { padding:7px 16px; border-bottom:1px solid var(--bd) }
-    .h5-hk-head span { font-size:10.5px; font-weight:700; letter-spacing:0.06em; text-transform:uppercase; color:var(--mt) }
-    .h5-hk-head span:nth-child(1) { text-align:center }
-    .h5-hk-head span:nth-child(4) { text-align:right }
-    .h5-hk-body { padding:4px 8px 8px }
-    .h5-hk-row { min-height:76px; padding:8px 8px; border-radius:8px }
-    .h5-hk-row:hover { background:var(--sf) }
-    .h5-hk-row.is-off :is(.h5-hk-main,.h5-hk-keys) { opacity:0.5 }
-    .h5-hk-toggle { display:flex; align-items:center; justify-content:center }
-    .h5-hk-name { display:flex; align-items:center; gap:6px; font-size:13px; font-weight:550; line-height:1.3 }
-    .h5-hk-name-text,.h5-chip-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-    .h5-badge { flex:none; padding:1px 6px; border-radius:999px; font-size:10px; font-weight:700; background:var(--sf2); color:var(--mt) }
-    .h5-badge.is-hold { background:var(--hd2); color:var(--hd) }
-    .h5-hk-desc { display:block; margin-top:2px; font-size:11.5px; color:var(--mt); line-height:1.35; overflow:hidden }
-    .h5-hk-main .h5-hk-desc { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; min-height:2.7em }
-    .h5-hk-desc.is-error,.h5-status.is-error { color:var(--dg) }
-    .h5-hk-keys { display:flex; flex-wrap:wrap; align-items:center; align-content:center; gap:5px; min-width:0; min-height:60px }
-    .h5-hk-keys .h5-hk-desc { margin-top:0; white-space:nowrap; text-overflow:ellipsis }
-    .h5-chip { display:inline-flex; align-items:center; gap:3px; max-width:100%; min-width:0; padding:2px 3px 2px 8px; border:1px solid var(--bd2); border-radius:999px; background:var(--bg); font-size:11.5px; color:var(--tx) }
-    .h5-chip.is-hold { border-color:rgba(178,106,0,0.35); background:var(--hd2); color:var(--hd) }
-    .h5-chip.is-dbl { border-color:rgba(47,107,255,0.35); background:var(--ac2); color:var(--ac) }
-    .h5-chip-tag { flex:none; padding:0 5px; border-radius:999px; font-size:10px; font-weight:700; line-height:16px; background:rgba(178,106,0,0.14); color:var(--hd) }
-    .h5-chip.is-dbl .h5-chip-tag { background:rgba(47,107,255,0.14); color:var(--ac) }
-    .h5-chip-label { font:11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace }
-    .h5-chip-x { flex:none; width:16px; height:16px; padding:0; border:0; border-radius:999px; background:none; color:currentColor; opacity:0.55; font-size:12px; line-height:1; cursor:pointer; display:inline-flex; align-items:center; justify-content:center }
-    .h5-chip-x:hover { opacity:1; background:var(--dg2); color:var(--dg) }
-    .h5-chip.is-recording { padding:2px 8px; border-style:dashed; border-color:var(--ac); background:var(--ac2); color:var(--ac); font-weight:600; cursor:pointer; font-family:inherit; animation:h5-pulse 1.4s ease-in-out infinite }
-    @keyframes h5-pulse { 0%,100% { opacity:1 } 50% { opacity:0.55 }  }
-    .h5-hk-empty { padding:22px 16px; text-align:center; color:var(--mt); font-size:12px }
-    .h5-page-size { display:inline-flex; align-items:center; gap:6px }
-    .h5-select { height:28px; padding:0 4px; border:1px solid var(--bd2); border-radius:8px; background:var(--bg); color:var(--tx); font:12px inherit; cursor:pointer; outline:none }
-    .h5-pager-info { min-width:48px; text-align:center; font-size:11.5px; color:var(--mt); font-variant-numeric:tabular-nums }
-    .h5-panel-toast { position:absolute; left:50%; bottom:18px; z-index:10; max-width:calc(100% - 40px); padding:7px 14px; border-radius:999px; background:rgba(20,22,26,0.92); color:#fff; font-size:12px; font-weight:500; box-shadow:0 6px 20px rgba(15,23,42,0.24); border:1px solid rgba(255,255,255,0.14); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; pointer-events:none; opacity:0; transform:translate(-50%,8px); transition:opacity 0.18s ease,transform 0.18s ease }
-    .h5-panel-toast.is-visible { opacity:1; transform:translate(-50%,0) }
-    .h5-panel-toast.is-error { background:var(--dg); border-color:rgba(255,255,255,0.22) }
-    .h5-enhanced-sidebar.is-capturing { user-select:none; -webkit-user-select:none }
-    .h5-enhanced-sidebar.is-capturing #panel-hotkeys .h5-card { border-color:var(--ac); box-shadow:0 0 0 3px var(--ac2); cursor:crosshair }
-    .h5-enhanced-sidebar.is-capturing #panel-hotkeys .h5-card :not(.is-danger) { cursor:crosshair }
-    .h5-enhanced-sidebar.is-capturing .h5-hk-row.is-capturing-row { background:var(--ac2) }
-    .h5-enhanced-sidebar.is-capturing .h5-btn.is-danger { cursor:pointer }
-    .h5-hk-nav-right { display:flex; align-items:center; gap:6px; flex-wrap:wrap }
-    .h5-hk-param-wrap { display:inline-flex; align-items:center; gap:4px; flex:none }
-    .h5-hk-param { height:24px; width:54px; padding:0 4px; font-size:12px }
-    @media (prefers-color-scheme:dark) { .h5-enhanced-sidebar { --bg:#17181b; --sf:#1f2126; --sf2:#2a2d33; --bd:#2c2f35; --bd2:#3b3f47; --tx:#f2f3f5; --mt:#9aa1ad; --ac:#6c9bff; --ac2:rgba(108,155,255,0.16); --hd:#f0b25c; --hd2:rgba(240,178,92,0.14); --dg:#ff6b70; --dg2:rgba(255,107,112,0.14); color-scheme:dark; box-shadow:-8px 0 32px rgba(0,0,0,0.55) } .h5-tab.active { box-shadow:0 1px 2px rgba(0,0,0,0.45) }  }
-    @media (max-width:720px) { .h5-enhanced-sidebar { width:100vw } .h5-sidebar-body { padding:14px 14px 24px } .h5-tabs { padding:8px 14px } .h5-hk-head,.h5-hk-row { grid-template-columns:38px minmax(0,1fr) minmax(0,1.2fr) 72px; gap:8px }  }
+  .h5-enhanced-sidebar {
+    --bg: #fff; --sf: #f6f7f9; --sf2: #eceef2; --bd: #e4e7ec; --bd2: #d3d8e0;
+    --tx: #14161a; --mt: #6b7280; --ac: #2f6bff; --ac2: rgba(47,107,255,0.1);
+    --hd: #b26a00; --hd2: #fff5e6; --dg: #e5484d; --dg2: rgba(229,72,77,0.1);
+    position: fixed; top: 0; right: 0; width: min(780px, 100vw); height: 100%;
+    background: var(--bg); box-shadow: -8px 0 32px rgba(15,23,42,0.18);
+    z-index: 2147483647; display: flex; flex-direction: column;
+    transform: translateX(102%); transition: transform 0.3s cubic-bezier(0.25,0.8,0.25,1);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    color: var(--tx); text-align: left; box-sizing: border-box;
+  }
+  .h5-enhanced-sidebar.active { transform: translateX(0); }
+  .h5-enhanced-sidebar :is(*, *::before, *::after) { box-sizing: border-box; }
+  .h5-sidebar-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 16px 20px 14px; border-bottom: 1px solid var(--bd); flex: none; }
+  .h5-sidebar-title { margin: 0; font-size: 15px; font-weight: 650; }
+  .h5-sidebar-subtitle { margin: 2px 0 0; font-size: 11.5px; color: var(--mt); }
+  .h5-sidebar-close { flex: none; width: 28px; height: 28px; margin: -2px -4px 0 0; border: 1px solid transparent; border-radius: 8px; background: none; color: var(--mt); font-size: 18px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: background 0.15s, color 0.15s; }
+  .h5-sidebar-close:hover { background: var(--dg2); color: var(--dg); }
+  .h5-tabs { display: flex; padding: 10px 20px; border-bottom: 1px solid var(--bd); flex: none; }
+  .h5-tabs-inner { display: flex; gap: 2px; padding: 3px; width: 100%; background: var(--sf); border-radius: 10px; }
+  .h5-tab { flex: 1; height: 28px; padding: 0 12px; border: 0; border-radius: 8px; background: none; color: var(--mt); font: 600 12.5px inherit; cursor: pointer; transition: background 0.15s, color 0.15s; }
+  .h5-tab:hover { color: var(--tx); }
+  .h5-tab.active { background: var(--bg); color: var(--ac); box-shadow: 0 1px 2px rgba(15,23,42,0.1); }
+  .h5-sidebar-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 28px; }
+  .h5-sidebar-body::-webkit-scrollbar { width: 10px; }
+  .h5-sidebar-body::-webkit-scrollbar-thumb { background: var(--bd2); border-radius: 999px; border: 3px solid var(--bg); }
+  .h5-card { border: 1px solid var(--bd); border-radius: 12px; background: var(--bg); margin: 0 0 14px; }
+  .h5-card-head { padding: 12px 16px 10px; border-bottom: 1px solid var(--bd); }
+  .h5-card-title { margin: 0; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--mt); }
+  .h5-card-hint { margin: 3px 0 0; font-size: 11.5px; color: var(--mt); }
+  .h5-card-body { padding: 2px 16px; }
+  .h5-card-body.h5-card-body-flush { padding: 0; }
+  .h5-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0; }
+  .h5-row + .h5-row, .h5-hk-row + .h5-hk-row { border-top: 1px solid var(--bd); }
+  .h5-row-text, .h5-hk-main { min-width: 0; }
+  .h5-row-label { display: block; font-size: 13px; font-weight: 550; }
+  .h5-row-desc { display: block; margin-top: 2px; font-size: 11.5px; color: var(--mt); }
+  .h5-row-control { flex: none; display: flex; align-items: center; min-height: 30px; gap: 6px; }
+  .h5-unit { flex: none; min-width: 11px; font-size: 11.5px; color: var(--mt); }
+  .h5-input { height: 30px; width: 78px; padding: 0 8px; border: 1px solid var(--bd2); border-radius: 8px; background: var(--bg); color: var(--tx); font: 13px inherit; text-align: center; outline: none; transition: border-color 0.15s, box-shadow 0.15s; }
+  .h5-input:focus, .h5-select:focus, .h5-search:focus { border-color: var(--ac); box-shadow: 0 0 0 3px var(--ac2); }
+  .h5-switch { appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 38px; height: 22px; margin: 0; border: 1px solid var(--bd2); border-radius: 999px; background: var(--sf2); cursor: pointer; outline: none; transition: background 0.18s, border-color 0.18s; }
+  .h5-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 999px; background: #fff; box-shadow: 0 1px 2px rgba(15,23,42,0.28); transition: transform 0.18s; }
+  .h5-switch:checked { background: var(--ac); border-color: var(--ac); }
+  .h5-switch:checked::after { transform: translateX(16px); }
+  .h5-switch:focus-visible { box-shadow: 0 0 0 3px var(--ac2); }
+  .h5-digit-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; padding: 10px 0; }
+  .h5-digit-cell { display: flex; align-items: center; gap: 6px; }
+  .h5-digit-key { font-size: 11.5px; font-weight: 600; color: var(--mt); width: 12px; text-align: center; flex: none; }
+  .h5-digit-cell .h5-input { width: 100%; min-width: 0; padding: 0 4px; }
+  .h5-btn { height: 28px; padding: 0 10px; border: 1px solid var(--bd2); border-radius: 8px; background: var(--bg); color: var(--tx); font: 500 12px inherit; cursor: pointer; white-space: nowrap; transition: background 0.15s, border-color 0.15s, color 0.15s; }
+  .h5-btn:hover { background: var(--sf); }
+  .h5-btn:disabled { opacity: 0.45; cursor: default; }
+  .h5-btn.is-danger { color: var(--dg); border-color: rgba(229,72,77,0.35); background: var(--dg2); }
+  .h5-toolbar { display: flex; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--bd); }
+  .h5-search { flex: 1; min-width: 0; height: 30px; padding: 0 10px; border: 1px solid var(--bd2); border-radius: 8px; background: var(--sf); color: var(--tx); font: 12.5px inherit; outline: none; transition: border-color 0.15s, box-shadow 0.15s, background 0.15s; }
+  .h5-search:focus { background: var(--bg); }
+  .h5-search-count, .h5-page-size-label { flex: none; font-size: 11.5px; color: var(--mt); white-space: nowrap; }
+  .h5-hk-nav { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 8px 16px; border-bottom: 1px solid var(--bd); background: var(--sf); }
+  .h5-hk-nav-left, .h5-pager { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .h5-hk-head, .h5-hk-row { display: grid; align-items: center; gap: 10px; grid-template-columns: 42px minmax(185px, 1fr) minmax(220px, 1.35fr) 76px; }
+  .h5-hk-head { padding: 7px 16px; border-bottom: 1px solid var(--bd); }
+  .h5-hk-head span { font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mt); }
+  .h5-hk-head span:nth-child(1) { text-align: center; }
+  .h5-hk-head span:nth-child(4) { text-align: right; }
+  .h5-hk-body { padding: 4px 8px 8px; }
+  .h5-hk-row { min-height: 76px; padding: 8px 8px; border-radius: 8px; }
+  .h5-hk-row:hover { background: var(--sf); }
+  .h5-hk-row.is-off :is(.h5-hk-main, .h5-hk-keys) { opacity: 0.5; }
+  .h5-hk-toggle { display: flex; align-items: center; justify-content: center; }
+  .h5-hk-name { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 550; line-height: 1.3; }
+  .h5-hk-name-text, .h5-chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .h5-badge { flex: none; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; background: var(--sf2); color: var(--mt); }
+  .h5-badge.is-hold { background: var(--hd2); color: var(--hd); }
+  .h5-hk-desc { display: block; margin-top: 2px; font-size: 11.5px; color: var(--mt); line-height: 1.35; overflow: hidden; }
+  .h5-hk-main .h5-hk-desc { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; min-height: 2.7em; }
+  .h5-hk-desc.is-error, .h5-status.is-error { color: var(--dg); }
+  .h5-hk-keys { display: flex; flex-wrap: wrap; align-items: center; align-content: center; gap: 5px; min-width: 0; min-height: 60px; }
+  .h5-hk-keys .h5-hk-desc { margin-top: 0; white-space: nowrap; text-overflow: ellipsis; }
+  .h5-chip { display: inline-flex; align-items: center; gap: 3px; max-width: 100%; min-width: 0; padding: 2px 3px 2px 8px; border: 1px solid var(--bd2); border-radius: 999px; background: var(--bg); font-size: 11.5px; color: var(--tx); }
+  .h5-chip.is-hold { border-color: rgba(178,106,0,0.35); background: var(--hd2); color: var(--hd); }
+  .h5-chip.is-dbl { border-color: rgba(47,107,255,0.35); background: var(--ac2); color: var(--ac); }
+  .h5-chip-tag { flex: none; padding: 0 5px; border-radius: 999px; font-size: 10px; font-weight: 700; line-height: 16px; background: rgba(178,106,0,0.14); color: var(--hd); }
+  .h5-chip.is-dbl .h5-chip-tag { background: rgba(47,107,255,0.14); color: var(--ac); }
+  .h5-chip-label { font: 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .h5-chip-x { flex: none; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 999px; background: none; color: currentColor; opacity: 0.55; font-size: 12px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .h5-chip-x:hover { opacity: 1; background: var(--dg2); color: var(--dg); }
+  .h5-chip.is-recording { padding: 2px 8px; border-style: dashed; border-color: var(--ac); background: var(--ac2); color: var(--ac); font-weight: 600; cursor: pointer; font-family: inherit; animation: h5-pulse 1.4s ease-in-out infinite; }
+  @keyframes h5-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+  .h5-hk-empty { padding: 22px 16px; text-align: center; color: var(--mt); font-size: 12px; }
+  .h5-page-size { display: inline-flex; align-items: center; gap: 6px; }
+  .h5-select { height: 28px; padding: 0 4px; border: 1px solid var(--bd2); border-radius: 8px; background: var(--bg); color: var(--tx); font: 12px inherit; cursor: pointer; outline: none; }
+  .h5-pager-info { min-width: 48px; text-align: center; font-size: 11.5px; color: var(--mt); font-variant-numeric: tabular-nums; }
+  .h5-panel-toast { position: absolute; left: 50%; bottom: 18px; z-index: 10; max-width: calc(100% - 40px); padding: 7px 14px; border-radius: 999px; background: rgba(20, 22, 26, 0.92); color: #fff; font-size: 12px; font-weight: 500; box-shadow: 0 6px 20px rgba(15, 23, 42, 0.24); border: 1px solid rgba(255, 255, 255, 0.14); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; opacity: 0; transform: translate(-50%, 8px); transition: opacity 0.18s ease, transform 0.18s ease; }
+  .h5-panel-toast.is-visible { opacity: 1; transform: translate(-50%, 0); }
+  .h5-panel-toast.is-error { background: var(--dg); border-color: rgba(255, 255, 255, 0.22); }
+  .h5-enhanced-sidebar.is-capturing { user-select: none; -webkit-user-select: none; }
+  .h5-enhanced-sidebar.is-capturing #panel-hotkeys .h5-card { border-color: var(--ac); box-shadow: 0 0 0 3px var(--ac2); cursor: crosshair; }
+  .h5-enhanced-sidebar.is-capturing #panel-hotkeys .h5-card :not(.is-danger) { cursor: crosshair; }
+  .h5-enhanced-sidebar.is-capturing .h5-hk-row.is-capturing-row { background: var(--ac2); }
+  .h5-enhanced-sidebar.is-capturing .h5-btn.is-danger { cursor: pointer; }
+  .h5-hk-nav-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .h5-hk-param-wrap { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+  .h5-hk-param { height: 24px; width: 54px; padding: 0 4px; font-size: 12px; }
+  @media (prefers-color-scheme: dark) {
+    .h5-enhanced-sidebar {
+      --bg: #17181b; --sf: #1f2126; --sf2: #2a2d33; --bd: #2c2f35; --bd2: #3b3f47;
+      --tx: #f2f3f5; --mt: #9aa1ad; --ac: #6c9bff; --ac2: rgba(108,155,255,0.16);
+      --hd: #f0b25c; --hd2: rgba(240,178,92,0.14); --dg: #ff6b70; --dg2: rgba(255,107,112,0.14);
+      color-scheme: dark; box-shadow: -8px 0 32px rgba(0,0,0,0.55);
+    }
+    .h5-tab.active { box-shadow: 0 1px 2px rgba(0,0,0,0.45); }
+  }
+  @media (max-width: 720px) {
+    .h5-enhanced-sidebar { width: 100vw; }
+    .h5-sidebar-body { padding: 14px 14px 24px; }
+    .h5-tabs { padding: 8px 14px; }
+    .h5-hk-head, .h5-hk-row { grid-template-columns: 38px minmax(0, 1fr) minmax(0, 1.2fr) 72px; gap: 8px; }
+  }
   `;
 
   return { PANEL_CSS };
@@ -13091,7 +13694,7 @@ const mod_ui_settings_panel = (() => {
   const { PANEL_CSS } = mod_ui_panel_css;
 
   const DEFAULT_HOTKEY_PAGE_SIZE = 10;
-  const HOTKEY_PAGE_SIZES = [5, 10, 15, 20, 25, 30];
+   const HOTKEY_PAGE_SIZES = [5, 10, 15, 20, 25, 30];
 
   const GUARD_EVENTS = ['click', 'auxclick', 'contextmenu', 'dblclick'];
   const DOUBLE_CLICK_CAPTURE_WINDOW = 300;
@@ -13108,7 +13711,8 @@ const mod_ui_settings_panel = (() => {
     seekBackLarge: { name: 'seekBackLargeSeconds', unit: 's', id: 'input-seek-back-large-seconds' },
     seekForwardLarge: { name: 'seekForwardLargeSeconds', unit: 's', id: 'input-seek-forward-large-seconds' }
   };
-  class SettingsPanel {
+
+   class SettingsPanel {
     constructor(ctx, actions) {
       this.ctx = ctx;
       this.actions = actions;
@@ -13221,6 +13825,8 @@ const mod_ui_settings_panel = (() => {
       }
     }
 
+    // ---- Search & pagination ----
+
     getHotkeyEntries() {
       return this.actions.getDefinitions().map(def => ({ type: 'action', definition: def }));
     }
@@ -13301,6 +13907,8 @@ const mod_ui_settings_panel = (() => {
       this.renderHotkeyRows();
       return true;
     }
+
+    // ---- Hotkey row rendering & mutations ----
 
     buildKeyChip(id, binding) {
       const doc = this.ctx.doc;
@@ -13587,6 +14195,8 @@ const mod_ui_settings_panel = (() => {
       this.setHotkeyStatus(this.ctx.MSG.hotkeySaved);
     }
 
+    // ---- Shortcut capture (tap vs hold detected live on key/mouse hold duration) ----
+
     toggleCaptureListeners(add) {
       const op = add ? 'addEventListener' : 'removeEventListener';
       const w = this.ctx.win;
@@ -13758,6 +14368,7 @@ const mod_ui_settings_panel = (() => {
       const key = this.actions.keyId(ev);
       const MSG = this.ctx.MSG;
 
+      // Second quick press of the same keyboard key within DOUBLE_PRESS_CAPTURE_WINDOW binds double-press!
       if (this.captureDblTimer && this.captureDblButton === null && this.captureDblKey === key) {
         clearTimeout(this.captureDblTimer);
         this.captureDblTimer = null;
@@ -13917,7 +14528,7 @@ const mod_ui_settings_panel = (() => {
     onCaptureMouseDown(ev) {
       if (!this.captureActionId) return;
       const t = ev.target || null;
-
+      // Allow cancelling or closing/switching tabs during capture; treat the entire rest of the surface as capture area.
       if (this.isCaptureEscapeControl(t)) return;
       stopEvent(ev);
       try { this.ctx.win?.getSelection?.()?.removeAllRanges?.(); } catch {}
@@ -13930,7 +14541,7 @@ const mod_ui_settings_panel = (() => {
 
       this.guardCaptureClick();
       const MSG = this.ctx.MSG;
-
+      // Second click of the SAME mouse button within double-click window captures double-click!
       const waitingDbl = (button === 0 && this.captureLeftClickTimer) ||
         (this.captureDblTimer && this.captureDblButton === button);
       if (waitingDbl) {
@@ -14082,6 +14693,8 @@ const mod_ui_settings_panel = (() => {
     }
     onCaptureBlur() { return false; }
 
+    // ---- Boost diagnostic ----
+
     describeVolumeBoost() {
       const MSG = this.ctx.MSG;
       const session = this.ctx.currentSession;
@@ -14104,6 +14717,8 @@ const mod_ui_settings_panel = (() => {
       this.boostDiagnostic.textContent = msg;
       this.boostDiagnostic.style.display = msg ? 'block' : 'none';
     }
+
+    // ---- DOM construction ----
 
     init() {
       if (this.sidebar || !this.ctx.doc.body) return;

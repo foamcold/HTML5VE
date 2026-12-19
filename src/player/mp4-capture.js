@@ -73,19 +73,38 @@ const doXhrRange = (ctx, url, start, end, timeoutMs, withReferer = false) => new
     headers,
     responseType: 'arraybuffer',
     timeout: timeoutMs,
-    onload: resp => {
+    onload: async resp => {
       const status = Number(resp?.status) || 0;
       if (status && (status < 200 || status >= 400)) {
         return finish(Object.assign(new Error(`HTTP ${status}`), { status }));
       }
       const raw = resp?.response;
-      const bytes = raw instanceof ArrayBuffer
-        ? new Uint8Array(raw)
-        : (ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : null);
+      let rawBuffer = raw;
+      if (raw && typeof raw.arrayBuffer === 'function' && !(raw instanceof ArrayBuffer) && !ArrayBuffer.isView(raw)) {
+        try { rawBuffer = await raw.arrayBuffer(); }
+        catch (err) { return finish(err instanceof Error ? err : new Error('Invalid range response')); }
+      }
+      let bytes = rawBuffer instanceof ArrayBuffer
+        ? new Uint8Array(rawBuffer)
+        : (ArrayBuffer.isView(rawBuffer) ? new Uint8Array(rawBuffer.buffer, rawBuffer.byteOffset, rawBuffer.byteLength) : null);
       if (!bytes) return finish(new Error('Empty range response'));
       const cr = parseContentRange(resp?.responseHeaders);
-      const total = cr?.total ?? (status === 200 ? (parseContentLength(resp?.responseHeaders) ?? bytes.length) : null);
-      finish(null, { bytes, total, status, rangeStart: cr ? cr.start : 0 });
+      const contentLength = parseContentLength(resp?.responseHeaders);
+      let total = cr?.total ?? (status === 200 ? (contentLength ?? bytes.length) : null);
+      let rangeStart = cr?.start ?? 0;
+      if (!cr && status === 200 && start > 0) {
+        const requestedLength = end - start + 1;
+        if (bytes.length >= end + 1) {
+          bytes = bytes.subarray(start, end + 1);
+          rangeStart = start;
+        } else if (bytes.length === requestedLength) {
+          // Some fetch/XHR shims return the requested slice with a 200 status
+          // and omit Content-Range. Preserve its requested origin.
+          rangeStart = start;
+          total = contentLength === bytes.length ? null : (total ?? start + bytes.length);
+        }
+      }
+      finish(null, { bytes, total, status, rangeStart });
     },
     onerror: err => finish(err instanceof Error ? err : new Error('XHR range failed')),
     ontimeout: () => finish(new Error('XHR range timeout'))

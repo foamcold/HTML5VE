@@ -63,6 +63,7 @@ export class RuntimeContext {
 
   createGmApi() {
     const doc = this.doc;
+    const win = this.win;
     return {
       addStyle(css) {
         try {
@@ -78,7 +79,8 @@ export class RuntimeContext {
           if (typeof GM_getValue === 'function') return GM_getValue(key, fallback);
         } catch {}
         try {
-          const raw = localStorage.getItem(`h5ve:${key}`);
+          const storage = win?.localStorage || doc?.defaultView?.localStorage || (typeof localStorage !== 'undefined' ? localStorage : null);
+          const raw = storage?.getItem?.(`h5ve:${key}`);
           return raw == null ? fallback : JSON.parse(raw);
         } catch {
           return fallback;
@@ -86,11 +88,19 @@ export class RuntimeContext {
       },
       setValue(key, value) {
         try {
-          if (typeof GM_setValue === 'function') return GM_setValue(key, value);
+          if (typeof GM_setValue === 'function') return GM_setValue(key, value) !== false;
         } catch {}
         try {
-          localStorage.setItem(`h5ve:${key}`, JSON.stringify(value));
-        } catch {}
+          const storage = win?.localStorage || doc?.defaultView?.localStorage || (typeof localStorage !== 'undefined' ? localStorage : null);
+          if (!storage?.setItem) return false;
+          const storageKey = `h5ve:${key}`;
+          const serialized = JSON.stringify(value);
+          storage.setItem(storageKey, serialized);
+          if (typeof storage.getItem === 'function' && storage.getItem(storageKey) !== serialized) return false;
+          return true;
+        } catch {
+          return false;
+        }
       },
       registerMenuCommand(label, cb) {
         try {
@@ -101,12 +111,65 @@ export class RuntimeContext {
         try {
           if (typeof GM_xmlhttpRequest === 'function') return GM_xmlhttpRequest(details);
         } catch {}
-        return fetch(details.url, { method: details.method || 'GET' })
-          .then(async res => {
-            const body = details.responseType === 'json' ? await res.json() : await res.text();
-            details.onload?.({ response: body, responseText: typeof body === 'string' ? body : JSON.stringify(body) });
-          })
-          .catch(err => details.onerror?.(err));
+        const fetchFn = typeof win?.fetch === 'function'
+          ? win.fetch
+          : (typeof doc?.defaultView?.fetch === 'function'
+            ? doc.defaultView.fetch
+            : (typeof fetch === 'function' ? fetch : null));
+        if (typeof fetchFn !== 'function') {
+          const error = new Error('fetch unavailable');
+          details.onerror?.(error);
+          return null;
+        }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        let timedOut = false;
+        let settled = false;
+        const timeout = Number(details.timeout);
+        const timer = controller && Number.isFinite(timeout) && timeout > 0
+          ? setTimeout(() => { timedOut = true; controller.abort(); }, timeout)
+          : null;
+        const headers = details.headers && typeof details.headers === 'object' ? details.headers : undefined;
+        const request = fetchFn.call(win || doc?.defaultView || globalThis, details.url, {
+          method: details.method || 'GET',
+          headers,
+          body: details.body,
+          signal: controller?.signal
+        }).then(async res => {
+          const responseType = String(details.responseType || '').toLowerCase();
+          let body;
+          let responseText = '';
+          if (responseType === 'json') {
+            body = await res.json();
+            responseText = JSON.stringify(body);
+          } else if (responseType === 'arraybuffer') {
+            body = await res.arrayBuffer();
+          } else if (responseType === 'blob') {
+            body = await res.blob();
+          } else {
+            body = await res.text();
+            responseText = body;
+          }
+          const responseHeaders = [];
+          res.headers?.forEach?.((value, name) => responseHeaders.push(`${name}: ${value}`));
+          settled = true;
+          details.onload?.({
+            status: res.status,
+            statusText: res.statusText,
+            response: body,
+            responseText,
+            responseHeaders: responseHeaders.join('\r\n')
+          });
+          return body;
+        }).catch(err => {
+          if (settled) return undefined;
+          settled = true;
+          if (timedOut) details.ontimeout?.();
+          else details.onerror?.(err);
+          return undefined;
+        }).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+        return request;
       }
     };
   }

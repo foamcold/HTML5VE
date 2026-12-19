@@ -1,7 +1,8 @@
-node_modules/
 tmp/
 tools/
 test/
+__pycache__/
+*.py[cod]
 .DS_Store
 Thumbs.db
 *.log
